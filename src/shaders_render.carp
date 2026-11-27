@@ -73,6 +73,7 @@ struct FragmentOutput {
 @group(0) @binding(9) var detail_texture: texture_3d<f32>;
 @group(0) @binding(10) var detail_sampler: sampler;
 @group(0) @binding(11) var curl_texture: texture_3d<f32>;
+@group(0) @binding(12) var far_solid_texture: texture_3d<f32>;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -457,6 +458,23 @@ fn eval_sky_exposure(p: vec3<f32>, raw_n: vec3<f32>, box_max_y: f32) -> f32 {
         t_sky = t_sky + clamp(d_world * 0.85, 1.35, 4.8);
         if (t_sky > 28.0) {
             break;
+        }
+    }
+    if (sky_trans > 0.03 && p.y < 64.0) {
+        let far_top_y = (floor(u.cam_pos.y / 128.0) + 3.0) * 128.0 - 6.0;
+        var tf_sky = max(t_sky, 28.0);
+        for (var fs = 0; fs < 3; fs = fs + 1) {
+            let qf = p_origin + up_dir * tf_sky;
+            if (qf.y >= far_top_y) { break; }
+            let df = textureSampleLevel(far_solid_texture, detail_sampler, fract(qf * (1.0 / 640.0)), 0.0).g;
+            if (df < 0.8) {
+                sky_trans = sky_trans * smoothstep(-3.5, 0.8, df);
+                if (sky_trans < 0.03) {
+                    sky_trans = 0.0;
+                    break;
+                }
+            }
+            tf_sky = tf_sky + clamp(df * 0.75, 6.0, 24.0);
         }
     }
     return base_sky * sky_trans;
@@ -2016,6 +2034,214 @@ fn tonemap_pbr_neutral(color_in: vec3<f32>) -> vec3<f32> {
     return mix(c, vec3<f32>(new_peak), g);
 }
 
+// ===========================================================================
+// L1 Outer Toroidal Vista Clipmap (`640m x 640m x 640m`, `4.0m` texels)
+// Hardware-trilinear SDF sphere-tracing + 2x2x2 solid-only material blend!
+// ===========================================================================
+struct FarMatSample {
+    albedo: vec3<f32>,
+    emissive: vec3<f32>,
+    dom_id: u32,
+}
+
+fn sample_far_sdf(p: vec3<f32>) -> f32 {
+    return textureSampleLevel(far_solid_texture, detail_sampler, fract(p * (1.0 / 640.0)), 0.0).g;
+}
+
+fn resolve_far_surface_mat(p: vec3<f32>, raw_n: vec3<f32>) -> FarMatSample {
+    let gf = (p - raw_n * 2.15) * 0.25 - vec3<f32>(0.5);
+    let b0 = floor(gf);
+    let fr = gf - b0;
+
+    var sum_w: f32 = 0.0;
+    var best_w: f32 = -1.0;
+    var dom_id: u32 = 1u;
+    var acc_col = vec3<f32>(0.0);
+    var acc_em = vec3<f32>(0.0);
+
+    for (var dz = 0; dz <= 1; dz = dz + 1) {
+        let wz = select(1.0 - fr.z, fr.z, dz == 1);
+        for (var dy = 0; dy <= 1; dy = dy + 1) {
+            let wy = select(1.0 - fr.y, fr.y, dy == 1);
+            for (var dx = 0; dx <= 1; dx = dx + 1) {
+                let wx = select(1.0 - fr.x, fr.x, dx == 1);
+                let q = b0 + vec3<f32>(f32(dx), f32(dy), f32(dz));
+                let wq = q - floor(q / 160.0) * 160.0;
+                let tc = vec3<i32>(clamp(wq, vec3<f32>(0.0), vec3<f32>(159.0)));
+                let tv = textureLoad(far_solid_texture, tc, 0);
+                let cid = u32(round(abs(tv.r)));
+                if (cid >= 1u && cid <= 255u) {
+                    let w = wx * wy * wz;
+                    let m = materials[cid];
+                    let mc = vec3<f32>(m.r, m.g, m.b);
+                    acc_col += mc * w;
+                    if ((m.tags & 2097152u) != 0u) {
+                        acc_em += mc * min(m.a * 0.6, 1.5) * w;
+                    }
+                    sum_w += w;
+                    if (w > best_w) {
+                        best_w = w;
+                        dom_id = cid;
+                    }
+                }
+            }
+        }
+    }
+
+    var out: FarMatSample;
+    if (sum_w > 0.0001) {
+        let inv_w = 1.0 / sum_w;
+        out.albedo = acc_col * inv_w;
+        out.emissive = acc_em * inv_w;
+        out.dom_id = dom_id;
+        return out;
+    }
+
+    // Convex 4m ridge fallback: probe deeper inside the hull so MAT_AIR (0) is 0% possible!
+    let c_deep = floor((p - raw_n * 4.4) * 0.25);
+    var min_d2: f32 = 1e9;
+    var fb_id: u32 = 1u;
+    for (var kz = -1; kz <= 1; kz = kz + 1) {
+        for (var ky = -1; ky <= 1; ky = ky + 1) {
+            for (var kx = -1; kx <= 1; kx = kx + 1) {
+                let q3 = c_deep + vec3<f32>(f32(kx), f32(ky), f32(kz));
+                let w3 = q3 - floor(q3 / 160.0) * 160.0;
+                let tc3 = vec3<i32>(clamp(w3, vec3<f32>(0.0), vec3<f32>(159.0)));
+                let tv3 = textureLoad(far_solid_texture, tc3, 0);
+                let cid3 = u32(round(abs(tv3.r)));
+                if (cid3 >= 1u && cid3 <= 255u) {
+                    let d2 = f32(kx * kx + ky * ky + kz * kz);
+                    if (d2 < min_d2) {
+                        min_d2 = d2;
+                        fb_id = cid3;
+                    }
+                }
+            }
+        }
+    }
+    let m_fb = materials[fb_id];
+    let c_fb = vec3<f32>(m_fb.r, m_fb.g, m_fb.b);
+    out.albedo = c_fb;
+    out.emissive = select(vec3<f32>(0.0), c_fb * min(m_fb.a * 0.6, 1.5), (m_fb.tags & 2097152u) != 0u);
+    out.dom_id = fb_id;
+    return out;
+}
+
+fn eval_far_sky_exposure(p: vec3<f32>, raw_n: vec3<f32>, far_max_y: f32) -> f32 {
+    let base_sky = clamp((p.y + 8.0) / 22.0, 0.0, 1.0);
+    if (base_sky <= 0.002) { return 0.0; }
+
+    let up_dir = normalize(vec3<f32>(raw_n.x * 0.45, 1.0, raw_n.z * 0.45));
+    var sky_trans: f32 = 1.0;
+    var t_sky: f32 = 4.2;
+    for (var s = 0; s < 6; s = s + 1) {
+        let q = p + up_dir * t_sky;
+        if (q.y >= far_max_y - 6.0) { break; }
+        let d_f = sample_far_sdf(q);
+        if (d_f < 0.85) {
+            sky_trans = sky_trans * smoothstep(-3.6, 0.85, d_f);
+            if (sky_trans < 0.03) {
+                sky_trans = 0.0;
+                break;
+            }
+        }
+        t_sky = t_sky + clamp(d_f * 0.72, 4.5, 22.0);
+        if (t_sky > 96.0) { break; }
+    }
+    return base_sky * sky_trans;
+}
+
+fn eval_far_shadow(p: vec3<f32>, light_dir: vec3<f32>, far_min: vec3<f32>, far_max: vec3<f32>) -> f32 {
+    var res: f32 = 1.0;
+    var ts: f32 = 4.2;
+    for (var i = 0; i < 10; i = i + 1) {
+        let q = p + light_dir * ts;
+        if (any(q < far_min) || any(q > far_max)) { break; }
+        let h = sample_far_sdf(q) * 0.65;
+        if (h < 0.18) {
+            return 0.06;
+        }
+        res = min(res, 10.0 * h / ts);
+        ts = ts + clamp(h, 2.4, 20.0);
+        if (ts > 148.0) { break; }
+    }
+    return clamp(res * res * (3.0 - 2.0 * res), 0.06, 1.0);
+}
+
+fn shade_far_clipmap_hit(
+    p: vec3<f32>,
+    cur_rd: vec3<f32>,
+    t_hit: f32,
+    light_dir: vec3<f32>,
+    sky_amb_col: vec3<f32>,
+    gnd_amb_col: vec3<f32>,
+    far_min: vec3<f32>,
+    far_max: vec3<f32>,
+    out_sky_exp: ptr<function, f32>
+) -> vec3<f32> {
+    let eps_f: f32 = 2.2;
+    let nf = vec3<f32>(
+        sample_far_sdf(p + vec3<f32>(eps_f, 0.0, 0.0)) - sample_far_sdf(p - vec3<f32>(eps_f, 0.0, 0.0)),
+        sample_far_sdf(p + vec3<f32>(0.0, eps_f, 0.0)) - sample_far_sdf(p - vec3<f32>(0.0, eps_f, 0.0)),
+        sample_far_sdf(p + vec3<f32>(0.0, 0.0, eps_f)) - sample_far_sdf(p - vec3<f32>(0.0, 0.0, eps_f))
+    );
+    let nf_len = length(nf);
+    let raw_normal = select(vec3<f32>(0.0, 1.0, 0.0), nf / max(nf_len, 0.0001), nf_len > 0.001);
+
+    let fmat = resolve_far_surface_mat(p, raw_normal);
+    let mat_id_u = fmat.dom_id;
+
+    // Subtle procedural triplanar rock cleavage & grain so 4m vistas retain crisp geological relief!
+    let sp_m1 = sample_spectral_3d(p * 0.42);
+    let sp_m2 = sample_spectral_3d(p * 1.35 + sp_m1.rgb * 0.8);
+    let bump_fade = smoothstep(300.0, 82.0, t_hit) * select(0.24, 0.06, mat_id_u == 26u || mat_id_u == 9u || mat_id_u == 18u);
+    let tan_b = (sp_m1.rgb * 0.65 + sp_m2.gbr * 0.35);
+    let normal = normalize(raw_normal + (tan_b - raw_normal * dot(tan_b, raw_normal)) * bump_fade);
+
+    let sky_exp = eval_far_sky_exposure(p, raw_normal, far_max.y);
+    *out_sky_exp = sky_exp;
+
+    let sun_intensity = clamp(u.sun_dir.y * 4.0, 0.0, 1.0) * sky_exp;
+    let diffuse = max(dot(normal, light_dir), 0.0);
+    var sha: f32 = 1.0;
+    if (sun_intensity > 0.002 && diffuse > 0.001) {
+        sha = eval_far_shadow(p + raw_normal * 2.6, light_dir, far_min, far_max);
+    }
+
+    let moon_dir = -light_dir;
+    let moon_intensity = clamp(-u.sun_dir.y * 4.0, 0.0, 1.0) * 0.15 * sky_exp;
+    let moon_light = vec3<f32>(0.7, 0.8, 1.0) * max(dot(normal, moon_dir), 0.0) * moon_intensity;
+
+    // 2-tap macro canyon / archway Ambient Occlusion
+    let ao1 = clamp(sample_far_sdf(p + raw_normal * 3.6) / 3.6, 0.0, 1.0);
+    let ao2 = clamp(sample_far_sdf(p + raw_normal * 9.5) / 9.5, 0.0, 1.0);
+    let ao = clamp(0.32 + 0.38 * ao1 + 0.30 * ao2, 0.25, 1.0);
+
+    let hemi = clamp(normal.y * 0.5 + 0.5, 0.0, 1.0);
+    let cave_amb_col = mix(vec3<f32>(0.028, 0.032, 0.048), vec3<f32>(0.052, 0.062, 0.088), hemi);
+    let ambient = mix(cave_amb_col, mix(gnd_amb_col, sky_amb_col, hemi), sky_exp) * ao;
+    let direct = vec3<f32>(1.0, 0.95, 0.85) * diffuse * sha * sun_intensity;
+
+    var emissive = fmat.emissive;
+    if (mat_id_u == 18u) {
+        let rg = abs(fract(p.x * 0.28 + sin(p.z * 0.36) * 0.35) - 0.5) + abs(fract(p.z * 0.28 - cos(p.x * 0.36) * 0.35) - 0.5);
+        let rvein = smoothstep(0.18, 0.03, abs(rg - 0.42)) * (0.70 + 0.30 * sin(u.time * 2.4 + p.x * 0.4 + p.z * 0.4));
+        emissive += vec3<f32>(1.75, 1.22, 0.26) * rvein;
+    }
+
+    let grain = clamp(1.0 + (sp_m1.a * 0.14 + sp_m2.r * 0.08) * smoothstep(280.0, 75.0, t_hit), 0.82, 1.18);
+    let albedo = fmat.albedo * grain;
+    let total_light = max(vec3<f32>(0.0), direct + ambient + moon_light);
+
+    var spec = vec3<f32>(0.0);
+    if (mat_id_u == 5u) {
+        let h_v = normalize(-cur_rd + light_dir + vec3<f32>(0.0001));
+        spec = vec3<f32>(1.35, 1.05, 0.26) * pow(max(dot(normal, h_v), 0.0), 9.0) * min(length(total_light), 2.2);
+    }
+
+    return albedo * total_light + emissive + spec;
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> FragmentOutput {
     let aspect = u.width / u.height;
@@ -2130,7 +2356,7 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
             for (var bk: u32 = 0u; bk < 4u; bk = bk + 1u) {
                 let bp = u.bh_pos[bk];
                 let rs_c = abs(bp.w);
-                if (rs_c > 0.02) {
+                if (rs_c > 0.02 && u.bh_col[bk].w >= -0.5) {
                     let oc_b = bp.xyz - ro;
                     let proj_b = dot(oc_b, rd);
                     let r_inf = rs_c * 20.0 + 6.0;
@@ -2145,11 +2371,11 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
         }
         
         for (var step = 0; step < 288; step = step + 1) {
-            if ((bh_mask == 0u && (t > 88.0 || t > t_far)) || t > 124.0) {
+            if ((bh_mask == 0u && t > t_far - 0.55) || t > 142.0) {
                 break;
             }
             let p = ray_p;
-            if (bh_mask != 0u && step > 1 && (any(p < box_min + vec3<f32>(0.05)) || any(p > box_max - vec3<f32>(0.05)))) {
+            if (step > 1 && (any(p < box_min + vec3<f32>(0.55)) || any(p > box_max - vec3<f32>(0.55)))) {
                 break;
             }
             let hit_eps = 0.008 + 0.00065 * t;
@@ -2817,9 +3043,41 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
             hit_sky_exp = 0.0;
         }
 
+        // Continue unhit rays seamlessly from L0 exit into the 640m (`4.0m` texel) L1 Toroidal Vista Clipmap!
+        if (!hit && !bh_captured && max(trans_rgb.r, max(trans_rgb.g, trans_rgb.b)) >= 0.005) {
+            let fcx = floor(u.cam_pos.x / 128.0);
+            let fcy = floor(u.cam_pos.y / 128.0);
+            let fcz = floor(u.cam_pos.z / 128.0);
+            let far_min = vec3<f32>(fcx - 2.0, fcy - 2.0, fcz - 2.0) * 128.0 + vec3<f32>(5.0);
+            let far_max = far_min + vec3<f32>(630.0);
+            var rem_near: f32 = 0.0;
+            var rem_far: f32 = 0.0;
+            if (intersect_box(ray_p, cur_rd, far_min, far_max, &rem_near, &rem_far)) {
+                var sf = max(rem_near, 0.35);
+                let sf_limit = min(rem_far, max(0.0, 306.0 - t));
+                for (var fstep = 0; fstep < 76; fstep = fstep + 1) {
+                    if (sf > sf_limit) { break; }
+                    let pf = ray_p + cur_rd * sf;
+                    let df = sample_far_sdf(pf);
+                    let f_eps = select(0.18 + 0.0038 * (t + sf), -0.32, sf < 2.2);
+                    if (df < f_eps) {
+                        var f_sky: f32 = 1.0;
+                        let far_col = shade_far_clipmap_hit(pf, cur_rd, t + sf, light_dir, sky_amb_col, gnd_amb_col, far_min, far_max, &f_sky);
+                        hit_color = far_col * trans_rgb + in_scatter_rgb;
+                        hit_sky_exp = f_sky;
+                        ray_p = pf;
+                        t = t + sf;
+                        hit = true;
+                        break;
+                    }
+                    sf = sf + clamp(df * 0.58, 0.72, 24.0);
+                }
+            }
+        }
+
         var voxel_hit_t = t;
         if (!hit) {
-            voxel_hit_t = t_far;
+            voxel_hit_t = 306.0;
         }
 
         if (u.entity_count > 0.5) {
@@ -3204,15 +3462,15 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
         if (hit) {
             if (bh_captured) {
                 // Keep the Event Horizon stark [0,0,0] abyssal black behind foreground Accretion Disk plasma!
-                let clip_fade = smoothstep(58.0, 87.5, t);
+                let clip_fade = smoothstep(210.0, 304.0, t);
                 let base_haze = mix(horizon_color, space_color, pow(max(0.0, rd.y), 0.60));
                 color = mix(hit_color, base_haze * clamp((ro.y - 4.0) / 20.0, 0.0, 1.0), clip_fade);
             } else {
-                // Smooth 2-stage exponential aerial-perspective haze (Euclidean fog_dist so coiled Black Hole rays never paint a dark ring on nearby cave walls!)
+                // Smooth 2-stage exponential aerial-perspective haze out to 306m (Euclidean fog_dist so coiled Black Hole rays never paint a dark ring on nearby cave walls!)
                 let fog_dist = select(t, distance(ro, ray_p), bh_mask != 0u);
                 let fog_y = select(ro.y + rd.y * t, ray_p.y, bh_mask != 0u);
-                let haze_d = max(0.0, fog_dist - 10.0);
-                let fog_factor = clamp((1.0 - exp(-0.00038 * haze_d * haze_d)) * 0.65 + smoothstep(56.0, 87.5, fog_dist), 0.0, 1.0);
+                let haze_d = max(0.0, fog_dist - 14.0);
+                let fog_factor = clamp((1.0 - exp(-0.000042 * haze_d * haze_d)) * 0.72 + smoothstep(215.0, 304.0, fog_dist), 0.0, 1.0);
                 let depth_fade = clamp((fog_y - 4.0) / 20.0, 0.0, 1.0) * hit_sky_exp;
                 let base_haze = mix(horizon_color, space_color, pow(max(0.0, cur_rd.y), 0.60));
                 let mie_sun = vec3<f32>(0.55, 0.40, 0.22) * pow(max(dot(cur_rd, light_dir), 0.0), 8.0) * clamp(sun_h * 4.0 + 0.4, 0.0, 1.0);
@@ -3241,14 +3499,14 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                     cave_sky_gate = eval_sky_exposure(ray_p, normalize(vec3<f32>(cur_rd.x * 0.25, max(cur_rd.y, 0.35), cur_rd.z * 0.25)), box_max.y);
                 }
             }
-            let far_y = ro.y + cur_rd.y * min(t_far, 88.0);
+            let far_y = ro.y + cur_rd.y * 304.0;
             let bg_sky_vis = clamp((max(ro.y, far_y) - 6.0) / 18.0, 0.0, 1.0) * cave_sky_gate;
             let miss_bg = mix(vec3<f32>(0.005, 0.007, 0.012), sky_miss_col, cave_sky_gate) * max(bg_sky_vis, (1.0 - cave_sky_gate));
             color = miss_bg * trans_rgb + in_scatter_rgb;
         }
 
         // Lawmancer 3D Personal Forcefield Bubble (r = 2.75m) & Radiating Spherical Wavefront Shell + Wall-Slice Ring!
-        let max_shell_t = select(min(t_far, 88.0), t, hit);
+        let max_shell_t = select(304.0, t, hit);
         let p_surface = ro + rd * max_shell_t;
         for (var mk: u32 = 0u; mk < 4u; mk = mk + 1u) {
             let raw_m = u.mancer_mat[mk].x;
@@ -3359,7 +3617,8 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                 textureSampleLevel(gas_texture, voxel_sampler, vec3<f32>(0.0), 0.0).r +
                 textureSampleLevel(vel_texture, voxel_sampler, vec3<f32>(0.0), 0.0).r +
                 textureSampleLevel(detail_texture, detail_sampler, vec3<f32>(0.0), 0.0).r +
-                textureSampleLevel(curl_texture, detail_sampler, vec3<f32>(0.0), 0.0).r;
+                textureSampleLevel(curl_texture, detail_sampler, vec3<f32>(0.0), 0.0).r +
+                textureSampleLevel(far_solid_texture, detail_sampler, vec3<f32>(0.0), 0.0).r;
     var out: FragmentOutput;
     out.color = vec4<f32>(tonemap_pbr_neutral(color) + dummy * 0.000001, 1.0);
     out.depth = final_depth;

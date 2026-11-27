@@ -13,6 +13,7 @@
 
 (deftype World [
   chunks (Array Chunk)
+  far-chunks (Array Chunk)
   voxel-resolution Int
   noise-state NoiseState
   strata StrataConfig
@@ -23,6 +24,13 @@
   carved-gold-y Float
   carved-gold-z Float
 ])(deftype ChunkCoord [x Int y Int z Int])
+
+(deftemplate world-l0-decode-scratch-ptr (Fn [] (Ptr Float))
+  "float* $NAME(void)"
+  "$DECL {
+     static float s_l0_scratch[131072];
+     return s_l0_scratch;
+   }")
 
 (defmodule Chunk
   (defn create [noise-state strata qx qy qz]
@@ -58,6 +66,49 @@
         (Chunk.set-coord-z! chunk-ref qz)
         (when (not (ChunkArchive.load! archive qx qy qz p-data stamp))
           (Terrain.generate! noise-state strata qx qy qz p-data)))))
+
+  ;; Populates a 32^3 (`128m`) L1 far-clipmap chunk `(fqx, fqy, fqz)` across its 4x4x4 L0 octants,
+  ;; reusing resident L0 chunks or `ChunkArchive` edits when present!
+  (defn populate-far! [far-chunk-ref l0-chunks noise-state strata archive fqx fqy fqz stamp]
+    (let [far-ptr (Array.unsafe-raw (Chunk.voxel-data far-chunk-ref))
+          scratch (world-l0-decode-scratch-ptr)
+          n-l0 (Array.length l0-chunks)]
+      (do
+        (Chunk.set-coord-x! far-chunk-ref fqx)
+        (Chunk.set-coord-y! far-chunk-ref fqy)
+        (Chunk.set-coord-z! far-chunk-ref fqz)
+        (for [sub-z 0 4]
+          (for [sub-y 0 4]
+            (for [sub-x 0 4]
+              (let [qx (+ (* fqx 4) sub-x)
+                    qy (+ (* fqy 4) sub-y)
+                    qz (+ (* fqz 4) sub-z)
+                    rmod-x (let [r (Int.mod qx 5)] (if (< r 0) (+ r 5) r))
+                    rmod-y (let [r (Int.mod qy 5)] (if (< r 0) (+ r 5) r))
+                    rmod-z (let [r (Int.mod qz 5)] (if (< r 0) (+ r 5) r))
+                    l0-slot (+ rmod-x (+ (* rmod-y 5) (* rmod-z 25)))
+                    used-resident? false]
+                (do
+                  (when (< l0-slot n-l0)
+                    (let [c0 (Array.unsafe-nth l0-chunks l0-slot)]
+                      (when (and (= @(Chunk.coord-x c0) qx)
+                                 (and (= @(Chunk.coord-y c0) qy)
+                                      (= @(Chunk.coord-z c0) qz)))
+                        (do
+                          (Terrain.downsample-l0-subblock! (Array.unsafe-raw (Chunk.voxel-data c0)) sub-x sub-y sub-z far-ptr)
+                          (set! used-resident? true)))))
+                  (when (not used-resident?)
+                    (if (ChunkArchive.load! archive qx qy qz scratch stamp)
+                      (Terrain.downsample-l0-subblock! scratch sub-x sub-y sub-z far-ptr)
+                      (Terrain.generate-far-subblock! noise-state strata qx qy qz sub-x sub-y sub-z far-ptr)))))))))))
+
+  (defn create-far [l0-chunks noise-state strata archive fqx fqy fqz stamp]
+    (let [size (* 32 (* 32 (* 32 4)))
+          voxel-data (Array.allocate size)
+          fc (Chunk.init fqx fqy fqz voxel-data)]
+      (do
+        (Chunk.populate-far! &fc l0-chunks noise-state strata archive fqx fqy fqz stamp)
+        fc)))
 )
 
 (defmodule World
@@ -66,6 +117,11 @@
       (do
         (World.set-archive-stamp! world next-s)
         next-s)))
+
+  (defn floor-div-4 [n]
+    (let [q (/ n 4)
+          r (Int.mod n 4)]
+      (if (< r 0) (- q 1) q)))
 
   (defn create []
     (let [seed (fresh-run-seed)
@@ -77,7 +133,8 @@
           east-st (Structures.supercell-desc &noise-state &strata 1 -1 0)
           south-st (Structures.supercell-desc &noise-state &strata 0 -1 1)
           deep-st (Structures.supercell-desc &noise-state &strata 0 -2 0)
-          world-chunks []]
+          world-chunks []
+          far-chunks []]
       (do
         (when @(StructureDesc.active &surf-st)
           (IO.println &(str* "  [CSG] Surface Citadel (20m ahead): "
@@ -98,11 +155,43 @@
                     qy (if (= ty 4) -1 ty)
                     qz (if (= tz 4) -1 tz)]
                 (Array.push-back! &world-chunks (Chunk.create &noise-state &strata qx qy qz))))))
-        (World.init world-chunks 32 noise-state strata archive 0 0 0.0f 0.0f 0.0f))))
+        (for [ftz 0 5]
+          (for [fty 0 5]
+            (for [ftx 0 5]
+              (let [fqx (if (>= ftx 3) (- ftx 5) ftx)
+                    fqy (if (>= fty 3) (- fty 5) fty)
+                    fqz (if (>= ftz 3) (- ftz 5) ftz)]
+                (Array.push-back! &far-chunks (Chunk.create-far &world-chunks &noise-state &strata &archive fqx fqy fqz 0))))))
+        (World.init world-chunks far-chunks 32 noise-state strata archive 0 0 0.0f 0.0f 0.0f))))
 
   (defn positive-mod [n m]
     (let [r (Int.mod n m)]
       (if (< r 0) (+ r m) r)))
+
+  ;; Stamps an L0 chunk `(qx, qy, qz)` (`l0-p-data`) into its parent 128m L1 far-chunk if resident;
+  ;; returns the `0..124` slot index in `World.far-chunks` when updated, or `-1` otherwise!
+  (defn stamp-chunk-to-far! [world qx qy qz l0-p-data]
+    (let [fqx (World.floor-div-4 qx)
+          fqy (World.floor-div-4 qy)
+          fqz (World.floor-div-4 qz)
+          sub-x (- qx (* fqx 4))
+          sub-y (- qy (* fqy 4))
+          sub-z (- qz (* fqz 4))
+          ftx (World.positive-mod fqx 5)
+          fty (World.positive-mod fqy 5)
+          ftz (World.positive-mod fqz 5)
+          slot-idx (+ ftx (+ (* fty 5) (* ftz 25)))
+          fchunks (World.far-chunks world)]
+      (if (< slot-idx (Array.length fchunks))
+        (let [fc (Array.unsafe-nth fchunks slot-idx)]
+          (if (and (= @(Chunk.coord-x fc) fqx)
+                   (and (= @(Chunk.coord-y fc) fqy)
+                        (= @(Chunk.coord-z fc) fqz)))
+            (do
+              (Terrain.downsample-l0-subblock! l0-p-data sub-x sub-y sub-z (Array.unsafe-raw (Chunk.voxel-data fc)))
+              slot-idx)
+            -1))
+        -1)))
 
   (defn find-chunk [world qx qy qz]
     (let [chunks (World.chunks world)

@@ -284,7 +284,7 @@
           brad-d (Double.from-float brad)
           r-well (if (or is-bh? pinch?)
                    (Physics.clamp 18.5 35.0 (+ 15.0 (* brad-d 4.25)))
-                   (Physics.clamp 4.5 14.5 (+ 2.4 (* brad-d 1.95))))
+                   (Physics.clamp 16.5 32.0 (+ 13.5 (* brad-d 3.85))))
           r-eat (if is-bh?
                   (+ (* brad-d 0.44) 0.52)
                   (+ (* brad-d 0.72) 0.95))
@@ -382,10 +382,10 @@
                           (set! eaten (+ eaten 1)))
                         (when (and (> gd 0.20) (< gd (+ r-well 1.5)))
                           (let [inv-g (/ 1.0 gd)
-                                pull-s (* (if (or is-bh? pinch?) (* 42.0 (Double.from-float inv-m)) 18.0)
+                                pull-s (* (if (or is-bh? pinch?) (* 42.0 (Double.from-float inv-m)) -28.0)
                                           (Double.from-float imp-w))
                                 nv (Vector3.init (* (* gx inv-g) pull-s)
-                                                 (* (* gy inv-g) pull-s)
+                                                 (+ (* (* gy inv-g) pull-s) (if (or is-bh? pinch?) 0.0 6.5))
                                                  (* (* gz inv-g) pull-s))]
                             (do
                               (when (or (= ost 1) (= ost 2))
@@ -395,8 +395,8 @@
                               (RigidBody.set-body! orb @ob)
                               (ECS.add-component! ecs &oent (CompBody.init @orb))))))))))))
 
-        ;; C. Accretion Spiral / Stellar Gravity on `CompBody` + Devour up to 4 Boulders per frame!
-        (let [k-bl (Physics.clamp 0.0 0.58 (Double.from-float (* (if (or is-bh? pinch?) 12.5f 6.8f) fdt)))
+        ;; C. Accretion Spiral (`is-bh?`) OR Radial Outward Solar Radiation-Pressure Gale (`not is-bh?`) on `CompBody`!
+        (let [k-bl (Physics.clamp 0.0 0.58 (Double.from-float (* (if (or is-bh? pinch?) 12.5f 11.2f) fdt)))
               imp-d (Double.from-float imp-w)
               invm-d (Double.from-float (if (> inv-m 0.1f) inv-m 1.0f))]
           (query ecs (e (cb CompBody))
@@ -453,26 +453,31 @@
                                   tx-s (* (- 0.0 gz) inv-h)
                                   tz-s (* gx inv-h)
                                   in-plunge? (< gd (* r-eat 2.45))
+                                  fall-w (- 1.0 (/ gd r-well))
                                   pull-m (if pinch?
-                                           (* (* (+ 32.0 (* 22.0 (- 1.0 (/ gd r-well)))) invm-d) imp-d)
+                                           (* (* (+ 32.0 (* 22.0 fall-w)) invm-d) imp-d)
                                            (if is-bh?
-                                             ;; Outside 2.45*r_eat, brisk spiral infall pulls boulders from 35m into a fast Keplerian ring before plunging in!
-                                             (* (* (if in-plunge? 32.0 (+ 13.5 (* 14.5 (- 1.0 (/ gd r-well))))) invm-d) imp-d)
-                                             (* (+ 9.5 (* 8.5 (- 1.0 (/ gd r-well)))) imp-d)))
+                                             ;; Black Hole: brisk spiral infall pulls boulders from 35m into a fast Keplerian ring before plunging in!
+                                             (* (* (if in-plunge? 32.0 (+ 13.5 (* 14.5 fall-w))) invm-d) imp-d)
+                                             ;; Active Solar Star: fierce negative `pull-m` blasts boulders & enemies RADIALLY OUTWARD away from the swelling sun!
+                                             (- 0.0 (* (+ 19.5 (* 18.5 fall-w)) imp-d))))
                                   swirl-m (if is-bh?
                                             (* (* (+ 28.0 (* 12.0 (Double.sqrt (/ (Physics.clamp 0.5 4.0 r-eat) (if (> gd 0.4) gd 0.4))))) invm-d) imp-d)
-                                            (* 6.5 imp-d))
+                                            (* 3.2 imp-d))
                                   old-v @(Body.velocity b)
                                   tvx (+ (* (* gx inv-g) pull-m) (* tx-s swirl-m))
                                   tvy (if is-bh?
                                         ;; Pinch vertically into the flattened equatorial Accretion Disk plane!
                                         (+ (* gy (Physics.clamp 3.0 10.5 (* 4.8 invm-d))) 2.1)
-                                        (+ (* (* gy inv-g) (* pull-m 1.20)) 4.2))
+                                        (if pinch?
+                                          (+ (* (* gy inv-g) (* pull-m 1.20)) 4.2)
+                                          ;; Outward upward ballistic launch arc away from the star!
+                                          (+ (* (* gy inv-g) pull-m) (+ 6.8 (* 5.2 fall-w)))))
                                   tvz (+ (* (* gz inv-g) pull-m) (* tz-s swirl-m))
                                   nv (Vector3.init
-                                       (Physics.clamp -50.0 50.0 (+ @(Vector3.x &old-v) (* (- tvx @(Vector3.x &old-v)) k-bl)))
-                                       (Physics.clamp -40.0 40.0 (+ @(Vector3.y &old-v) (* (- tvy @(Vector3.y &old-v)) k-bl)))
-                                       (Physics.clamp -50.0 50.0 (+ @(Vector3.z &old-v) (* (- tvz @(Vector3.z &old-v)) k-bl))))
+                                       (Physics.clamp -52.0 52.0 (+ @(Vector3.x &old-v) (* (- tvx @(Vector3.x &old-v)) k-bl)))
+                                       (Physics.clamp -40.0 44.0 (+ @(Vector3.y &old-v) (* (- tvy @(Vector3.y &old-v)) k-bl)))
+                                       (Physics.clamp -52.0 52.0 (+ @(Vector3.z &old-v) (* (- tvz @(Vector3.z &old-v)) k-bl))))
                                   hslot (EnemySystem.hopper-slot-by-idx state e-idx)]
                               (do
                                 (when (and (>= hslot 0) (< @(Array.unsafe-nth h-hurt hslot) 0.22f))
@@ -611,7 +616,7 @@
         (let [dpx (Double.from-float pop-x)
               dpy (Double.from-float pop-y)
               dpz (Double.from-float pop-z)
-              r-fling (* 15.5 (Double.from-float m-sc))
+              r-fling (* 24.0 (Double.from-float m-sc))
               imp-b (if (> imp 0) (+ 1.0 (* 0.65 (Double.from-float imp-s))) 1.0)]
           (query ecs (e (cb CompBody))
             (let [e-idx (ECS.Entity.index &e)
@@ -626,17 +631,17 @@
                           rz (- @(Vector3.z &epos) dpz)
                           gd (Double.sqrt (+ (+ (* rx rx) (* ry ry)) (* rz rz)))]
                       (when (< gd r-fling)
-                        (let [falloff (- 1.0 (* 0.48 (/ gd r-fling)))
+                        (let [falloff (- 1.0 (* 0.45 (/ gd r-fling)))
                               ang-e (* (Double.from-int (+ (* fc 13) (* eid 7))) 1.15)
                               ux (if (> gd 0.14) (/ rx gd) (Double.cos ang-e))
-                              uy (if (> gd 0.14) (Physics.clamp 0.25 0.90 (+ (/ ry gd) 0.42)) 0.58)
+                              uy (if (> gd 0.14) (Physics.clamp 0.28 0.92 (+ (/ ry gd) 0.44)) 0.58)
                               uz (if (> gd 0.14) (/ rz gd) (Double.sin ang-e))
-                              fspd (* (* 34.0 falloff) imp-b)
+                              fspd (* (* 42.0 falloff) imp-b)
                               old-v @(Body.velocity b)
                               nv (Vector3.init
-                                   (Physics.clamp -48.0 48.0 (+ (* @(Vector3.x &old-v) 0.20) (* ux fspd)))
-                                   (Physics.clamp -38.0 44.0 (+ (* @(Vector3.y &old-v) 0.20) (+ (* uy fspd) 7.5)))
-                                   (Physics.clamp -48.0 48.0 (+ (* @(Vector3.z &old-v) 0.20) (* uz fspd))))
+                                   (Physics.clamp -54.0 54.0 (+ (* @(Vector3.x &old-v) 0.20) (* ux fspd)))
+                                   (Physics.clamp -38.0 48.0 (+ (* @(Vector3.y &old-v) 0.20) (+ (* uy fspd) 9.5)))
+                                   (Physics.clamp -54.0 54.0 (+ (* @(Vector3.z &old-v) 0.20) (* uz fspd))))
                               hslot (EnemySystem.hopper-slot-by-idx state e-idx)]
                           (do
                             (when (>= hslot 0)
@@ -648,17 +653,51 @@
                             (RigidBody.set-body! rb @b)
                             (ECS.add-component! ecs &e (CompBody.init @rb))))))))))))
 
-        ;; 4. Launch 6 Molten/Stone Ejecta Boulders + 64-Orb Fibonacci Supernova Shock-Shell!
-        (for [bi-e 0 6]
-          (let [baz (+ phi0 (* (Float.from-int bi-e) 1.0471976f))
-                bdx (WandSystem.fcos baz)
-                bdz (WandSystem.fsin baz)
-                bpos (Vector3.init (Double.from-float (+ pop-x (* bdx 0.85f)))
-                                   (Double.from-float (+ pop-y 0.55f))
-                                   (Double.from-float (+ pop-z (* bdz 0.85f))))
-                bvel (Vector3.init (Double.from-float (* bdx 24.5f)) 11.5 (Double.from-float (* bdz 24.5f)))
-                ej-mat (if (and (> bmat 0.5f) (< bmat 250.0f)) bmat cmat)]
-            (ignore (EditingSystem.spawn-boulder! state bpos bvel (Double.from-float (* 0.44f m-sc)) ej-mat 12000l))))
+        ;; 4. 12-Sector Shockwave Wall Shatter & High-Velocity Outward Ejecta Boulder Barrage + 64-Orb Supernova Shell!
+        (for [bi-e 0 12]
+          (let [baz (+ phi0 (* (Float.from-int bi-e) 0.5235988f))
+                by-d (* 0.38f (WandSystem.fsin (* (Float.from-int (+ bi-e fc)) 1.35f)))
+                bh-m (Float.sqrt (Float.clamp 0.25f 1.0f (- 1.0f (* by-d by-d))))
+                bdx (* (WandSystem.fcos baz) bh-m)
+                bdz (* (WandSystem.fsin baz) bh-m)
+                hit-w? false]
+            (do
+              (for [rk 1 6]
+                (when (not hit-w?)
+                  (let [rt (* 3.6f (Float.from-int rk))
+                        wx (+ pop-x (* bdx rt))
+                        wy (+ pop-y (* by-d rt))
+                        wz (+ pop-z (* bdz rt))
+                        wvec (Vector3.init (Double.from-float wx) (Double.from-float wy) (Double.from-float wz))
+                        wd (Physics.sample-sdf-trilinear world &wvec)]
+                    (when (and (<= wd 0.65f) (> wd -900.0f))
+                      (let [wm-raw (CritterSystem.sample-solid-mat-near world &wvec)]
+                        (when (and (/= wm-raw 255.0f) (/= (Float.abs wm-raw) 18.0f))
+                          (let [wm (if (and (>= wm-raw 1.0f) (< wm-raw 250.0f)) wm-raw 1.0f)
+                                wnrm (Physics.estimate-sdf-normal world &wvec)
+                                wnx (Double.to-float @(Vector3.x &wnrm))
+                                wny (Double.to-float @(Vector3.y &wnrm))
+                                wnz (Double.to-float @(Vector3.z &wnrm))
+                                sr-e (Float.clamp 1.45f 2.45f (* 1.55f m-sc))
+                                bx (+ wx (* wnx 0.78f))
+                                by (+ wy (* wny 0.78f))
+                                bz (+ wz (* wnz 0.78f))
+                                bpos (Vector3.init (Double.from-float bx) (Double.from-float by) (Double.from-float bz))
+                                bvel (Vector3.init (Double.from-float (+ (* bdx 28.5f) (* wnx 8.5f)))
+                                                   (Double.from-float (+ (* by-d 16.0f) 13.5f))
+                                                   (Double.from-float (+ (* bdz 28.5f) (* wnz 8.5f))))]
+                            (do
+                              (set! hit-w? true)
+                              (EngineState.push-voxel-action! state wx wy wz sr-e wm -1.0f 2.0f)
+                              (MancerSystem.carve-blast-sdf! world &wvec (Double.from-float (* sr-e 0.90f)))
+                              (ignore (EditingSystem.spawn-boulder! state bpos bvel (Double.from-float (* 0.44f m-sc)) wm 12000l))))))))))
+              (when (and (not hit-w?) (= (Int.mod bi-e 2) 0))
+                (let [bpos (Vector3.init (Double.from-float (+ pop-x (* bdx 0.95f)))
+                                         (Double.from-float (+ pop-y 0.65f))
+                                         (Double.from-float (+ pop-z (* bdz 0.95f))))
+                      bvel (Vector3.init (Double.from-float (* bdx 29.5f)) 13.5 (Double.from-float (* bdz 29.5f)))
+                      ej-mat (if (and (> bmat 0.5f) (< bmat 250.0f)) bmat cmat)]
+                  (ignore (EditingSystem.spawn-boulder! state bpos bvel (Double.from-float (* 0.44f m-sc)) ej-mat 12000l)))))))
 
         (when (> blk 0)
           (WandSystem.blink-with-polarity! state world ps ecs pop-x (+ pop-y 0.45f) pop-z nx ny nz inv))
@@ -1934,7 +1973,7 @@
                       (when (and has-dual? (and (> m2 255.0f) (< m2 511.5f)))
                         (WandSystem.inject-gpu-reagent! state (- (* 2.0f px) rx-r) py (- (* 2.0f pz) rz-r)
                           (Float.clamp 0.95f 1.75f (* brad 0.42f)) m2 0.52f))))))
-              ;; ACTIVE ROILING SOLAR STAR (`bsty == 10`): Expanding Photosphere Burn + Prominence Flares + Wall Melting!
+              ;; ACTIVE ROILING SOLAR STAR (`bsty == 10`): Radial Radiation-Pressure Wall Shatter + Outward Boulder Cannonade + Prominence Flares!
               (let [ang-s (+ (* (Float.from-int fc) 0.52f) (Float.from-int bi))
                     sdx (WandSystem.fcos ang-s)
                     sdz (WandSystem.fsin ang-s)
@@ -1943,67 +1982,112 @@
                     limb-y (+ py (* sdy (* brad 0.92f)))
                     limb-z (+ pz (* sdz (* brad 0.92f)))]
                 (do
-                  ;; 1. Outbound Solar Wind + Rising Thermal Plume
+                  ;; 1. Ferocious Radial Outbound Solar Shock-Gale + 30Hz Dual-Ray Wall Shatter & Outward Boulder Launch!
                   (when (= (Int.mod (+ fc bi) 2) 0)
-                    (do
-                      (EngineState.push-wake-capsule! state
-                        px (- py (* brad 0.65f)) pz px (+ py (* brad 0.85f)) pz
-                        (Float.clamp 4.8f 12.8f (+ 3.6f (* brad 2.15f)))
-                        (* 4.4f imp-w) 0.0f (* 4.2f imp-w) 0.0f 2.65f)
-                      (ParticleSystem.emit-sparks! ps limb-x limb-y limb-z sdx (+ sdy 0.35f) sdz 4)))
+                    (let [r-shatter (Float.clamp 10.0f 21.0f (+ (* brad 3.25f) 7.2f))]
+                      (do
+                        (EngineState.push-wake-capsule! state
+                          px (- py (* brad 1.15f)) pz px (+ py (* brad 1.35f)) pz
+                          (Float.clamp 12.5f 22.5f (+ 10.5f (* brad 2.45f)))
+                          (* 14.5f imp-w) 0.0f (* 5.2f imp-w) 0.0f 3.85f)
+                        (ParticleSystem.emit-sparks! ps limb-x limb-y limb-z sdx (+ sdy 0.35f) sdz 5)
+                        ;; Cast 2 golden-angle 3D shock-rays per pulse (60 rays/s) shattering nearby walls/pillars/cliffs & launching boulders OUTWARD!
+                        (for [ray-k 0 2]
+                          (let [seed-f (+ (* (Float.from-int fc) 1.19998f) (+ (* (Float.from-int ray-k) 3.14159f) (* (Float.from-int bi) 2.1f)))
+                                ry-d (* 0.78f (WandSystem.fsin (+ (* (Float.from-int fc) 0.41f) (* (Float.from-int ray-k) 1.95f))))
+                                rh-m (Float.sqrt (Float.clamp 0.14f 1.0f (- 1.0f (* ry-d ry-d))))
+                                rx-d (* (WandSystem.fcos seed-f) rh-m)
+                                rz-d (* (WandSystem.fsin seed-f) rh-m)
+                                cracked? false]
+                            (for [rk 1 7]
+                              (when (not cracked?)
+                                (let [rt (* r-shatter (* 0.1667f (Float.from-int rk)))
+                                      wx (+ px (* rx-d rt))
+                                      wy (+ py (* ry-d rt))
+                                      wz (+ pz (* rz-d rt))
+                                      wvec (Vector3.init (Double.from-float wx) (Double.from-float wy) (Double.from-float wz))
+                                      wd (Physics.sample-sdf-trilinear world &wvec)]
+                                  (when (and (<= wd 0.62f) (> wd -900.0f))
+                                    (let [wm-raw (CritterSystem.sample-solid-mat-near world &wvec)]
+                                      (when (and (/= wm-raw 255.0f) (/= (Float.abs wm-raw) 18.0f))
+                                        (let [wm (if (and (>= wm-raw 1.0f) (< wm-raw 250.0f)) wm-raw 1.0f)
+                                              wnrm (Physics.estimate-sdf-normal world &wvec)
+                                              wnx (Double.to-float @(Vector3.x &wnrm))
+                                              wny (Double.to-float @(Vector3.y &wnrm))
+                                              wnz (Double.to-float @(Vector3.z &wnrm))
+                                              shat-r (Float.clamp 1.20f 2.05f (+ 1.00f (* brad 0.24f)))
+                                              bx (+ wx (* wnx 0.75f))
+                                              by (+ wy (* wny 0.75f))
+                                              bz (+ wz (* wnz 0.75f))
+                                              bpos (Vector3.init (Double.from-float bx) (Double.from-float by) (Double.from-float bz))
+                                              ;; Blast ripped chunk RADIALLY OUTWARD away from the star + surface normal kick + upward arc!
+                                              out-x (+ (* rx-d 24.5f) (* wnx 9.5f))
+                                              out-y (+ (* ry-d 15.0f) (+ (* wny 6.5f) 8.5f))
+                                              out-z (+ (* rz-d 24.5f) (* wnz 9.5f))
+                                              bvel (Vector3.init (Double.from-float out-x) (Double.from-float out-y) (Double.from-float out-z))
+                                              ptype-c (Float.from-int (+ 400 (WandSystem.clamp-int 1 31 (Float.to-int (+ wm 0.5f)))))]
+                                          (do
+                                            (set! cracked? true)
+                                            (EngineState.push-voxel-action! state wx wy wz shat-r wm -1.0f 2.0f)
+                                            (if (= (Float.to-int (+ wm 0.5f)) 5)
+                                              (ignore (World.edit-sdf! world &wvec (Double.from-float (* shat-r 0.90f)) 0.0f true))
+                                              (MancerSystem.carve-blast-sdf! world &wvec (Double.from-float (* shat-r 0.90f))))
+                                            (when (< @(EngineState.fsi-count state) 74)
+                                              (ignore (EditingSystem.spawn-boulder! state bpos bvel (Double.from-float (Float.clamp 0.30f 0.48f (* brad 0.13f))) wm 9500l)))
+                                            (ParticleSystem.emit! ps bx by bz out-x out-y out-z 2.65f 10 ptype-c 0.34f 0.26f)
+                                            (ParticleSystem.emit-sparks! ps bx by bz rx-d 0.45f rz-d 7))))))))))))))
 
-                  ;; 2. 20-Hz Searing Photosphere Burn (cooks everything inside the growing sun; dry Sun = Fire elem-tag 2!)
+                  ;; 2. 20-Hz Searing Photosphere Burn + Core Pocket Melt (pushes radially OUTWARD with +9.5f force!)
                   (when (= (Int.mod (+ fc bi) 3) 0)
                     (let [pay-s (WandSystem.get-coupled-payload wid bmat biw bim)
                           raw-tag @(SpellPayload.elem-tag &pay-s)
                           stag (if (and (<= bmat 0.5f) (= raw-tag 0)) 2 raw-tag)
-                          cook-r (+ (* brad 1.45f) 0.95f)]
+                          cook-r (+ (* brad 1.55f) 1.05f)
+                          cvec-s (Vector3.init (Double.from-float px) (Double.from-float py) (Double.from-float pz))
+                          ds-core (Physics.sample-sdf-trilinear world &cvec-s)
+                          melt-r (Float.clamp 0.90f 2.85f (+ (* brad 0.56f) 0.45f))]
                       (do
+                        (when (and (<= ds-core melt-r) (> ds-core -900.0f))
+                          (let [sm-raw (CritterSystem.sample-solid-mat-near world &cvec-s)]
+                            (when (and (/= sm-raw 255.0f) (/= (Float.abs sm-raw) 18.0f))
+                              (let [sm-ok (if (and (>= sm-raw 1.0f) (< sm-raw 250.0f)) sm-raw 1.0f)]
+                                (do
+                                  (EngineState.push-voxel-action! state px py pz melt-r sm-ok -1.0f 2.0f)
+                                  (MancerSystem.carve-blast-sdf! world &cvec-s (Double.from-float (* melt-r 0.92f))))))))
                         (WandSystem.apply-impact-forces-and-reactions-scaled! state world ps ecs
-                          px py pz sdx 0.35f sdz -4.2f cook-r stag wid bmat (* bdmg 0.84f))
+                          px py pz sdx 0.35f sdz (* 9.5f imp-w) cook-r stag wid bmat (* bdmg 0.88f))
                         (when has-dual?
                           (WandSystem.apply-impact-forces-and-reactions-scaled! state world ps ecs
-                            px py pz (- 0.0f sdx) 0.35f (- 0.0f sdz) -3.2f (* cook-r 0.92f)
-                            (WandSystem.mat-elem-tag bim biw) biw bim (* bdmg 0.62f))))))
+                            px py pz (- 0.0f sdx) 0.35f (- 0.0f sdz) (* 7.5f imp-w) (* cook-r 0.92f)
+                            (WandSystem.mat-elem-tag bim biw) biw bim (* bdmg 0.65f))))))
 
-                  ;; 3. Solar Corona Alchemy, Whipping Prominence Flare Bolts, & Rock-Scorching Photosphere!
+                  ;; 3. Solar Corona Alchemy & Whipping Prominence Flare Bolts!
                   (when (= (Int.mod (+ fc bi) 6) 0)
                     (let [m2 (if has-dual? bim bmat)
                           w2 (if has-dual? biw wid)
                           use-2? (and has-dual? (= (Int.mod (/ fc 6) 2) 1))
                           fdrv (if use-2? w2 wid)
                           fmat (if use-2? m2 bmat)
-                          fspd (+ 18.5f (* grow-u 8.5f))
-                          qv (Vector3.init (Double.from-float limb-x) (Double.from-float limb-y) (Double.from-float limb-z))
-                          qd (Physics.sample-sdf-trilinear world &qv)]
+                          fspd (+ 20.5f (* grow-u 9.5f))]
                       (do
-                        (if (> bmat 255.0f)
+                        (if (and (> bmat 255.0f) (or (< bmat 511.5f) (= (Float.to-int (+ bmat 0.5f)) 515)))
                           (WandSystem.inject-gpu-reagent! state limb-x limb-y limb-z
-                            (Float.clamp 1.35f 2.95f (* brad 0.68f)) bmat 0.78f)
-                          (if (and (> bmat 0.5f) (or (Materials.granular? bmat) (WandSystem.reactive-solid? bmat)))
+                            (Float.clamp 1.25f 2.55f (* brad 0.58f)) bmat 0.72f)
+                          (if (and (> bmat 0.5f) (and (< bmat 255.0f) (or (Materials.granular? bmat) (WandSystem.reactive-solid? bmat))))
                             (WandSystem.inject-gpu-reagent! state limb-x limb-y limb-z
-                              (Float.clamp 1.15f 2.35f (* brad 0.55f)) (- 0.0f bmat) 0.90f)
-                            ;; Dry Sun sheds live GPU Fire plasma (`515.0f`) boiling water & igniting gas/oil on contact!
+                              (Float.clamp 1.15f 2.25f (* brad 0.52f)) (- 0.0f bmat) 0.88f)
+                            ;; Dry Sun sheds live GPU Fire plasma (`515.0f`) igniting brush/gas/oil on contact without opaque Steam!
                             (WandSystem.inject-gpu-reagent! state limb-x limb-y limb-z
-                              (Float.clamp 1.25f 2.65f (* brad 0.62f)) 515.0f 0.72f)))
-                        (when (and has-dual? (> m2 255.0f))
+                              (Float.clamp 1.20f 2.45f (* brad 0.56f)) 515.0f 0.68f)))
+                        (when (and has-dual? (and (> m2 255.0f) (< m2 511.5f)))
                           (WandSystem.inject-gpu-reagent! state (- (* 2.0f px) limb-x) py (- (* 2.0f pz) limb-z)
-                            (Float.clamp 1.30f 2.75f (* brad 0.62f)) m2 0.72f))
+                            (Float.clamp 1.20f 2.45f (* brad 0.56f)) m2 0.68f))
                         ;; Arcing Solar Prominence Flare Bolt leaping off the sun's limb!
                         (WandSystem.spawn-bolt-fx! state limb-x limb-y limb-z
                           (* sdx fspd) (+ (* sdy fspd) 9.5f) (* sdz fspd)
                           fdrv fmat -1 0.0f (Float.clamp 0.18f 0.46f (* brad 0.14f))
                           18.5f 0.56f (if (> bounces 0) 2 1) (if (> pierce 0) 2 1)
-                          0 2 0 (* base-dmg 0.58f) (* bblast 0.68f) bhom flr-fx)
-                        ;; Expanding sun scorches/melts stone walls touching its roiling photosphere!
-                        (when (and (<= qd (if s-hvy? 1.15f 0.65f)) (> qd -900.0f))
-                          (let [qmat-raw (CritterSystem.sample-solid-mat-near world &qv)
-                                qmat (if (and (>= qmat-raw 1.0f) (< qmat-raw 250.0f)) qmat-raw 1.0f)
-                                crad (Float.clamp 0.65f 2.25f (* brad (if s-hvy? 0.48f 0.30f)))]
-                            (do
-                              (EngineState.push-voxel-action! state limb-x limb-y limb-z crad qmat -1.0f 0.0f)
-                              (MancerSystem.edit-bender-sdf! world &qv (Double.from-float crad) qmat true)
-                              (ParticleSystem.emit-dust! ps limb-x limb-y limb-z 8)))))))))))
+                          0 2 0 (* base-dmg 0.58f) (* bblast 0.68f) bhom flr-fx))))))))
 
           ;; Shared Stellar / Black-Hole Gravity Well + Boulder & Mancer-Orb Feeding!
           (when (and (> blk 0) (and (< frame-blinks 2) (= (Int.mod (+ fc bi) 6) 0)))

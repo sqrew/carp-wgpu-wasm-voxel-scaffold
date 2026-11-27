@@ -350,7 +350,7 @@ fn eval_law_tg_liq(world_p: vec3<f32>, active_tg: bool) -> vec2<f32> {
             let db = distance(world_p, bp.xyz);
             if (db < rs_b * 28.0 + 11.0) {
                 tau = max(tau, 0.72);
-                if (world_p.y < bp.y + rs_b * 1.15) {
+                if (u.bh_col[bk].w >= -0.5 && world_p.y < bp.y + rs_b * 1.15) {
                     g_val = min(g_val, 0.08);
                 }
             }
@@ -1006,7 +1006,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         for (var bk: u32 = 0u; bk < 4u; bk = bk + 1u) {
             let bp = u.bh_pos[bk];
             let rs_l = abs(bp.w);
-            if (rs_l > 0.02 && distance(wp_self, bp.xyz) <= rs_l * 2.15 + 0.85) {
+            if (rs_l > 0.02 && u.bh_col[bk].w >= -0.5 && distance(wp_self, bp.xyz) <= rs_l * 2.15 + 0.85) {
                 next_id = 0.0;
                 next_vol = 0.0;
                 next_age = 0.0;
@@ -1767,16 +1767,17 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             let bp = u.bh_pos[bk];
             let rs_g = abs(bp.w);
             if (rs_g > 0.02) {
+                let is_star_g = u.bh_col[bk].w < -5.0;
                 let dg = distance(wp_self, bp.xyz);
                 let r_vac = rs_g * 22.0 + 9.5;
-                if (dg <= rs_g * 3.8 + 1.6) {
+                if (!is_star_g && dg <= rs_g * 3.8 + 1.6) {
                     next_id = 0.0;
                     next_vol = 0.0;
                     next_age = 0.0;
                     next_sleep = 0.0;
                     break;
-                } else if (dg < r_vac) {
-                    next_vol *= mix(0.76, 0.96, dg / r_vac);
+                } else if (dg < r_vac && (!is_star_g || round(abs(next_id)) != 3.0)) {
+                    next_vol *= mix(select(0.76, 0.82, is_star_g), 0.96, dg / r_vac);
                     if (next_vol < 0.015) {
                         next_id = 0.0;
                         next_vol = 0.0;
@@ -1920,7 +1921,7 @@ fn eval_law_tg_sol(world_p: vec3<f32>, active_tg: bool) -> vec2<f32> {
             let db = distance(world_p, bp.xyz);
             if (db < rs_b * 26.0 + 10.5) {
                 tau = max(tau, 0.72);
-                if (world_p.y < bp.y + rs_b * 1.10) {
+                if (u.bh_col[bk].w >= -0.5 && world_p.y < bp.y + rs_b * 1.10) {
                     g_val = min(g_val, 0.08);
                 }
             }
@@ -1994,9 +1995,16 @@ fn grain_desired_step(s_ip: vec3<i32>, win_min: vec3<i32>, tick: f32, active_tg:
                 let r_pull_g = rsg * 26.0 + 10.5;
                 if (dg < r_pull_g && dg > 0.15) {
                     let fg = clamp(1.0 - dg / r_pull_g, 0.0, 1.0);
-                    let tang_g = normalize(vec3<f32>(-rel_g.z, 0.0, rel_g.x) + vec3<f32>(0.001, 0.0, 0.001));
-                    let bh_v = (-rel_g / dg) * (3.8 + 6.5 * fg) + tang_g * (4.2 + 5.5 * fg) + vec3<f32>(0.0, clamp(-rel_g.y * 0.95, -4.5, 4.5), 0.0);
-                    gv = vec4<f32>(gv.xyz + bh_v, min(gv.w, -3.5));
+                    let w_mode_g = u.bh_col[bkg].w;
+                    if (w_mode_g < -5.0) {
+                        let s_pol = select(1.0, -1.25, w_mode_g < -15.0);
+                        let star_gv = (rel_g / dg) * (5.2 + 8.5 * fg) * s_pol + vec3<f32>(0.0, select(2.8 * fg + 1.2, 0.0, w_mode_g < -15.0), 0.0);
+                        gv = vec4<f32>(gv.xyz + star_gv, max(gv.w, 3.6));
+                    } else {
+                        let tang_g = normalize(vec3<f32>(-rel_g.z, 0.0, rel_g.x) + vec3<f32>(0.001, 0.0, 0.001));
+                        let bh_v = (-rel_g / dg) * (3.8 + 6.5 * fg) + tang_g * (4.2 + 5.5 * fg) + vec3<f32>(0.0, clamp(-rel_g.y * 0.95, -4.5, 4.5), 0.0);
+                        gv = vec4<f32>(gv.xyz + bh_v, min(gv.w, -3.5));
+                    }
                     bh_pull = true;
                 }
             }
@@ -2430,8 +2438,9 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             let bps = u.bh_pos[bks];
             let rss = abs(bps.w);
             if (rss > 0.02) {
+                let is_bh_s = u.bh_col[bks].w >= -0.5;
                 let d_bh = distance(wp_bh, bps.xyz);
-                if ((next_id < -0.5 || abs(next_vol + 0.5) < 0.05) && d_bh <= rss * 2.15 + 0.85) {
+                if (is_bh_s && (next_id < -0.5 || abs(next_vol + 0.5) < 0.05) && d_bh <= rss * 2.15 + 0.85) {
                     next_id = 0.0;
                     next_vol = 2.2;
                     next_age = 0.0;
@@ -2839,6 +2848,21 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             next_P = 1.0;
             law_flare = max(law_flare, 1.35);
         }
+        if (abs(u.bh_pos[0].w) > 0.02) {
+            for (var bka: u32 = 0u; bka < 4u; bka = bka + 1u) {
+                let bpa = u.bh_pos[bka];
+                let rsa = abs(bpa.w);
+                if (rsa > 0.02 && u.bh_col[bka].w < -5.0) {
+                    let dsa = distance(world_p, bpa.xyz);
+                    let r_rad = rsa * 20.0 + 8.5;
+                    if (dsa < r_rad) {
+                        let fa = clamp(1.0 - dsa / r_rad, 0.0, 1.0);
+                        next_T = max(next_T, 0.24 + 0.75 * fa * fa);
+                        next_P = max(next_P, 0.92 * fa);
+                    }
+                }
+            }
+        }
 
         // Predator Cloak / Mirage, Thermal Aura, Apex Ward & All 6 Lawmancer Field Laws!
         var cloak_dn: f32 = 0.0;
@@ -3122,19 +3146,28 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                     let bp = u.bh_pos[bk];
                     let rs_f = abs(bp.w);
                     if (rs_f > 0.02) {
+                        let is_star_f = u.bh_col[bk].w < -5.0;
                         let df_b = distance(world_p, bp.xyz);
-                        let r_roche = rs_f * 28.0 + 12.5;
+                        let r_roche = select(rs_f * 28.0 + 12.5, rs_f * 30.0 + 13.5, is_star_f);
                         if (df_b < r_roche) {
-                            let wave_t = 0.85 + 0.15 * sin(df_b * 1.15 - u.time * 8.2);
+                            let wave_t = select(
+                                0.85 + 0.15 * sin(df_b * 1.15 - u.time * 8.2),
+                                0.82 + 0.18 * sin(df_b * 1.35 - u.time * 12.5),
+                                is_star_f
+                            );
                             let tidal_drive = smoothstep(r_roche, rs_f * 5.0 + 2.6, df_b) * wave_t;
                             shear = max(shear, limit_s * tidal_drive * 0.96);
                             tensile = max(tensile, limit_t * tidal_drive * 0.94);
-                            // Cleavage-guided GPU surface spalling inside the inner Roche Peel Zone (~9m -> 17m):
-                            let r_peel = rs_f * 13.5 + 5.4;
+                            if (is_star_f) {
+                                compressive = max(compressive, limit_c * tidal_drive * 0.95);
+                            }
+                            // Cleavage-guided GPU surface shattering inside the Roche / Solar-Overpressure Peel Zone:
+                            let r_peel = select(rs_f * 13.5 + 5.4, rs_f * 15.5 + 6.5, is_star_f);
                             if (has_air_face && sol.x > 0.5 && df_b < r_peel) {
                                 let peel_f = smoothstep(r_peel, rs_f * 2.2 + 1.0, df_b) * select(1.0, 1.75, bp.w < 0.0);
                                 let weak_k = clamp(1.55 / sqrt(max(struct_t, 1.4)), 0.16, 1.35) * select(1.0, 1.45, is_brittle);
-                                if (spall_hash < peel_f * weak_k * 0.18) {
+                                let peel_rate = select(0.18, 0.24, is_star_f);
+                                if (spall_hash < peel_f * weak_k * peel_rate) {
                                     shear = limit_s * 1.35;
                                 }
                             }
@@ -3894,7 +3927,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         }
     }
 
-    // 4.1. Gargantua Black Hole 3D Keplerian Accretion Whirlpool + Relativistic Radial Sink!
+    // 4.1. Gargantua Black Hole 3D Keplerian Whirlpool OR Solar Supernova Radial Radiation-Pressure Gale!
     if (abs(u.bh_pos[0].w) > 0.02) {
         for (var bk: u32 = 0u; bk < 4u; bk = bk + 1u) {
             let bp = u.bh_pos[bk];
@@ -3905,18 +3938,32 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 let r_vel = rs_v * 28.0 + 11.5;
                 if (db < r_vel && db > 0.08) {
                     let fall_b = clamp(1.0 - db / r_vel, 0.0, 1.0);
-                    let az_v = u.bh_col[bk].w + u.time * 0.14;
-                    let n_disk = normalize(vec3<f32>(cos(az_v) * 0.268, 0.963, sin(az_v) * 0.268));
-                    let h_dv = dot(rel_b, n_disk);
-                    let q_pv = rel_b - n_disk * h_dv;
-                    let tang_v = normalize(cross(n_disk, q_pv + vec3<f32>(0.001, 0.0, 0.001)));
-                    let pinch_mul = select(1.0, 1.85, bp.w < 0.0);
-                    let in_spd = (3.4 + 6.4 * fall_b) * pinch_mul;
-                    let orb_spd = (4.8 + 5.2 * sqrt(rs_v / max(db, 0.45))) * fall_b;
-                    let eq_push = -n_disk * clamp(h_dv / max(rs_v * 1.1, 0.45), -1.0, 1.0) * (3.6 * fall_b);
-                    let bh_vel = (-rel_b / db) * in_spd + tang_v * orb_spd + eq_push;
-                    next_v = mix(next_v, bh_vel, clamp(0.52 * fall_b + 0.22 * fall_b * fall_b, 0.0, 0.78));
-                    next_p = min(next_p, -3.65 * fall_b * pinch_mul);
+                    let w_mode = u.bh_col[bk].w;
+                    if (w_mode < -5.0) {
+                        // Solar Supernova Star: fierce radial outward shock-gale (flipping briefly inward on -20.0 pre-nova pinch!)
+                        let star_pol = select(1.0, -1.35, w_mode < -15.0);
+                        let gale_spd = (5.6 + 9.4 * fall_b) * star_pol;
+                        let star_vel = (rel_b / db) * gale_spd + vec3<f32>(0.0, select(2.2 * fall_b, 0.0, w_mode < -15.0), 0.0);
+                        next_v = mix(next_v, star_vel, clamp(0.55 * fall_b + 0.24 * fall_b * fall_b, 0.0, 0.82));
+                        if (w_mode < -15.0) {
+                            next_p = min(next_p, -3.50 * fall_b);
+                        } else {
+                            next_p = max(next_p, 3.85 * fall_b);
+                        }
+                    } else {
+                        let az_v = w_mode + u.time * 0.14;
+                        let n_disk = normalize(vec3<f32>(cos(az_v) * 0.268, 0.963, sin(az_v) * 0.268));
+                        let h_dv = dot(rel_b, n_disk);
+                        let q_pv = rel_b - n_disk * h_dv;
+                        let tang_v = normalize(cross(n_disk, q_pv + vec3<f32>(0.001, 0.0, 0.001)));
+                        let pinch_mul = select(1.0, 1.85, bp.w < 0.0);
+                        let in_spd = (3.4 + 6.4 * fall_b) * pinch_mul;
+                        let orb_spd = (4.8 + 5.2 * sqrt(rs_v / max(db, 0.45))) * fall_b;
+                        let eq_push = -n_disk * clamp(h_dv / max(rs_v * 1.1, 0.45), -1.0, 1.0) * (3.6 * fall_b);
+                        let bh_vel = (-rel_b / db) * in_spd + tang_v * orb_spd + eq_push;
+                        next_v = mix(next_v, bh_vel, clamp(0.52 * fall_b + 0.22 * fall_b * fall_b, 0.0, 0.78));
+                        next_p = min(next_p, -3.65 * fall_b * pinch_mul);
+                    }
                 }
             }
         }

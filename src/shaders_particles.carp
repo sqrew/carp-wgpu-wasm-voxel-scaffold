@@ -309,9 +309,20 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         p.vel += (c0 * 0.72 + c1 * 0.36) * (eddy_gain * dt);
     }
 
-    // Gargantua Black Hole relativistic Keplerian accretion spiral & Event Horizon capture!
+    // Gargantua Black Hole Keplerian accretion spiral OR Solar Supernova radial radiation-pressure gale!
     let bh_r_signed = time_params[15];
-    if (abs(bh_r_signed) > 0.02) {
+    if (bh_r_signed > 50.0) {
+        let bh_c = vec3<f32>(time_params[12], time_params[13], time_params[14]);
+        let star_r = bh_r_signed - 100.0;
+        let rel_p = p.pos - bh_c;
+        let dp_s = length(rel_p);
+        let r_gale = star_r * 30.0 + 12.5;
+        if (dp_s > 0.12 && dp_s < r_gale) {
+            let fall_s = clamp(1.0 - dp_s / r_gale, 0.0, 1.0);
+            let gale_m = (28.0 + 78.0 * star_r / max(dp_s, 0.75)) * fall_s;
+            p.vel += ((rel_p / dp_s) * gale_m + vec3<f32>(0.0, 12.0 * fall_s, 0.0)) * dt;
+        }
+    } else if (abs(bh_r_signed) > 0.02) {
         let bh_c = vec3<f32>(time_params[12], time_params[13], time_params[14]);
         let rs_p = abs(bh_r_signed);
         let rel_p = p.pos - bh_c;
@@ -1475,9 +1486,10 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         let mp = s.mat_packed;
 
         let bh_r_s = time_params[15];
-        let bh_active = abs(bh_r_s) > 0.02;
+        let star_active = bh_r_s > 50.0;
+        let bh_active = abs(bh_r_s) > 0.02 && !star_active;
         let bh_c = vec3<f32>(time_params[12], time_params[13], time_params[14]);
-        let rs_f = abs(bh_r_s);
+        let rs_f = select(abs(bh_r_s), bh_r_s - 100.0, star_active);
 
         // Case 2a: Detached Falling / Burning Ribbon (`raw_kind >= 9u`) — animates even when particles[] is asleep!
         if (raw_kind >= 9u) {
@@ -1490,7 +1502,18 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             var vy = clamp(curl_vy.y - 9.2 * dt + (wind_f.y * 4.5 + eddy3.y * 3.4) * dt, -14.0, 8.0);
             vxz = mix(vxz, vec2<f32>(wind_f.x, wind_f.z) * 11.5 + vec2<f32>(eddy3.x, eddy3.z) * 2.8, clamp(3.6 * dt, 0.0, 0.48));
 
-            if (bh_active) {
+            if (star_active) {
+                let rel_s = s.root_pos - bh_c;
+                let df_s = length(rel_s);
+                let r_gale_f = rs_f * 28.0 + 11.5;
+                if (df_s > 0.12 && df_s < r_gale_f) {
+                    let fall_s = clamp(1.0 - df_s / r_gale_f, 0.0, 1.0);
+                    let gale_v = (rel_s / df_s) * (24.0 + 38.0 * fall_s) + vec3<f32>(0.0, 8.5 * fall_s, 0.0);
+                    let k_st = clamp(7.5 * fall_s * dt, 0.0, 0.72);
+                    vxz = mix(vxz, vec2<f32>(gale_v.x, gale_v.z), k_st);
+                    vy = clamp(mix(vy, gale_v.y, k_st), -24.0, 28.0);
+                }
+            } else if (bh_active) {
                 let rel_f = s.root_pos - bh_c;
                 let df_bh = length(rel_f);
                 if (df_bh <= rs_f * 1.05) {
@@ -1555,10 +1578,11 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         let dir_y = select(-1, 1, signed_len > 0.0);
         let vox_air = textureLoad(solid_texture, wrap_i160(anchor_v + vec3<i32>(0, dir_y, 0)), 0);
 
-        let bh_dist_root = select(999.0, length(s.root_pos - bh_c), bh_active);
-        let roche_rip = bh_active && (bh_dist_root < (rs_f * 18.0 + 8.5));
+        let bh_dist_root = select(999.0, length(s.root_pos - bh_c), bh_active || star_active);
+        let roche_rip = (bh_active && (bh_dist_root < (rs_f * 18.0 + 8.5)))
+                     || (star_active && (bh_dist_root < (rs_f * 16.0 + 7.5)));
 
-        // Root mined, blasted, burned, dissolved, OR torn free by a Gargantua Black Hole's Roche limit!
+        // Root mined, blasted, burned, dissolved, OR torn free by a Black Hole's Roche limit / Solar Supernova gale!
         if (abs(vox.r) < 0.5 || vox.g > 0.05 || roche_rip) {
             let disp0 = unpack2x16float(s.disp_xz);
             let vel2 = unpack2x16float(s.vel_xz);

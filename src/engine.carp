@@ -596,12 +596,18 @@
                   grid (SpatialGrid.new-with-origin 8.0 24 36 24 (Vector3.init -64.0 (- spawn-foot-y 144.0) -64.0))
                   scratch-arena (Arena.init 16777216l)]
               (do
-                ; Upload all chunks to world texture and sync 3D textures so Frame 1 sim sees seeded fluids
+                ; Upload all L0 chunks to world texture and sync 3D textures so Frame 1 sim sees seeded fluids
                 (let [chunks (World.chunks &world)
                       num-chunks (Array.length chunks)]
                   (for [i 0 num-chunks]
                     (let [chunk (Array.unsafe-nth chunks i)]
                       (Renderer.update-chunk-texture &platform-eng &ren @(Chunk.coord-x chunk) @(Chunk.coord-y chunk) @(Chunk.coord-z chunk) (Chunk.voxel-data chunk)))))
+                ; Upload all 125 L1 (`640m` span, `4m` texel) toroidal vista clipmap chunks!
+                (let [fchunks (World.far-chunks &world)
+                      num-fchunks (Array.length fchunks)]
+                  (for [fi 0 num-fchunks]
+                    (let [fc (Array.unsafe-nth fchunks fi)]
+                      (Renderer.update-far-chunk-texture &platform-eng &ren @(Chunk.coord-x fc) @(Chunk.coord-y fc) @(Chunk.coord-z fc) (Chunk.voxel-data fc)))))
                 (Renderer.pack-buffers-to-textures! &platform-eng &ren)
                 (Camera.update-basis! (Player.camera &player))
                 
@@ -684,6 +690,8 @@
     (when (gpu-readback-is-chunk-ready)
       (let [vq (EngineState.voxels state)
             world (EngineState.world state)
+            eng (EngineState.eng state)
+            ren (EngineState.renderer state)
             qx @(VoxelQueue.sync-qx vq)
             qy @(VoxelQueue.sync-qy vq)
             qz @(VoxelQueue.sync-qz vq)
@@ -697,13 +705,55 @@
             (if (and (= qx @(Chunk.coord-x chunk))
                      (and (= qy @(Chunk.coord-y chunk))
                           (= qz @(Chunk.coord-z chunk))))
-              (gpu-readback-consume-chunk (Array.unsafe-raw (Chunk.voxel-data chunk)))
+              (let [p-raw (Array.unsafe-raw (Chunk.voxel-data chunk))]
+                (do
+                  (gpu-readback-consume-chunk p-raw)
+                  (let [fslot (World.stamp-chunk-to-far! world qx qy qz p-raw)]
+                    (when (>= fslot 0)
+                      (let [fc (Array.unsafe-nth (World.far-chunks world) fslot)]
+                        (Renderer.update-far-chunk-texture eng ren @(Chunk.coord-x fc) @(Chunk.coord-y fc) @(Chunk.coord-z fc) (Chunk.voxel-data fc)))))))
               (let [dummy (the (Ptr Float) (Arena.calloc-array (EngineState.scratch-arena state) 131072l))]
                 (do
                   (gpu-readback-consume-chunk dummy)
-                  (ChunkArchive.store! (World.archive world) qx qy qz dummy (World.next-archive-stamp! world))))))
+                  (ChunkArchive.store! (World.archive world) qx qy qz dummy (World.next-archive-stamp! world))
+                  (let [fslot (World.stamp-chunk-to-far! world qx qy qz dummy)]
+                    (when (>= fslot 0)
+                      (let [fc (Array.unsafe-nth (World.far-chunks world) fslot)]
+                        (Renderer.update-far-chunk-texture eng ren @(Chunk.coord-x fc) @(Chunk.coord-y fc) @(Chunk.coord-z fc) (Chunk.voxel-data fc)))))))))
           (let [dummy (the (Ptr Float) (Arena.calloc-array (EngineState.scratch-arena state) 131072l))]
             (gpu-readback-consume-chunk dummy))))))
+
+  ;; Streams 128m (`32^3` x `4m` texel) L1 toroidal clipmap slabs around `cam-pos` (`640m` total span!)
+  (defn stream-far-chunks-limit! [world eng ren cam-pos max-far-loads]
+    (let [fcx (Double.to-int (Double.floor (/ @(Vector3.x cam-pos) 128.0)))
+          fcy (Double.to-int (Double.floor (/ @(Vector3.y cam-pos) 128.0)))
+          fcz (Double.to-int (Double.floor (/ @(Vector3.z cam-pos) 128.0)))
+          l0-chunks (World.chunks world)
+          fchunks (World.far-chunks world)
+          noise (World.noise-state world)
+          strata (World.strata world)
+          archive (World.archive world)
+          far-loaded 0]
+      (for [ly 0 5]
+        (for [lz 0 5]
+          (for [lx 0 5]
+            (when (< far-loaded max-far-loads)
+              (let [fqx (- (+ fcx lx) 2)
+                    fqy (- (+ fcy ly) 2)
+                    fqz (- (+ fcz lz) 2)
+                    ftx (EngineState.positive-mod fqx 5)
+                    fty (EngineState.positive-mod fqy 5)
+                    ftz (EngineState.positive-mod fqz 5)
+                    slot-idx (+ ftx (+ (* fty 5) (* ftz 25)))
+                    fc (Array.unsafe-nth fchunks slot-idx)]
+                (when (or (/= @(Chunk.coord-x fc) fqx)
+                          (or (/= @(Chunk.coord-y fc) fqy)
+                              (/= @(Chunk.coord-z fc) fqz)))
+                  (let [stamp (World.next-archive-stamp! world)]
+                    (do
+                      (Chunk.populate-far! fc l0-chunks noise strata archive fqx fqy fqz stamp)
+                      (Renderer.update-far-chunk-texture eng ren fqx fqy fqz (Chunk.voxel-data fc))
+                      (set! far-loaded (inc far-loaded))))))))))))
 
   (defn stream-chunks-limit! [world eng ren cam-pos max-loads]
     (let [cx (Double.to-int (Double.floor (/ @(Vector3.x cam-pos) 32.0)))
@@ -731,13 +781,21 @@
                   (when (or (/= @(Chunk.coord-x current-chunk) qx)
                             (or (/= @(Chunk.coord-y current-chunk) qy)
                                 (/= @(Chunk.coord-z current-chunk) qz)))
-                    (let [stamp (World.next-archive-stamp! world)]
+                    (let [old-qx @(Chunk.coord-x current-chunk)
+                          old-qy @(Chunk.coord-y current-chunk)
+                          old-qz @(Chunk.coord-z current-chunk)
+                          fslot (World.stamp-chunk-to-far! world old-qx old-qy old-qz (Array.unsafe-raw (Chunk.voxel-data current-chunk)))
+                          stamp (World.next-archive-stamp! world)]
                       (do
+                        (when (>= fslot 0)
+                          (let [fc (Array.unsafe-nth (World.far-chunks world) fslot)]
+                            (Renderer.update-far-chunk-texture eng ren @(Chunk.coord-x fc) @(Chunk.coord-y fc) @(Chunk.coord-z fc) (Chunk.voxel-data fc))))
                         (Chunk.evict-and-load! current-chunk noise strata archive qx qy qz stamp)
                         (Renderer.update-chunk-texture eng ren qx qy qz (Chunk.voxel-data current-chunk))
                         (set! loaded-count (inc loaded-count))))))))))
         (when (> loaded-count 0)
-          (Renderer.pack-buffers-to-textures! eng ren)))))
+          (Renderer.pack-buffers-to-textures! eng ren))
+        (EngineState.stream-far-chunks-limit! world eng ren cam-pos (if (> max-loads 10) 125 1)))))
 
   (defn stream-chunks! [world eng ren cam-pos]
     (EngineState.stream-chunks-limit! world eng ren cam-pos 2))
@@ -2132,36 +2190,43 @@
                           bh0-z 0.0f
                           bh0-r 0.0f]
                       (do
-                        ;; Pack up to 4 active Gargantua Black Holes (`b-style == 11`) into `u.bh_pos[0..3]` (`1484..1499`) & `u.bh_col[0..3]` (`1500..1515`)!
+                        ;; Pack up to 4 active Gargantua Black Holes (`b-style == 11`, `bh_col.w >= 0`) & Solar Supernova Stars (`b-style == 10`, `bh_col.w < -5`)!
                         (for [bk 0 bcnt]
-                          (when (and (< bh-cnt 4) (= @(Array.unsafe-nth b-style bk) 11))
-                            (let [b3 (* bk 3)
-                                  c4 (* bk 4)
-                                  bx @(Array.unsafe-nth b-pos b3)
-                                  by @(Array.unsafe-nth b-pos (+ b3 1))
-                                  bz @(Array.unsafe-nth b-pos (+ b3 2))
-                                  brad @(Array.unsafe-nth b-rad bk)
-                                  blife @(Array.unsafe-nth b-life bk)
-                                  rs-raw (Float.clamp 0.24f 0.85f (* brad 0.18f))
-                                  rs-out (if (<= blife 0.36f) (- 0.0f rs-raw) rs-raw)
-                                  p-off (+ 1484 (* bh-cnt 4))
-                                  c-off (+ 1500 (* bh-cnt 4))]
-                              (do
-                                (Array.aset! uniforms p-off bx)
-                                (Array.aset! uniforms (+ p-off 1) by)
-                                (Array.aset! uniforms (+ p-off 2) bz)
-                                (Array.aset! uniforms (+ p-off 3) rs-out)
-                                (Array.aset! uniforms c-off @(Array.unsafe-nth b-col c4))
-                                (Array.aset! uniforms (+ c-off 1) @(Array.unsafe-nth b-col (+ c4 1)))
-                                (Array.aset! uniforms (+ c-off 2) @(Array.unsafe-nth b-col (+ c4 2)))
-                                (Array.aset! uniforms (+ c-off 3) (* (Float.from-int (Int.mod bk 16)) 0.785398f))
-                                (when (= bh-cnt 0)
-                                  (do
-                                    (set! bh0-x bx)
-                                    (set! bh0-y by)
-                                    (set! bh0-z bz)
-                                    (set! bh0-r rs-out)))
-                                (set! bh-cnt (+ bh-cnt 1))))))
+                          (let [bst-k @(Array.unsafe-nth b-style bk)]
+                            (when (and (< bh-cnt 4) (or (= bst-k 11) (= bst-k 10)))
+                              (let [b3 (* bk 3)
+                                    c4 (* bk 4)
+                                    bx @(Array.unsafe-nth b-pos b3)
+                                    by @(Array.unsafe-nth b-pos (+ b3 1))
+                                    bz @(Array.unsafe-nth b-pos (+ b3 2))
+                                    brad @(Array.unsafe-nth b-rad bk)
+                                    blife @(Array.unsafe-nth b-life bk)
+                                    is-star? (= bst-k 10)
+                                    rs-raw (if is-star?
+                                             (Float.clamp 0.30f 1.05f (* brad 0.24f))
+                                             (Float.clamp 0.24f 0.85f (* brad 0.18f)))
+                                    rs-out (if (<= blife 0.36f) (- 0.0f rs-raw) rs-raw)
+                                    w-tag (if is-star?
+                                            (if (<= blife 0.36f) -20.0f -10.0f)
+                                            (* (Float.from-int (Int.mod bk 16)) 0.785398f))
+                                    p-off (+ 1484 (* bh-cnt 4))
+                                    c-off (+ 1500 (* bh-cnt 4))]
+                                (do
+                                  (Array.aset! uniforms p-off bx)
+                                  (Array.aset! uniforms (+ p-off 1) by)
+                                  (Array.aset! uniforms (+ p-off 2) bz)
+                                  (Array.aset! uniforms (+ p-off 3) rs-out)
+                                  (Array.aset! uniforms c-off @(Array.unsafe-nth b-col c4))
+                                  (Array.aset! uniforms (+ c-off 1) @(Array.unsafe-nth b-col (+ c4 1)))
+                                  (Array.aset! uniforms (+ c-off 2) @(Array.unsafe-nth b-col (+ c4 2)))
+                                  (Array.aset! uniforms (+ c-off 3) w-tag)
+                                  (when (or (= bh-cnt 0) (and (not is-star?) (> bh0-r 50.0f)))
+                                    (do
+                                      (set! bh0-x bx)
+                                      (set! bh0-y by)
+                                      (set! bh0-z bz)
+                                      (set! bh0-r (if is-star? (+ 100.0f rs-raw) rs-out))))
+                                  (set! bh-cnt (+ bh-cnt 1)))))))
                         (for [zk bh-cnt 4]
                           (let [p-off (+ 1484 (* zk 4))
                                 c-off (+ 1500 (* zk 4))]
