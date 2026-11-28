@@ -43,6 +43,8 @@
   sync-qx Int
   sync-qy Int
   sync-qz Int
+  sync-frame Int
+  patch-frames (Array Int)
   wake-count Int
   wake-p0 (Array Float)
   wake-p1 (Array Float)
@@ -59,7 +61,8 @@
       (Array.replicate 256 &0.0f)
       0
       (Array.replicate 64 &0)
-      0 0 0
+      0 0 0 0
+      (Array.replicate 125 &0)
       0
       (Array.replicate 128 &0.0f)
       (Array.replicate 128 &0.0f)
@@ -537,6 +540,63 @@
         (WandBelt.grant-satchel-gem! wb gem-id))))
 )
 
+(deftype MonolithBank [
+  count Int
+  alive (Array Bool)
+  idx (Array Uint64)
+  gen (Array Uint32)
+  bound-rad (Array Float)
+  dom-mat (Array Float)
+  spec-grav (Array Float)
+  voxel-cnt (Array Int)
+  com-brick (Array Float)
+  settle-timer (Array Float)
+  age (Array Float)
+  prev-spd (Array Float)
+  bricks (Array (Array Float))
+  mat-reg-flat (Array Float)
+  meta-scratch (Array Float)
+  clump-scratch (Array Double)
+])
+
+(defmodule MonolithBank
+  (defn make []
+    (let [brick-list []
+          reg-flat (Array.replicate 2048 &0.0f)]
+      (do
+        (for [s 0 16]
+          (Array.push-back! &brick-list (Array.allocate 131072)))
+        (for [m 0 256]
+          (let [mat (Array.unsafe-nth &Materials.registry m)
+                off (* m 8)]
+            (do
+              (Array.aset! &reg-flat (+ off 0) @(Materials.Material.id mat))
+              (Array.aset! &reg-flat (+ off 1) @(Materials.Material.r mat))
+              (Array.aset! &reg-flat (+ off 2) @(Materials.Material.g mat))
+              (Array.aset! &reg-flat (+ off 3) @(Materials.Material.b mat))
+              (Array.aset! &reg-flat (+ off 4) @(Materials.Material.a mat))
+              (Array.aset! &reg-flat (+ off 5) @(Materials.Material.density mat))
+              (Array.aset! &reg-flat (+ off 6) @(Materials.Material.toughness mat))
+              (Array.aset! &reg-flat (+ off 7) 0.0f))))
+        (MonolithBank.init
+          0
+          (Array.replicate 16 &false)
+          (Array.replicate 16 &(Uint64.from-long 0l))
+          (Array.replicate 16 &(Uint32.from-long 0l))
+          (Array.replicate 16 &1.0f)
+          (Array.replicate 16 &1.0f)
+          (Array.replicate 16 &5.0f)
+          (Array.replicate 16 &0)
+          (Array.replicate 48 &16.0f)
+          (Array.replicate 16 &0.0f)
+          (Array.replicate 16 &0.0f)
+          (Array.replicate 16 &0.0f)
+          brick-list
+          reg-flat
+          (Array.replicate 16 &0.0f)
+          (Array.replicate 48 &0.0)))))
+)
+
 (deftype EngineState [
   eng Engine
   renderer Renderer
@@ -570,6 +630,7 @@
   mancers MancerBank
   wands WandBelt
   gold GoldBank
+  monoliths MonolithBank
   fsi-idx (Array Uint64)
   fsi-gen (Array Uint32)
   fsi-rho (Array Float)
@@ -652,6 +713,7 @@
                         (MancerBank.make)
                         (WandBelt.make w-seed)
                         (GoldBank.make)
+                        (MonolithBank.make)
                         (Array.replicate 256 &(Uint64.from-long 0l))
                         (Array.replicate 256 &(Uint32.from-long 0l))
                         (Array.replicate 256 &0.0f)
@@ -699,29 +761,39 @@
             ty (EngineState.positive-mod qy 5)
             tz (EngineState.positive-mod qz 5)
             slot-idx (+ tx (+ (* ty 5) (* tz 25)))
-            chunks (World.chunks world)]
-        (if (< slot-idx (Array.length chunks))
-          (let [chunk (Array.unsafe-nth chunks slot-idx)]
-            (if (and (= qx @(Chunk.coord-x chunk))
-                     (and (= qy @(Chunk.coord-y chunk))
-                          (= qz @(Chunk.coord-z chunk))))
-              (let [p-raw (Array.unsafe-raw (Chunk.voxel-data chunk))]
-                (do
-                  (gpu-readback-consume-chunk p-raw)
-                  (let [fslot (World.stamp-chunk-to-far! world qx qy qz p-raw)]
-                    (when (>= fslot 0)
-                      (let [fc (Array.unsafe-nth (World.far-chunks world) fslot)]
-                        (Renderer.update-far-chunk-texture eng ren @(Chunk.coord-x fc) @(Chunk.coord-y fc) @(Chunk.coord-z fc) (Chunk.voxel-data fc)))))))
-              (let [dummy (the (Ptr Float) (Arena.calloc-array (EngineState.scratch-arena state) 131072l))]
-                (do
-                  (gpu-readback-consume-chunk dummy)
-                  (ChunkArchive.store! (World.archive world) qx qy qz dummy (World.next-archive-stamp! world))
-                  (let [fslot (World.stamp-chunk-to-far! world qx qy qz dummy)]
-                    (when (>= fslot 0)
-                      (let [fc (Array.unsafe-nth (World.far-chunks world) fslot)]
-                        (Renderer.update-far-chunk-texture eng ren @(Chunk.coord-x fc) @(Chunk.coord-y fc) @(Chunk.coord-z fc) (Chunk.voxel-data fc)))))))))
+            chunks (World.chunks world)
+            patched-after? (and (< slot-idx 125)
+                                (>= @(Array.unsafe-nth (VoxelQueue.patch-frames vq) slot-idx)
+                                    @(VoxelQueue.sync-frame vq)))]
+        (if patched-after?
+          ;; A surgical CPU/GPU monolith erase or settle weld occurred since this async readback was requested;
+          ;; discard stale readback and re-enqueue chunk for a fresh sync!
           (let [dummy (the (Ptr Float) (Arena.calloc-array (EngineState.scratch-arena state) 131072l))]
-            (gpu-readback-consume-chunk dummy))))))
+            (do
+              (gpu-readback-consume-chunk dummy)
+              (VoxelQueue.enqueue-dirty-chunk! vq qx qy qz (+ @(EngineState.frame-count state) 2))))
+          (if (< slot-idx (Array.length chunks))
+            (let [chunk (Array.unsafe-nth chunks slot-idx)]
+              (if (and (= qx @(Chunk.coord-x chunk))
+                       (and (= qy @(Chunk.coord-y chunk))
+                            (= qz @(Chunk.coord-z chunk))))
+                (let [p-raw (Array.unsafe-raw (Chunk.voxel-data chunk))]
+                  (do
+                    (gpu-readback-consume-chunk p-raw)
+                    (let [fslot (World.stamp-chunk-to-far! world qx qy qz p-raw)]
+                      (when (>= fslot 0)
+                        (let [fc (Array.unsafe-nth (World.far-chunks world) fslot)]
+                          (Renderer.update-far-chunk-texture eng ren @(Chunk.coord-x fc) @(Chunk.coord-y fc) @(Chunk.coord-z fc) (Chunk.voxel-data fc)))))))
+                (let [dummy (the (Ptr Float) (Arena.calloc-array (EngineState.scratch-arena state) 131072l))]
+                  (do
+                    (gpu-readback-consume-chunk dummy)
+                    (ChunkArchive.store! (World.archive world) qx qy qz dummy (World.next-archive-stamp! world))
+                    (let [fslot (World.stamp-chunk-to-far! world qx qy qz dummy)]
+                      (when (>= fslot 0)
+                        (let [fc (Array.unsafe-nth (World.far-chunks world) fslot)]
+                          (Renderer.update-far-chunk-texture eng ren @(Chunk.coord-x fc) @(Chunk.coord-y fc) @(Chunk.coord-z fc) (Chunk.voxel-data fc)))))))))
+            (let [dummy (the (Ptr Float) (Arena.calloc-array (EngineState.scratch-arena state) 131072l))]
+              (gpu-readback-consume-chunk dummy)))))))
 
   ;; Streams 128m (`32^3` x `4m` texel) L1 toroidal clipmap slabs around `cam-pos` (`640m` total span!)
   (defn stream-far-chunks-limit! [world eng ren cam-pos max-far-loads]
@@ -1075,6 +1147,7 @@
 (load "systems/mancers.carp")
 (load "systems/editing.carp")
 (load "systems/wands.carp")
+(load "systems/monoliths.carp")
 
 (defmodule EngineState
 
@@ -1088,6 +1161,7 @@
           f-rho (EngineState.fsi-rho state)
           cnt @(EngineState.fsi-count state)
           o-state (MancerBank.orb-state (EngineState.mancers state))
+          mono-sgrav (MonolithBank.spec-grav (EngineState.monoliths state))
           raw-rb (gpu-readback-get-raw)
           safe-dt (if (> dt 0.001) dt 0.016)]
       (for [ei 0 cnt]
@@ -1122,6 +1196,7 @@
                               hslot (if (>= aslot 0) -1 (EnemySystem.hopper-slot-by-idx state eidx))
                               mslot (if (or (>= aslot 0) (>= hslot 0)) -1 (MancerSystem.mancer-slot-by-idx state eidx))
                               oslot (MancerSystem.orb-slot-by-idx state eidx)
+                              monoslot (MonolithSystem.slot-by-idx state eidx)
                               halo-orb? (and (>= oslot 0)
                                              (let [ost @(Array.unsafe-nth o-state oslot)]
                                                (or (= ost 1) (= ost 2))))
@@ -1147,21 +1222,24 @@
                                     (Body.apply-force! b &(Vector3.init (* cax mass) (* cay mass) (* caz mass)))
                                     (RigidBody.set-body! rb @b)
                                     (ECS.add-component! ecs &ent (CompBody.init @rb)))))
-                              ;; Passive RigidBodies (boulders, logs, ice, crystals, nuggets, matches, dropped orbs):
+                              ;; Passive RigidBodies (boulders, felled trees/icebergs/monoliths, nuggets, matches, dropped orbs):
                               (when (or (> eff-rho 0.04) (or (> fspd 0.28) (> gmag 0.08)))
                                 (let [mass (Physics.dmax 0.35 @(Body.mass b))
+                                      buoy-m (if (>= monoslot 0)
+                                               (Physics.dmax 0.35 (Double.from-float @(Array.unsafe-nth mono-sgrav monoslot)))
+                                               mass)
                                       bvel @(Body.velocity b)
                                       bvx @(Vector3.x &bvel)
                                       bvy @(Vector3.y &bvel)
                                       bvz @(Vector3.z &bvel)
-                                      buoy-ratio (Physics.clamp 0.0 2.6 (/ eff-rho mass))
+                                      buoy-ratio (Physics.clamp 0.0 2.6 (/ eff-rho buoy-m))
                                       buoy-acc (* 25.0 buoy-ratio)
                                       vy-damp (if (> eff-rho 0.08)
-                                                (* (- 0.0 bvy) (Physics.clamp 0.45 9.0 (/ (* eff-rho 2.4) mass)))
+                                                (* (- 0.0 bvy) (Physics.clamp 0.45 9.0 (/ (* eff-rho 2.4) buoy-m)))
                                                 0.0)
                                       engage-flow? (or (> eff-rho 0.06) (> fspd 0.28))
                                       drag-k (if engage-flow?
-                                               (Physics.clamp 0.35 14.0 (/ (+ 0.65 (* eff-rho 2.4)) (+ 0.45 (* mass 0.30))))
+                                               (Physics.clamp 0.35 14.0 (/ (+ 0.65 (* eff-rho 2.4)) (+ 0.45 (* buoy-m 0.30))))
                                                0.0)
                                       tvx (* fvx 5.6)
                                       tvy (* fvy 5.6)
@@ -1513,6 +1591,9 @@
                     (Pointer.set (ref-to-ptr (Camera.pos cam))
                                  (Vector3.add (RigidBody.position (CompBody.rb &cb)) &(Vector3.init 0.0 1.2 0.0)))
                   (Maybe.Nothing) ())))))
+
+        (Diagnostics.with-zone diag "Monoliths Update"
+          (MonolithSystem.update! state dt))
         
         (Diagnostics.with-zone diag "Chunk Streaming"
           (EngineState.stream-chunks! world platform-eng ren (Camera.pos cam)))
@@ -1523,8 +1604,10 @@
         (Diagnostics.with-zone diag "Wands & Projectiles"
           (WandSystem.update! state input dt))
 
-        ;; Drain any Explosive Orbs shot during WandSystem.update! on the exact same frame!
+        ;; Drain any Explosive Orbs shot during WandSystem.update! & extract Detached 3D Voxel Monoliths on Frame 0!
         (EngineState.drain-explosions! state)
+        (Diagnostics.with-zone diag "Monolith Carve Scan"
+          (MonolithSystem.process-pending-carves! state))
 
         (Diagnostics.with-zone diag "Gold & Nuggets"
           (GoldSystem.update! state dt))
@@ -1536,7 +1619,9 @@
               (when (not (gpu-readback-is-chunk-mapping))
                 (let [fc @(EngineState.frame-count state)]
                   (if (VoxelQueue.pop-ready-dirty! vq fc)
-                    (Renderer.sync-chunk-async! platform-eng ren @(VoxelQueue.sync-qx vq) @(VoxelQueue.sync-qy vq) @(VoxelQueue.sync-qz vq))
+                    (do
+                      (VoxelQueue.set-sync-frame! vq fc)
+                      (Renderer.sync-chunk-async! platform-eng ren @(VoxelQueue.sync-qx vq) @(VoxelQueue.sync-qy vq) @(VoxelQueue.sync-qz vq)))
                     (let [p-pos (Camera.pos cam)
                           px @(Vector3.x p-pos)
                           py @(Vector3.y p-pos)
@@ -1551,6 +1636,7 @@
                         (VoxelQueue.set-sync-qx! vq cx)
                         (VoxelQueue.set-sync-qy! vq cy)
                         (VoxelQueue.set-sync-qz! vq cz)
+                        (VoxelQueue.set-sync-frame! vq fc)
                         (Renderer.sync-chunk-async! platform-eng ren cx cy cz))))))))))))
 
   (defn post-update! [state]
@@ -1646,6 +1732,9 @@
               mn-dir (MancerBank.dir mbank)
               mn-trap (MancerBank.trap-timer mbank)
               mn-sup-age (MancerBank.sup-age mbank)
+              monobank (EngineState.monoliths state)
+              mono-brads (MonolithBank.bound-rad monobank)
+              mono-cbricks (MonolithBank.com-brick monobank)
               f-idx (EngineState.fsi-idx state)
               f-gen (EngineState.fsi-gen state)
               fc @(EngineState.frame-count state)
@@ -1659,7 +1748,8 @@
                       eidx (ECS.Entity.index &e)
                       aslot (CritterSystem.amoeba-slot-by-idx state eidx)
                       hslot (if (>= aslot 0) -1 (EnemySystem.hopper-slot-by-idx state eidx))
-                      mslot (if (or (>= aslot 0) (>= hslot 0)) -1 (MancerSystem.mancer-slot-by-idx state eidx))]
+                      mslot (if (or (>= aslot 0) (>= hslot 0)) -1 (MancerSystem.mancer-slot-by-idx state eidx))
+                      monoslot (if (or (>= aslot 0) (or (>= hslot 0) (>= mslot 0))) -1 (MonolithSystem.slot-by-idx state eidx))]
                   (do
                     (when (< num-entities 256)
                       (do
@@ -1735,9 +1825,41 @@
                                   (Array.aset! entities-data (+ idx 7) mr)
                                   (Array.aset! entities-data (+ idx 11) mf)))
                             _ ())
-                          (match-ref vol
-                            (Volume.Ball s)
-                              (let [egen (ECS.Entity.generation &e)
+                          (if (>= monoslot 0)
+                            ;; Pack 6-DOF Detached 3D Voxel Monolith (`pos_type.w = -2.0f`, `extents_rad = (qx, qy, qz, bound_r)`, `color = (cbx, cby, cbz, slot)`)!
+                            (let [mb3 (* monoslot 3)
+                                  mbrad @(Array.unsafe-nth mono-brads monoslot)
+                                  mcbx @(Array.unsafe-nth mono-cbricks mb3)
+                                  mcby @(Array.unsafe-nth mono-cbricks (+ mb3 1))
+                                  mcbz @(Array.unsafe-nth mono-cbricks (+ mb3 2))
+                                  cb-opt (the (Maybe CompBody) (get-component ecs &e))]
+                              (match cb-opt
+                                (Maybe.Nothing) ()
+                                (Maybe.Just cb-ent)
+                                  (let [rb-m (CompBody.rb &cb-ent)
+                                        mpos (RigidBody.position rb-m)
+                                        qn (Quaternion.normalize (RigidBody.rotation rb-m))
+                                        raw-qx (Double.to-float @(Quaternion.x &qn))
+                                        raw-qy (Double.to-float @(Quaternion.y &qn))
+                                        raw-qz (Double.to-float @(Quaternion.z &qn))
+                                        raw-qw (Double.to-float @(Quaternion.w &qn))
+                                        sgn (if (< raw-qw 0.0f) -1.0f 1.0f)]
+                                    (do
+                                      (Array.aset! entities-data (+ idx 0) (Double.to-float @(Vector3.x mpos)))
+                                      (Array.aset! entities-data (+ idx 1) (Double.to-float @(Vector3.y mpos)))
+                                      (Array.aset! entities-data (+ idx 2) (Double.to-float @(Vector3.z mpos)))
+                                      (Array.aset! entities-data (+ idx 3) -2.0f)
+                                      (Array.aset! entities-data (+ idx 4) (* raw-qx sgn))
+                                      (Array.aset! entities-data (+ idx 5) (* raw-qy sgn))
+                                      (Array.aset! entities-data (+ idx 6) (* raw-qz sgn))
+                                      (Array.aset! entities-data (+ idx 7) mbrad)
+                                      (Array.aset! entities-data (+ idx 8) mcbx)
+                                      (Array.aset! entities-data (+ idx 9) mcby)
+                                      (Array.aset! entities-data (+ idx 10) mcbz)
+                                      (Array.aset! entities-data (+ idx 11) (Float.from-int monoslot))))))
+                            (match-ref vol
+                              (Volume.Ball s)
+                                (let [egen (ECS.Entity.generation &e)
                                     is-match? (EditingSystem.match-entity? state eidx egen)
                                     oslot (MancerSystem.orb-slot-by-idx state eidx)
                                     is-fluid-orb? (and (>= oslot 0) (>= (MancerSystem.orb-mat-at state oslot) 255.5f))
@@ -1809,7 +1931,7 @@
                                   (Array.aset! entities-data (+ idx 4) (Double.to-float ex))
                                   (Array.aset! entities-data (+ idx 5) (Double.to-float ey))
                                   (Array.aset! entities-data (+ idx 6) (Double.to-float ez))
-                                  (Array.aset! entities-data (+ idx 7) 0.0f)))))))
+                                  (Array.aset! entities-data (+ idx 7) 0.0f))))))))
                     (set! num-entities (+ num-entities 1))))))
             (EngineState.set-fsi-count! state (if (< num-entities 256) num-entities 256))
             (Array.aset! uniforms 36 (Float.from-int num-entities))

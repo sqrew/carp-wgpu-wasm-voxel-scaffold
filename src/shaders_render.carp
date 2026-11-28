@@ -74,6 +74,7 @@ struct FragmentOutput {
 @group(0) @binding(10) var detail_sampler: sampler;
 @group(0) @binding(11) var curl_texture: texture_3d<f32>;
 @group(0) @binding(12) var far_solid_texture: texture_3d<f32>;
+@group(0) @binding(13) var rigid_brick_texture: texture_3d<f32>;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -1175,6 +1176,35 @@ fn eval_chunk_sdf(p_local: vec3<f32>, q_xyz: vec3<f32>, rad: f32, seed_val: f32)
     return (d_base + crag) * 0.82;
 }
 
+// 6-DOF Detached 3D Voxel Monolith SDF (`rigid_brick_texture`: 16 slots of `32x32x32` `rgba16float`)
+fn eval_monolith_sdf(p_local: vec3<f32>, q_xyz: vec3<f32>, bound_r: f32, com_brick: vec3<f32>, slot_f: f32) -> f32 {
+    let d_sph = length(p_local) - (bound_r + 1.15);
+    if (d_sph > 0.45) {
+        return d_sph;
+    }
+    let q2 = clamp(dot(q_xyz, q_xyz), 0.0, 1.0);
+    let qw = sqrt(max(0.0, 1.0 - q2));
+    let t_q = 2.0 * cross(-q_xyz, p_local);
+    let p_rot = p_local + qw * t_q + cross(-q_xyz, t_q);
+    let pb = p_rot + com_brick;
+
+    let q_box = abs(pb - vec3<f32>(16.0)) - vec3<f32>(14.8);
+    let d_box = length(max(q_box, vec3<f32>(0.0)));
+    if (d_box > 0.35) {
+        return d_box + 0.25;
+    }
+
+    let slot_z = clamp(floor(slot_f + 0.5), 0.0, 15.0) * 32.0;
+    let clamped_pb = clamp(pb, vec3<f32>(0.55), vec3<f32>(31.45));
+    let brick_uvw = vec3<f32>(
+        clamped_pb.x * (1.0 / 32.0),
+        clamped_pb.y * (1.0 / 32.0),
+        (slot_z + clamped_pb.z) * (1.0 / 512.0)
+    );
+    let raw_g = textureSampleLevel(rigid_brick_texture, voxel_sampler, brick_uvw, 0.0).g;
+    return raw_g * select(0.82, 0.62, raw_g < 2.2);
+}
+
 fn map_entities_dist(p: vec3<f32>, active_mask: u32) -> f32 {
     var rigid_d = 10000.0;
     var chunk_d = 10000.0;
@@ -1197,7 +1227,10 @@ fn map_entities_dist(p: vec3<f32>, active_mask: u32) -> f32 {
         }
         let e = s_entities[i];
         let p_local = p - e.pos_type.xyz;
-        if (e.pos_type.w < 0.5) {
+        if (e.pos_type.w < -1.5) {
+            let d = eval_monolith_sdf(p_local, e.extents_rad.xyz, e.extents_rad.w, e.color.xyz, e.color.a);
+            if (d < rigid_d) { rigid_d = d; }
+        } else if (e.pos_type.w < 0.5) {
             let d = eval_chunk_sdf(p_local, e.extents_rad.xyz, e.extents_rad.w, e.color.a);
             if (d < rigid_d) { rigid_d = d; }
             if (e.color.a >= 1.5) {
@@ -1302,7 +1335,18 @@ fn map_entities_full(
         }
         let e = s_entities[i];
         let p_local = p - e.pos_type.xyz;
-        if (e.pos_type.w < 0.5) {
+        if (e.pos_type.w < -1.5) {
+            let d = eval_monolith_sdf(p_local, e.extents_rad.xyz, e.extents_rad.w, e.color.xyz, e.color.a);
+            if (d < rigid_d) {
+                rigid_d = d;
+                rigid_col = e.color.xyz;
+                rigid_kind = -2.0;
+                rigid_fill = e.color.a;
+                rigid_center = e.pos_type.xyz;
+                rigid_pod = e.extents_rad.xyz;
+                rigid_rad = e.extents_rad.w;
+            }
+        } else if (e.pos_type.w < 0.5) {
             let d = eval_chunk_sdf(p_local, e.extents_rad.xyz, e.extents_rad.w, e.color.a);
             if (e.color.a >= 1.5) {
                 chunk_d = smin_poly(chunk_d, d, 0.22);
@@ -2125,6 +2169,113 @@ fn resolve_far_surface_mat(p: vec3<f32>, raw_n: vec3<f32>) -> FarMatSample {
     out.emissive = select(vec3<f32>(0.0), c_fb * min(m_fb.a * 0.6, 1.5), (m_fb.tags & 2097152u) != 0u);
     out.dom_id = fb_id;
     return out;
+}
+
+fn resolve_monolith_mat(pb: vec3<f32>, n_rot: vec3<f32>, slot_f: f32) -> FarMatSample {
+    let slot_z_i = i32(clamp(floor(slot_f + 0.5), 0.0, 15.0)) * 32;
+    let gf = (pb - n_rot * 0.58) - vec3<f32>(0.5);
+    let b0 = floor(gf);
+    let fr = gf - b0;
+
+    var sum_w: f32 = 0.0;
+    var best_w: f32 = -1.0;
+    var dom_id: u32 = 1u;
+    var acc_col = vec3<f32>(0.0);
+    var acc_em = vec3<f32>(0.0);
+
+    for (var dz = 0; dz <= 1; dz = dz + 1) {
+        let wz = select(1.0 - fr.z, fr.z, dz == 1);
+        for (var dy = 0; dy <= 1; dy = dy + 1) {
+            let wy = select(1.0 - fr.y, fr.y, dy == 1);
+            for (var dx = 0; dx <= 1; dx = dx + 1) {
+                let wx = select(1.0 - fr.x, fr.x, dx == 1);
+                let q = clamp(b0 + vec3<f32>(f32(dx), f32(dy), f32(dz)), vec3<f32>(0.0), vec3<f32>(31.0));
+                let tc = vec3<i32>(i32(q.x), i32(q.y), slot_z_i + i32(q.z));
+                let tv = textureLoad(rigid_brick_texture, tc, 0);
+                let cid = u32(round(abs(tv.r)));
+                if (cid >= 1u && cid <= 255u) {
+                    let w = wx * wy * wz;
+                    let m = materials[cid];
+                    var mc = vec3<f32>(m.r, m.g, m.b);
+                    var st_em = vec3<f32>(0.0);
+                    if (tv.b >= 2.5) {
+                        let slid = clamp(u32(round(tv.b)) - 2u, 1u, 8u);
+                        let smat = materials[256u + slid];
+                        let scol = vec3<f32>(smat.r, smat.g, smat.b);
+                        if (slid == 1u) {
+                            mc = mc * 0.68;
+                        } else if (slid == 4u) {
+                            mc = mix(mc * 0.42, scol, 0.55);
+                        } else if (slid == 5u) {
+                            mc = mix(mc, vec3<f32>(0.50, 0.03, 0.05), 0.65);
+                        } else {
+                            mc = mix(mc, scol, 0.55);
+                            st_em = scol * select(0.16, 0.30, slid == 6u);
+                        }
+                    }
+                    acc_col += mc * w;
+                    if ((m.tags & 2097152u) != 0u) {
+                        acc_em += mc * min(m.a * 0.6, 1.5) * w;
+                    }
+                    acc_em += st_em * w;
+                    sum_w += w;
+                    if (w > best_w) {
+                        best_w = w;
+                        dom_id = cid;
+                    }
+                }
+            }
+        }
+    }
+
+    var out: FarMatSample;
+    if (sum_w > 0.0001) {
+        let inv_w = 1.0 / sum_w;
+        out.albedo = acc_col * inv_w;
+        out.emissive = acc_em * inv_w;
+        out.dom_id = dom_id;
+        return out;
+    }
+
+    let c_deep = floor(pb - n_rot * 1.15);
+    var min_d2: f32 = 1e9;
+    var fb_id: u32 = 1u;
+    for (var kz = -1; kz <= 1; kz = kz + 1) {
+        for (var ky = -1; ky <= 1; ky = ky + 1) {
+            for (var kx = -1; kx <= 1; kx = kx + 1) {
+                let q3 = clamp(c_deep + vec3<f32>(f32(kx), f32(ky), f32(kz)), vec3<f32>(0.0), vec3<f32>(31.0));
+                let tc3 = vec3<i32>(i32(q3.x), i32(q3.y), slot_z_i + i32(q3.z));
+                let tv3 = textureLoad(rigid_brick_texture, tc3, 0);
+                let cid3 = u32(round(abs(tv3.r)));
+                if (cid3 >= 1u && cid3 <= 255u) {
+                    let d2 = f32(kx * kx + ky * ky + kz * kz);
+                    if (d2 < min_d2) {
+                        min_d2 = d2;
+                        fb_id = cid3;
+                    }
+                }
+            }
+        }
+    }
+    let m_fb = materials[fb_id];
+    let c_fb = vec3<f32>(m_fb.r, m_fb.g, m_fb.b);
+    out.albedo = c_fb;
+    out.emissive = select(vec3<f32>(0.0), c_fb * min(m_fb.a * 0.6, 1.5), (m_fb.tags & 2097152u) != 0u);
+    out.dom_id = fb_id;
+    return out;
+}
+
+fn eval_monolith_ao(pb: vec3<f32>, n_rot: vec3<f32>, slot_f: f32) -> f32 {
+    let slot_z = clamp(floor(slot_f + 0.5), 0.0, 15.0) * 32.0;
+    let p1 = clamp(pb + n_rot * 0.85, vec3<f32>(0.55), vec3<f32>(31.45));
+    let p2 = clamp(pb + n_rot * 2.15, vec3<f32>(0.55), vec3<f32>(31.45));
+    let u1 = vec3<f32>(p1.x * (1.0 / 32.0), p1.y * (1.0 / 32.0), (slot_z + p1.z) * (1.0 / 512.0));
+    let u2 = vec3<f32>(p2.x * (1.0 / 32.0), p2.y * (1.0 / 32.0), (slot_z + p2.z) * (1.0 / 512.0));
+    let d1 = textureSampleLevel(rigid_brick_texture, voxel_sampler, u1, 0.0).g;
+    let d2 = textureSampleLevel(rigid_brick_texture, voxel_sampler, u2, 0.0).g;
+    let ao1 = clamp(d1 / 0.85, 0.0, 1.0);
+    let ao2 = clamp(d2 / 2.15, 0.0, 1.0);
+    return clamp(0.28 + 0.42 * ao1 + 0.30 * ao2, 0.22, 1.0);
 }
 
 fn eval_far_sky_exposure(p: vec3<f32>, raw_n: vec3<f32>, far_max_y: f32) -> f32 {
@@ -3091,7 +3242,9 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                 let oc = e.pos_type.xyz - ro;
                 let proj = dot(oc, rd);
                 var r_bound: f32 = e.extents_rad.w * 1.38 + 0.26 + refr_pad;
-                if (e.pos_type.w > 4.5) {
+                if (e.pos_type.w < -1.5) {
+                    r_bound = e.extents_rad.w + 1.15 + refr_pad;
+                } else if (e.pos_type.w > 4.5) {
                     r_bound = e.extents_rad.w * 2.15 + 0.45 + refr_pad;
                 } else if (e.pos_type.w >= 1.5 && e.pos_type.w < 3.5) {
                     r_bound = e.extents_rad.w + length(e.extents_rad.xyz) + 0.56 + refr_pad;
@@ -3125,7 +3278,7 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                 var hit_ent_normal = vec3<f32>(0.0, 1.0, 0.0);
                 var hit_ent_gi_e: f32 = 0.0;
 
-                for (var step = 0; step < 38; step = step + 1) {
+                for (var step = 0; step < 64; step = step + 1) {
                     if (ent_t > max_ent_t) { break; }
                     let p_base_e = select(ro + rd * ent_t, bh_lens_p + bh_lens_rd * (ent_t - bh_lens_t), bh_mask != 0u && ent_t > bh_lens_t);
                     let p = select(p_base_e, meniscus_p + meniscus_rd * (ent_t - meniscus_t), ent_t > meniscus_t);
@@ -3138,7 +3291,7 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                     var ent_rad: f32 = 0.5;
                     let dist = map_entities_full(p, active_mask, &ent_c, &ent_kind, &ent_fill, &ent_center, &ent_pod, &ent_rad);
                     if (dist < 0.008) {
-                        let eps = 0.012;
+                        let eps = select(0.012, 0.085, ent_kind < -1.5);
                         let n = vec3<f32>(
                             map_entities_dist(p + vec3<f32>(eps, 0.0, 0.0), active_mask) - map_entities_dist(p - vec3<f32>(eps, 0.0, 0.0), active_mask),
                             map_entities_dist(p + vec3<f32>(0.0, eps, 0.0), active_mask) - map_entities_dist(p - vec3<f32>(0.0, eps, 0.0), active_mask),
@@ -3168,7 +3321,44 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                         }
                         let lit_env = direct + ambient + e_moon + e_gi + e_flash;
 
-                        if (ent_kind >= 7.5) {
+                        if (ent_kind < -1.5) {
+                            // 6-DOF Detached 3D Voxel Monolith: multi-material 2x2x2 brick resolve + body-locked spectral grain + local brick AO + soft sun shadow!
+                            let p_rel_m = p - ent_center;
+                            let q2_m = clamp(dot(ent_pod, ent_pod), 0.0, 1.0);
+                            let qw_m = sqrt(max(0.0, 1.0 - q2_m));
+                            let t_pm = 2.0 * cross(-ent_pod, p_rel_m);
+                            let p_rot_m = p_rel_m + qw_m * t_pm + cross(-ent_pod, t_pm);
+                            let t_nm = 2.0 * cross(-ent_pod, normal);
+                            let n_rot_m = normalize(normal + qw_m * t_nm + cross(-ent_pod, t_nm));
+                            let pb_m = p_rot_m + ent_c;
+
+                            let m_samp = resolve_monolith_mat(pb_m, n_rot_m, ent_fill);
+                            let m_ao = eval_monolith_ao(pb_m, n_rot_m, ent_fill);
+                            let sp_m = sample_spectral_3d(pb_m * 0.72);
+                            let grain_m = clamp(1.0 + sp_m.a * 0.16 + sp_m.r * 0.08, 0.80, 1.20);
+
+                            var m_sha: f32 = 1.0;
+                            if (sun_intensity > 0.002 && diffuse > 0.001) {
+                                m_sha = getShadow(p + normal * 0.38, light_dir, 0.25, 48.0, 10.0);
+                            }
+                            let mono_lit = max(vec3<f32>(0.0), direct * m_sha + (ambient + e_moon) * m_ao + e_gi + e_flash);
+                            var mono_spec = vec3<f32>(0.0);
+                            let m_id_u = m_samp.dom_id;
+                            if (m_id_u == 5u || m_id_u == 8u || m_id_u == 9u || m_id_u == 14u || m_id_u == 15u) {
+                                let refl_m = reflect(rd, normal);
+                                let spec_dir = select(normalize(-rd + vec3<f32>(0.2, 0.7, 0.2)), light_dir, sun_intensity > 0.08);
+                                let sp_pow = pow(max(dot(refl_m, spec_dir), 0.0), select(22.0, 14.0, m_id_u == 5u));
+                                let sp_tint = select(vec3<f32>(0.65, 0.75, 0.88), vec3<f32>(1.35, 1.05, 0.26), m_id_u == 5u);
+                                mono_spec = sp_tint * sp_pow * min(length(mono_lit), 2.2) * 0.55;
+                            }
+                            var mono_rgb = m_samp.albedo * grain_m * mono_lit + m_samp.emissive + mono_spec;
+                            if (hit && (voxel_hit_t - ent_t) < 0.36) {
+                                let d_rock_sm = textureSampleLevel(solid_texture, voxel_sampler, e_uvw, 0.0).g * 0.5;
+                                let sm_w = smoothstep(0.22, -0.04, d_rock_sm) * smoothstep(0.36, 0.04, voxel_hit_t - ent_t);
+                                mono_rgb = mix(mono_rgb, hit_color, sm_w * 0.65);
+                            }
+                            final_ent_color = mono_rgb;
+                        } else if (ent_kind >= 7.5) {
                             // Geometric Lawmancer Shading (8.0..13.5): Inner Sphere (Law color) + Orbiting Torus & Crown +/- (Polarity color), split 50/50 for Dual Lawmancers!
                             let p_rel = p - ent_center;
                             let s = max(ent_rad, 0.48);
@@ -3424,7 +3614,7 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                         ent_hit = true;
                         break;
                     }
-                    ent_t = ent_t + clamp(dist, 0.008, 1.05);
+                    ent_t = ent_t + clamp(dist, 0.008, 1.65);
                 }
                 if (ent_hit) {
                     hit = true;
@@ -3618,7 +3808,8 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                 textureSampleLevel(vel_texture, voxel_sampler, vec3<f32>(0.0), 0.0).r +
                 textureSampleLevel(detail_texture, detail_sampler, vec3<f32>(0.0), 0.0).r +
                 textureSampleLevel(curl_texture, detail_sampler, vec3<f32>(0.0), 0.0).r +
-                textureSampleLevel(far_solid_texture, detail_sampler, vec3<f32>(0.0), 0.0).r;
+                textureSampleLevel(far_solid_texture, detail_sampler, vec3<f32>(0.0), 0.0).r +
+                textureSampleLevel(rigid_brick_texture, voxel_sampler, vec3<f32>(0.0), 0.0).r;
     var out: FragmentOutput;
     out.color = vec4<f32>(tonemap_pbr_neutral(color) + dummy * 0.000001, 1.0);
     out.depth = final_depth;

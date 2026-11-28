@@ -23,6 +23,14 @@
   carved-gold-x Float
   carved-gold-y Float
   carved-gold-z Float
+  carve-count Int
+  carve-events (Array Float)
+  mono-active-cnt Int
+  mono-alive (Array Bool)
+  mono-idx (Array Uint64)
+  mono-gen (Array Uint32)
+  mono-clump-cnt (Array Int)
+  mono-clump-sph (Array Double)
 ])(deftype ChunkCoord [x Int y Int z Int])
 
 (deftemplate world-l0-decode-scratch-ptr (Fn [] (Ptr Float))
@@ -162,7 +170,72 @@
                     fqy (if (>= fty 3) (- fty 5) fty)
                     fqz (if (>= ftz 3) (- ftz 5) ftz)]
                 (Array.push-back! &far-chunks (Chunk.create-far &world-chunks &noise-state &strata &archive fqx fqy fqz 0))))))
-        (World.init world-chunks far-chunks 32 noise-state strata archive 0 0 0.0f 0.0f 0.0f))))
+        (World.init world-chunks far-chunks 32 noise-state strata archive 0 0 0.0f 0.0f 0.0f
+          0
+          (Array.replicate 64 &0.0f)
+          0
+          (Array.replicate 16 &false)
+          (Array.replicate 16 &(Uint64.from-long 0l))
+          (Array.replicate 16 &(Uint32.from-long 0l))
+          (Array.replicate 16 &0)
+          (Array.replicate 768 &0.0)))))
+
+  (defn record-carve! [world hx hy hz signed-r]
+    (let [cnt @(World.carve-count world)
+          evs (World.carve-events world)
+          fx (Double.to-float hx)
+          fy (Double.to-float hy)
+          fz (Double.to-float hz)
+          fr (Double.to-float signed-r)
+          ar (Float.abs fr)
+          merged? false]
+      (when (> ar 0.45f)
+        (do
+          (for [i 0 cnt]
+            (when (not merged?)
+              (let [b (* i 4)
+                    ex @(Array.unsafe-nth evs b)
+                    ey @(Array.unsafe-nth evs (+ b 1))
+                    ez @(Array.unsafe-nth evs (+ b 2))
+                    er @(Array.unsafe-nth evs (+ b 3))
+                    ear (Float.abs er)
+                    dx (- fx ex)
+                    dy (- fy ey)
+                    dz (- fz ez)
+                    d2 (+ (+ (* dx dx) (* dy dy)) (* dz dz))]
+                (when (< d2 2.25f)
+                  (let [new-ar (if (> ar ear) (+ ar 0.25f) (+ ear 0.25f))
+                        new-sr (if (or (< fr 0.0f) (< er 0.0f)) (- 0.0f new-ar) new-ar)]
+                    (do
+                      (Array.aset! evs b (* 0.5f (+ fx ex)))
+                      (Array.aset! evs (+ b 1) (* 0.5f (+ fy ey)))
+                      (Array.aset! evs (+ b 2) (* 0.5f (+ fz ez)))
+                      (Array.aset! evs (+ b 3) new-sr)
+                      (set! merged? true)))))))
+          (when (and (not merged?) (< cnt 16))
+            (let [b (* cnt 4)]
+              (do
+                (Array.aset! evs b fx)
+                (Array.aset! evs (+ b 1) fy)
+                (Array.aset! evs (+ b 2) fz)
+                (Array.aset! evs (+ b 3) fr)
+                (World.set-carve-count! world (+ cnt 1)))))))))
+
+  (defn monolith-slot-by-idx [world eidx egen]
+    (if (<= @(World.mono-active-cnt world) 0)
+      -1
+      (let [alv (World.mono-alive world)
+            idxs (World.mono-idx world)
+            gens (World.mono-gen world)
+            found -1]
+        (do
+          (for [s 0 16]
+            (when (and (< found 0)
+                       (and @(Array.unsafe-nth alv s)
+                            (and (Uint64.= eidx @(Array.unsafe-nth idxs s))
+                                 (Uint32.= egen @(Array.unsafe-nth gens s)))))
+              (set! found s)))
+          found))))
 
   (defn positive-mod [n m]
     (let [r (Int.mod n m)]
@@ -345,5 +418,7 @@
               (World.set-carved-gold-x! world cx)
               (World.set-carved-gold-y! world cy)
               (World.set-carved-gold-z! world cz))))
+        (when (and carve? (not (Array.empty? &modified)))
+          (World.record-carve! world hx hy hz radius))
         modified)))
 )
