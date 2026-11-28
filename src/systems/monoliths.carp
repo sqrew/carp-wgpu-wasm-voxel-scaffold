@@ -500,7 +500,37 @@
                            if (ad < 0.08f) ad = 0.08f;
                            if (ad > 16.0f) ad = 16.0f;
                            brick_out[bo + 1] = ad;
+                           s_mono_dt[bi] = 0.0f;
+                       } else {
+                           s_mono_dt[bi] = 16.0f;
                        }
+                   }
+
+                   /* True post-cut interior Euclidean distance transform so freshly severed faces & clump spheres never protrude! */
+                   mono_run_chamfer_dt(s_mono_dt, 32, 32, 32);
+                   for (int bi = 0; bi < 32768; ++bi) {
+                       int bo = bi << 2;
+                       if (brick_out[bo] >= 0.5f) {
+                           float idist = s_mono_dt[bi];
+                           float bound_sdf = -(idist - 0.46f);
+                           if (bound_sdf > -0.14f) bound_sdf = -0.14f;
+                           if (brick_out[bo + 1] < bound_sdf) {
+                               brick_out[bo + 1] = bound_sdf;
+                           }
+                       }
+                   }
+                   for (int i = 0; i < tail; ++i) {
+                       int bx = s_mono_q[i * 3 + 0] - orig_x;
+                       int by = s_mono_q[i * 3 + 1] - orig_y;
+                       int bz = s_mono_q[i * 3 + 2] - orig_z;
+                       float idist = 1.0f;
+                       if (bx >= 1 && bx <= 30 && by >= 1 && by <= 30 && bz >= 1 && bz <= 30) {
+                           idist = s_mono_dt[(bz << 10) + (by << 5) + bx];
+                       }
+                       float rad_in = idist - 0.54f;
+                       if (rad_in < 0.38f) rad_in = 0.38f;
+                       if (rad_in > 1.60f) rad_in = 1.60f;
+                       s_mono_q_sdf[i] = rad_in;
                    }
 
                    int dom_mid = 1;
@@ -521,21 +551,21 @@
                        double d2 = lx * lx + ly * ly + lz * lz;
                        double d  = sqrt(d2) + 0.88;
                        if (d > max_r) max_r = d;
-                       sum_r2 += (double)s_mono_q_rho[i] * (d2 + 0.45);
+                       sum_r2 += (double)s_mono_q_rho[i] * (d2 + 0.65);
                    }
 
-                   /* Greedy Farthest-Coverage Medial-Axis Sphere-Clump (1..12 spheres) */
+                   /* Greedy Farthest-Coverage Medial-Axis Sphere-Clump (up to 8 well-spaced inscribed spheres) */
                    int nsph = 0;
-                   for (int s = 0; s < 12; ++s) {
+                   for (int s = 0; s < 8; ++s) {
                        int best_i = -1;
                        double best_sc = -1e9;
                        for (int i = 0; i < tail; ++i) {
                            double lx = ((double)s_mono_q[i * 3 + 0] + 0.5) - com_wx;
                            double ly = ((double)s_mono_q[i * 3 + 1] + 0.5) - com_wy;
                            double lz = ((double)s_mono_q[i * 3 + 2] + 0.5) - com_wz;
-                           double ri = fmin(2.25, fmax(0.46, (double)(-s_mono_q_sdf[i]) + 0.22));
+                           double ri = (double)s_mono_q_sdf[i];
                            if (s == 0) {
-                               double sc0 = sqrt(lx * lx + ly * ly + lz * lz) + 0.55 * ri;
+                               double sc0 = sqrt(lx * lx + ly * ly + lz * lz) + 0.75 * ri;
                                if (sc0 > best_sc) { best_sc = sc0; best_i = i; }
                            } else {
                                double min_cov = 1e9;
@@ -544,11 +574,11 @@
                                    double dy = ly - clump_out[prev * 4 + 1];
                                    double dz = lz - clump_out[prev * 4 + 2];
                                    double rp = clump_out[prev * 4 + 3];
-                                   double gap = sqrt(dx * dx + dy * dy + dz * dz) - 0.72 * rp;
+                                   double gap = sqrt(dx * dx + dy * dy + dz * dz) - 0.82 * rp;
                                    if (gap < min_cov) min_cov = gap;
                                }
-                               double sc = min_cov + 0.30 * ri;
-                               if (min_cov > 0.32 && sc > best_sc) {
+                               double sc = min_cov + 0.55 * ri;
+                               if (min_cov > 0.52 && sc > best_sc) {
                                    best_sc = sc;
                                    best_i = i;
                                }
@@ -558,7 +588,7 @@
                        double bx_l = ((double)s_mono_q[best_i * 3 + 0] + 0.5) - com_wx;
                        double by_l = ((double)s_mono_q[best_i * 3 + 1] + 0.5) - com_wy;
                        double bz_l = ((double)s_mono_q[best_i * 3 + 2] + 0.5) - com_wz;
-                       double br_l = fmin(2.25, fmax(0.46, (double)(-s_mono_q_sdf[best_i]) + 0.22));
+                       double br_l = (double)s_mono_q_sdf[best_i];
                        clump_out[nsph * 4 + 0] = bx_l;
                        clump_out[nsph * 4 + 1] = by_l;
                        clump_out[nsph * 4 + 2] = bz_l;
@@ -568,7 +598,7 @@
 
                    double spec_g   = sum_m / (double)tail;
                    double tot_mass = spec_g * (1.0 + 0.20 * sqrt((double)tail));
-                   double inertia  = fmax(0.40, tot_mass * (sum_r2 / sum_m) * 0.68);
+                   double inertia  = fmax(1.20, tot_mass * fmax(1.15, (sum_r2 / sum_m) * 1.15));
 
                    meta_out[0]  = (float)com_wx;
                    meta_out[1]  = (float)com_wy;
@@ -848,9 +878,9 @@
           tinert (Double.from-float @(Array.unsafe-nth meta 10))
           nsph   (Int.clamp 1 12 (Float.to-int (+ @(Array.unsafe-nth meta 11) 0.5f)))
           spawn-pos (Vector3.init (Double.from-float com-wx) (Double.from-float com-wy) (Double.from-float com-wz))
-          restit (* 0.35 (Materials.boulder-restitution dom-m))
-          fric   (Physics.dmax 0.52 (Materials.boulder-friction dom-m))
-          rb     (RigidBody.new @&spawn-pos (Quaternion.identity) tmass restit fric 0.06 0.12 tinert)
+          restit 0.0
+          fric   (Physics.dmax 0.65 (Materials.boulder-friction dom-m))
+          rb     (RigidBody.new @&spawn-pos (Quaternion.identity) tmass restit fric 0.03 0.002 tinert)
           b-ref  (RigidBody.body &rb)
           dx-c   (Double.from-float (- com-wx hx))
           dy-c   (Double.from-float (- com-wy hy))
@@ -866,8 +896,8 @@
                      (Vector3.init (* (* dx-c inv-d) hv)
                                    (+ (* (* dy-c inv-d) hv) 3.4)
                                    (* (* dz-c inv-d) hv)))
-                   (Vector3.init (* nx-h 0.35) -0.25 (* nz-h 0.35)))
-          tip-w  (if blast? 1.85 0.62)
+                   (Vector3.init (* nx-h 0.22) -0.08 (* nz-h 0.22)))
+          tip-w  (if blast? 1.55 0.34)
           init-w (Vector3.init (* nz-h tip-w) 0.0 (* (- 0.0 nx-h) tip-w))
           ent    (GameWorld.create-entity! ecs)
           eidx   (ECS.Entity.index &ent)
@@ -1037,16 +1067,16 @@
                               (Array.aset! pspds ms f-spd)
 
                               ;; 2. Heavy Ground/Wall Slam Dust, Shockwave Wake & Explosive Shatter!
-                              (when (and (> decel 3.4f) (> cur-age 0.08f))
+                              (when (and (> decel 3.8f) (> cur-age 0.12f))
                                 (let [fx (Double.to-float px)
                                       fy (Double.to-float py)
                                       fz (Double.to-float pz)
                                       wrad (Float.clamp 2.2f 6.5f (* brad 0.95f))
-                                      rpush (Float.clamp 0.65f 2.45f (* decel 0.14f))]
+                                      rpush (Float.clamp 0.55f 1.85f (* decel 0.11f))]
                                   (do
                                     (ParticleSystem.emit-dust! ps fx (- fy (* brad 0.35f)) fz (Int.clamp 8 32 (/ vcnt 10)))
                                     (ParticleSystem.emit-debris! ps fx fy fz 0.0f 1.0f 0.0f (Int.clamp 4 16 (/ vcnt 20)))
-                                    (EngineState.push-wake-capsule! state fx fy fz fx (+ fy 0.25f) fz wrad rpush 0.0f 0.45f 0.0f (* rpush 0.55f))
+                                    (EngineState.push-wake-capsule! state fx fy fz fx (+ fy 0.25f) fz wrad rpush 0.0f 0.25f 0.0f 0.0f)
                                     (when (and (> decel 11.5f) (Materials.explosive? dmat))
                                       (do
                                         (EngineState.enqueue-explosion! state fx fy fz (Float.clamp 2.8f 6.4f (* brad 0.85f)) 1.15f -1)

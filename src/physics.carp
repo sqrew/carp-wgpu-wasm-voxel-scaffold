@@ -144,6 +144,54 @@
           g-mag (Double.sqrt (+ (+ (* gx gx) (* gy gy)) (* gz gz)))]
       (/ raw-d (Physics.dmax 0.35 g-mag))))
 
+  (defn sample-sdf-hermite [world p]
+    (let [tx   (- @(Vector3.x p) 0.5)
+          ty   (- @(Vector3.y p) 0.5)
+          tz   (- @(Vector3.z p) 0.5)
+          c0-x (Double.to-int (Double.floor tx))
+          c0-y (Double.to-int (Double.floor ty))
+          c0-z (Double.to-int (Double.floor tz))
+          rx   (- tx (Double.from-int c0-x))
+          ry   (- ty (Double.from-int c0-y))
+          rz   (- tz (Double.from-int c0-z))
+          fx   (* (* rx rx) (- 3.0 (* 2.0 rx)))
+          fy   (* (* ry ry) (- 3.0 (* 2.0 ry)))
+          fz   (* (* rz rz) (- 3.0 (* 2.0 rz)))
+          v0   (Double.from-float (Physics.sample-sdf-at world c0-x c0-y c0-z))
+          v1   (Double.from-float (Physics.sample-sdf-at world (inc c0-x) c0-y c0-z))
+          v2   (Double.from-float (Physics.sample-sdf-at world c0-x (inc c0-y) c0-z))
+          v3   (Double.from-float (Physics.sample-sdf-at world (inc c0-x) (inc c0-y) c0-z))
+          v4   (Double.from-float (Physics.sample-sdf-at world c0-x c0-y (inc c0-z)))
+          v5   (Double.from-float (Physics.sample-sdf-at world (inc c0-x) c0-y (inc c0-z)))
+          v6   (Double.from-float (Physics.sample-sdf-at world c0-x (inc c0-y) (inc c0-z)))
+          v7   (Double.from-float (Physics.sample-sdf-at world (inc c0-x) (inc c0-y) (inc c0-z)))
+          v-01 (+ v0 (* fx (- v1 v0)))
+          v-23 (+ v2 (* fx (- v3 v2)))
+          v-45 (+ v4 (* fx (- v5 v4)))
+          v-67 (+ v6 (* fx (- v7 v6)))
+          v-y0 (+ v-01 (* fy (- v-23 v-01)))
+          v-y1 (+ v-45 (* fy (- v-67 v-45)))]
+      (+ v-y0 (* fz (- v-y1 v-y0)))))
+
+  (defn sample-monolith-sdf [world p]
+    (let [eps   0.85
+          px    @(Vector3.x p)
+          py    @(Vector3.y p)
+          pz    @(Vector3.z p)
+          raw-d (Physics.sample-sdf-hermite world p)
+          dx-p  (Vector3.init (+ px eps) py pz)
+          dx-n  (Vector3.init (- px eps) py pz)
+          dy-p  (Vector3.init px (+ py eps) pz)
+          dy-n  (Vector3.init px (- py eps) pz)
+          dz-p  (Vector3.init px py (+ pz eps))
+          dz-n  (Vector3.init px py (- pz eps))
+          inv2e (/ 1.0 (* 2.0 eps))
+          gx    (* (- (Physics.sample-sdf-hermite world &dx-p) (Physics.sample-sdf-hermite world &dx-n)) inv2e)
+          gy    (* (- (Physics.sample-sdf-hermite world &dy-p) (Physics.sample-sdf-hermite world &dy-n)) inv2e)
+          gz    (* (- (Physics.sample-sdf-hermite world &dz-p) (Physics.sample-sdf-hermite world &dz-n)) inv2e)
+          g-mag (Double.sqrt (+ (+ (* gx gx) (* gy gy)) (* gz gz)))]
+      (/ raw-d (Physics.dmax 0.55 g-mag))))
+
   (defn smooth-sdf-normal [world p]
     (let [eps 0.55
           px @(Vector3.x p)
@@ -364,24 +412,30 @@
               (let [sdf-cts (the (Array Contact) [])]
                 (do
                   (if (>= mslot-a 0)
-                    ;; Detached 3D Voxel Monolith: 6-DOF Medial-Axis Sphere-Clump SDF contacts with true lever-arm torque!
-                    (let [nsph @(Array.unsafe-nth c-cnts mslot-a)
-                          base (* mslot-a 48)]
+                    ;; Detached 3D Voxel Monolith: 6-DOF Medial-Axis Sphere-Clump SDF contacts with 4cm resting deadzone (zero jumping-bean hops!)
+                    (let [nsph      @(Array.unsafe-nth c-cnts mslot-a)
+                          base      (* mslot-a 48)
+                          mono-skin (Physics.dmin 0.16 (+ 0.02 spd-step))]
                       (for [si 0 nsph]
-                        (let [off4  (+ base (* si 4))
-                              loc-s (Vector3.init @(Array.unsafe-nth c-sphs off4)
-                                                  @(Array.unsafe-nth c-sphs (+ off4 1))
-                                                  @(Array.unsafe-nth c-sphs (+ off4 2)))
-                              rad-s @(Array.unsafe-nth c-sphs (+ off4 3))
-                              off-w (Quaternion.rotate rot &loc-s)
-                              sph-w (Vector3.add pos &off-w)
-                              d     (Physics.sample-euclidean-sdf world &sph-w)]
-                          (when (< d (+ rad-s spec-skin))
-                            (let [pen-d  (Physics.dmin 0.45 (- rad-s d))
+                        (let [off4    (+ base (* si 4))
+                              loc-s   (Vector3.init @(Array.unsafe-nth c-sphs off4)
+                                                    @(Array.unsafe-nth c-sphs (+ off4 1))
+                                                    @(Array.unsafe-nth c-sphs (+ off4 2)))
+                              rad-s   @(Array.unsafe-nth c-sphs (+ off4 3))
+                              off-w   (Quaternion.rotate rot &loc-s)
+                              sph-w   (Vector3.add pos &off-w)
+                              d       (Physics.sample-monolith-sdf world &sph-w)
+                              raw-pen (- (- rad-s 0.01) d)]
+                          (when (> raw-pen (- 0.0 mono-skin))
+                            (let [pen-d  (if (< raw-pen 0.0)
+                                           raw-pen
+                                           (if (<= raw-pen 0.045)
+                                             0.0
+                                             (Physics.dmin 0.06 (* 0.22 (- raw-pen 0.045)))))
                                   normal (Physics.smooth-sdf-normal world &sph-w)
                                   cp     (Vector3.sub &sph-w &(Vector3.mul &normal rad-s))]
                               (do
-                                (when (and (< d (+ rad-s 0.06)) (> @(Vector3.y &normal) 0.48))
+                                (when (and (> raw-pen -0.08) (> @(Vector3.y &normal) 0.46))
                                   (when (has-component? game-world &e CompGrounded)
                                     (ECS.add-component! game-world &e (CompGrounded.init true))))
                                 (Array.push-back! &sdf-cts (Contact.init pen-d cp normal))))))))
@@ -450,11 +504,12 @@
                             other-ent (ECS.Entity.init (Handle.init other-idx other-gen))
                             mslot-b   (World.monolith-slot-by-idx world other-idx other-gen)]
                         (if (or (>= mslot-a 0) (>= mslot-b 0))
-                          ;; Exact rotated Medial-Axis Sphere-Clump narrowphase (walkable bridges/logs & monolith-vs-monolith stacking!)
+                          ;; Exact rotated Medial-Axis Sphere-Clump + GJK/EPA narrowphase (walkable bridges/logs, crates & monolith stacking!)
                           (let [rb-b      (Array.unsafe-nth bodies bj)
                                 pos-b     (RigidBody.position rb-b)
                                 rot-b     (RigidBody.rotation rb-b)
                                 other-pl? (has-component? game-world &other-ent CompPlayer)
+                                id-q      (Quaternion.identity)
                                 pair-cts  (the (Array Contact) [])]
                             (do
                               (if (and (>= mslot-a 0) (>= mslot-b 0))
@@ -482,41 +537,39 @@
                                     (match other-cv-opt
                                       (Maybe.Nothing) ()
                                       (Maybe.Just other-cv)
-                                        (let [rad-b (match-ref (CompVolume.vol &other-cv)
-                                                      (Volume.Ball sb) @(Sphere.radius sb)
-                                                      _ 0.5)
-                                              na    @(Array.unsafe-nth c-cnts mslot-a)
-                                              ba    (* mslot-a 48)]
+                                        (let [dy-b    (if other-pl? 0.525 0.0)
+                                              pos-b-e (Vector3.add pos-b &(Vector3.init 0.0 dy-b 0.0))
+                                              sh-b    (Physics.volume-to-convex (CompVolume.vol &other-cv) other-pl?)
+                                              na      @(Array.unsafe-nth c-cnts mslot-a)
+                                              ba      (* mslot-a 48)]
                                           (for [ia 0 na]
-                                            (let [oa (+ ba (* ia 4))
-                                                  la (Vector3.init @(Array.unsafe-nth c-sphs oa)
-                                                                   @(Array.unsafe-nth c-sphs (+ oa 1))
-                                                                   @(Array.unsafe-nth c-sphs (+ oa 2)))
-                                                  ra @(Array.unsafe-nth c-sphs (+ oa 3))
-                                                  ca (Vector3.add pos &(Quaternion.rotate rot &la))]
-                                              (do
-                                                (Physics.push-sphere-pair! &pair-cts &ca ra pos-b rad-b 0.05)
-                                                (when other-pl?
-                                                  (let [hb (Vector3.add pos-b &(Vector3.init 0.0 1.05 0.0))]
-                                                    (Physics.push-sphere-pair! &pair-cts &ca ra &hb 0.44 0.05)))))))))
+                                            (let [oa   (+ ba (* ia 4))
+                                                  la   (Vector3.init @(Array.unsafe-nth c-sphs oa)
+                                                                     @(Array.unsafe-nth c-sphs (+ oa 1))
+                                                                     @(Array.unsafe-nth c-sphs (+ oa 2)))
+                                                  ra   @(Array.unsafe-nth c-sphs (+ oa 3))
+                                                  ca   (Vector3.add pos &(Quaternion.rotate rot &la))
+                                                  sh-a (ConvexShape.sphere ra)
+                                                  cts  (GJKEPA.collide-shapes &sh-a &ca &id-q &sh-b &pos-b-e rot-b 0.04)]
+                                              (for [ck 0 (Array.length &cts)]
+                                                (Array.push-back! &pair-cts @(Array.unsafe-nth &cts ck))))))))
                                   ;; mslot-b >= 0 and mslot-a < 0
-                                  (let [rad-a (match-ref vol
-                                                (Volume.Ball sa) @(Sphere.radius sa)
-                                                _ 0.5)
-                                        nb    @(Array.unsafe-nth c-cnts mslot-b)
-                                        bb    (* mslot-b 48)]
+                                  (let [dy-a    (if is-player 0.525 0.0)
+                                        pos-a-e (Vector3.add pos &(Vector3.init 0.0 dy-a 0.0))
+                                        sh-a    (Physics.volume-to-convex vol is-player)
+                                        nb      @(Array.unsafe-nth c-cnts mslot-b)
+                                        bb      (* mslot-b 48)]
                                     (for [ib 0 nb]
-                                      (let [ob (+ bb (* ib 4))
-                                            lb (Vector3.init @(Array.unsafe-nth c-sphs ob)
-                                                             @(Array.unsafe-nth c-sphs (+ ob 1))
-                                                             @(Array.unsafe-nth c-sphs (+ ob 2)))
+                                      (let [ob   (+ bb (* ib 4))
+                                            lb   (Vector3.init @(Array.unsafe-nth c-sphs ob)
+                                                               @(Array.unsafe-nth c-sphs (+ ob 1))
+                                                               @(Array.unsafe-nth c-sphs (+ ob 2)))
                                             rb-r @(Array.unsafe-nth c-sphs (+ ob 3))
-                                            cb-p (Vector3.add pos-b &(Quaternion.rotate rot-b &lb))]
-                                        (do
-                                          (Physics.push-sphere-pair! &pair-cts pos rad-a &cb-p rb-r 0.05)
-                                          (when is-player
-                                            (let [ha (Vector3.add pos &(Vector3.init 0.0 1.05 0.0))]
-                                              (Physics.push-sphere-pair! &pair-cts &ha 0.44 &cb-p rb-r 0.05)))))))))
+                                            cb-p (Vector3.add pos-b &(Quaternion.rotate rot-b &lb))
+                                            sh-b (ConvexShape.sphere rb-r)
+                                            cts  (GJKEPA.collide-shapes &sh-a &pos-a-e rot &sh-b &cb-p &id-q 0.04)]
+                                        (for [ck 0 (Array.length &cts)]
+                                          (Array.push-back! &pair-cts @(Array.unsafe-nth &cts ck))))))))
                               (when (not (Array.empty? &pair-cts))
                                 (AVBD.push-contacts! constraints bodies bi bj &pair-cts))))
                           (let [other-pl? (has-component? game-world &other-ent CompPlayer)]
@@ -527,26 +580,80 @@
                   (set! c (+ c 1)))))
             (set! cur-bi (+ cur-bi 1)))))))
 
-  (defn avbd-writeback-pass! [game-world bodies constraints ent-idxs ent-gens]
-    (let [wb-i   0
-          n-ents (Array.length bodies)
-          n-cons (Array.length constraints)]
+  (defn avbd-writeback-pass! [world game-world bodies constraints ent-idxs ent-gens fixed-dt]
+    (let [wb-i      0
+          n-ents    (Array.length bodies)
+          n-cons    (Array.length constraints)
+          floor-sup (Array.replicate (if (> n-ents 1) n-ents 1) &0)]
       (do
+        ;; Count active upward floor support contacts per body (zero asymmetric lever impulses!)
+        (for [ci 0 n-cons]
+          (let [c (Array.unsafe-nth constraints ci)]
+            (when (and (= @(AVBDConstraint.kind c) AVBD_CONTACT)
+                       (> @(AVBDConstraint.lambda-n c) 0.0001))
+              (let [ia @(AVBDConstraint.body-a c)
+                    ib @(AVBDConstraint.body-b c)
+                    ny @(Vector3.y (AVBDConstraint.normal c))]
+                (do
+                  (when (and (< ia n-ents) (> ny 0.46))
+                    (Array.aset! &floor-sup ia (+ @(Array.unsafe-nth &floor-sup ia) 1)))
+                  (when (and (>= ib 0) (and (< ib n-ents) (< ny -0.46)))
+                    (Array.aset! &floor-sup ib (+ @(Array.unsafe-nth &floor-sup ib) 1))))))))
+
         (query game-world (e (cb CompBody) (cv CompVolume))
           (do
             (when (< wb-i n-ents)
               (let [solved-rb @(Array.unsafe-nth bodies wb-i)
-                    new-pos   (RigidBody.position &solved-rb)
+                    eidx      (ECS.Entity.index &e)
+                    egen      (ECS.Entity.generation &e)
+                    mslot     (World.monolith-slot-by-idx world eidx egen)
                     vol       (CompVolume.vol cv)]
                 (do
-                  (match-ref vol
-                    (Volume.Ball s) (Sphere.set-center! s @new-pos)
-                    (Volume.Box bx)
-                      (let [he (Vector3.mul &(Vector3.sub (AABB.max bx) (AABB.min bx)) 0.5)]
-                        (do
-                          (AABB.set-min! bx (Vector3.sub new-pos &he))
-                          (AABB.set-max! bx (Vector3.add new-pos &he))))
-                    _ ())
+                  ;; Whole-body COM Grounded Hop Suppression & Cave-Wedge Pinch Guard for Monoliths!
+                  (when (>= mslot 0)
+                    (let [pre-rb    (CompBody.rb cb)
+                          pre-b     (RigidBody.body pre-rb)
+                          pre-pos   @(RigidBody.position pre-rb)
+                          pre-vel   @(Body.velocity pre-b)
+                          pre-vy    @(Vector3.y &pre-vel)
+                          pre-v     (Vector3.mag &pre-vel)
+                          pre-w     (Vector3.mag (Body.angular-velocity pre-b))
+                          sup-cnt   @(Array.unsafe-nth &floor-sup wb-i)
+                          max-v     (Physics.dmin 26.0 (+ pre-v (+ 1.65 (* 30.0 fixed-dt))))
+                          max-w     (Physics.dmin 6.5 (+ pre-w 1.85))
+                          sb        (RigidBody.body &solved-rb)
+                          sv0       @(Body.velocity sb)
+                          sw0       @(Body.angular-velocity sb)
+                          ;; Never allow static floor contacts to kick COM upward (`sv.y > 0`) when resting/landing!
+                          clamped-y (if (and (> sup-cnt 0) (and (> pre-vy -3.2) (> @(Vector3.y &sv0) (Physics.dmax 0.0 pre-vy))))
+                                      (Physics.dmax 0.0 pre-vy)
+                                      @(Vector3.y &sv0))
+                          sv1       (Vector3.init @(Vector3.x &sv0) clamped-y @(Vector3.z &sv0))
+                          w-decay   (if (>= sup-cnt 2) 0.84 (if (= sup-cnt 1) 0.94 1.0))
+                          sw1       (Vector3.mul &sw0 w-decay)
+                          sv-mag    (Vector3.mag &sv1)
+                          sw-mag    (Vector3.mag &sw1)
+                          sv-fin    (if (> sv-mag max-v) (Vector3.mul &sv1 (/ max-v sv-mag)) sv1)
+                          sw-fin    (if (> sw-mag max-w) (Vector3.mul &sw1 (/ max-w sw-mag)) sw1)
+                          cur-p     @(RigidBody.position &solved-rb)
+                          dp        (Vector3.sub &cur-p &pre-pos)
+                          dp-mag    (Vector3.mag &dp)
+                          max-step  (Physics.dmax 0.28 (* max-v (* fixed-dt 1.35)))]
+                      (do
+                        (when (> dp-mag max-step)
+                          (RigidBody.set-position! &solved-rb (Vector3.add &pre-pos &(Vector3.mul &dp (/ max-step dp-mag)))))
+                        (Body.set-velocity! sb sv-fin)
+                        (Body.set-angular-velocity! sb sw-fin)
+                        (RigidBody.set-body! &solved-rb @sb))))
+                  (let [new-pos (RigidBody.position &solved-rb)]
+                    (match-ref vol
+                      (Volume.Ball s) (Sphere.set-center! s @new-pos)
+                      (Volume.Box bx)
+                        (let [he (Vector3.mul &(Vector3.sub (AABB.max bx) (AABB.min bx)) 0.5)]
+                          (do
+                            (AABB.set-min! bx (Vector3.sub new-pos &he))
+                            (AABB.set-max! bx (Vector3.add new-pos &he))))
+                      _ ()))
                   (ECS.add-component! game-world &e (CompBody.init solved-rb)))))
             (set! wb-i (+ wb-i 1))))
 
@@ -588,6 +695,6 @@
           (Physics.avbd-index-pass! game-world grid &bvh &bodies &ent-idxs &ent-gens fixed-dt)
           (Physics.avbd-gather-pass! world game-world &bvh &bodies &constraints &ent-idxs &ent-gens fixed-dt)
           (AVBD.step! &bodies &constraints fixed-dt avbd-sweeps)
-          (Physics.avbd-writeback-pass! game-world &bodies &constraints &ent-idxs &ent-gens)))))
+          (Physics.avbd-writeback-pass! world game-world &bodies &constraints &ent-idxs &ent-gens fixed-dt)))))
 
 )
