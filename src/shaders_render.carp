@@ -77,6 +77,7 @@ struct FragmentOutput {
 @group(0) @binding(12) var far_solid_texture: texture_3d<f32>;
 @group(0) @binding(13) var rigid_brick_texture: texture_3d<f32>;
 @group(0) @binding(14) var media_texture: texture_3d<f32>;
+@group(0) @binding(15) var light_sh1_texture: texture_3d<f32>;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -1624,6 +1625,10 @@ fn sample_gi_world(q: vec3<f32>) -> vec3<f32> {
     return textureSampleLevel(light_texture, voxel_sampler, wrap_world_uvw(q), 0.0).rgb;
 }
 
+fn sample_gi_sh1_world(q: vec3<f32>) -> vec4<f32> {
+    return textureSampleLevel(light_sh1_texture, detail_sampler, fract(q * (1.0 / 160.0)), 0.0);
+}
+
 fn sample_meniscus_normal(p: vec3<f32>, v_flow: vec3<f32>, l_spd: f32, solid_dist: f32, t_dist: f32, out_ripple: ptr<function, f32>) -> vec3<f32> {
     let eps_m = 1.15;
     let gx_n = textureSampleLevel(liquid_texture, voxel_sampler, wrap_world_uvw(p - vec3<f32>(eps_m, 0.0, 0.0)), 0.0).g;
@@ -2674,10 +2679,23 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                     let sky_refl = mix(horizon_color, space_color, pow(max(0.0, refl_d.y), 0.60)) * m_sky;
                     var refl_env = max(vec3<f32>(0.0), sky_refl + gi_r1 * 0.68 + gi_r2 * 0.42 + vec3<f32>(0.03, 0.04, 0.06) * l_amb * mix(0.25, 1.0, m_sky));
 
-                    // Sun + Player Headlamp wet meniscus specular glints
+                    // Sun + 3D Cave Radiance Cascade L1 + Player Headlamp wet meniscus specular glints
                     let sun_vis_m = clamp(u.sun_dir.y * 4.0, 0.0, 1.0) * m_sky;
                     let h_sun = normalize(-cur_rd + light_dir + vec3<f32>(0.0001));
                     var spec_glint = vec3<f32>(1.0, 0.95, 0.84) * pow(max(dot(liq_n, h_sun), 0.0), opt.spec_power) * sun_vis_m * 2.4;
+                    let m_sh1 = sample_gi_sh1_world(p + liq_n * 0.85);
+                    let m_sh1_len = length(m_sh1.xyz);
+                    if (m_sh1_len > 0.02) {
+                        let gi_pos_m = max(vec3<f32>(0.0), l_gi);
+                        let gi_peak_m = max(gi_pos_m.r, max(gi_pos_m.g, gi_pos_m.b));
+                        if (gi_peak_m > 0.03) {
+                            let m_l1_dir = m_sh1.xyz / m_sh1_len;
+                            let h_gi_m = normalize(-cur_rd + m_l1_dir + vec3<f32>(0.0001));
+                            let gi_tight = pow(max(dot(liq_n, h_gi_m), 0.0), max(24.0, opt.spec_power * 0.58));
+                            let gi_broad = pow(max(dot(liq_n, h_gi_m), 0.0), 14.0) * 0.16;
+                            spec_glint += gi_pos_m * (gi_tight * 1.65 + gi_broad) * clamp(m_sh1.w * 1.35, 0.15, 1.0);
+                        }
+                    }
                     if (u.cam_pos.w > 0.5) {
                         let lamp_m = normalize((u.cam_pos.xyz + u.cam_right.xyz * 0.42 + u.cam_up.xyz * 0.28) - p + vec3<f32>(0.0001));
                         let h_lamp = normalize(-cur_rd + lamp_m + vec3<f32>(0.0001));
@@ -3112,15 +3130,22 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                 let cave_amb_col = mix(vec3<f32>(0.028, 0.032, 0.048), vec3<f32>(0.052, 0.062, 0.088), hemi);
                 let ambient = mix(cave_amb_col, mix(gnd_amb_col, sky_amb_col, hemi), sky_exposure) * ao;
                 let direct = vec3<f32>(1.0, 0.95, 0.85) * diffuse * sha * sun_intensity;
-                let gi_bevel_p = p + normal * 0.88;
-                let gi_bevel_w = gi_bevel_p - floor(gi_bevel_p / 160.0) * 160.0;
-                let gi_bevel_uvw = clamp(gi_bevel_w / 160.0, vec3<f32>(0.002), vec3<f32>(0.998));
-                let gi_dir_rgb = textureSampleLevel(light_texture, voxel_sampler, gi_bevel_uvw, 0.0).rgb;
-                let pos_gi_base = max(vec3<f32>(0.0), light_sample.rgb);
-                let pos_gi_bevel = max(vec3<f32>(0.0), gi_dir_rgb);
-                let neg_gi = min(vec3<f32>(0.0), min(light_sample.rgb, gi_dir_rgb));
-                let gi_relief = max(vec3<f32>(0.0), pos_gi_base * 0.52 + pos_gi_bevel * 0.48 + (pos_gi_bevel - pos_gi_base) * 0.85);
-                let block_light = gi_relief * mix(1.0, ao, 0.62) + neg_gi;
+
+                // 3D Radiance Cascades L0 + L1 Spherical Harmonics Cave GI (with directional Negative Darklight!)
+                let sh1_sample = sample_gi_sh1_world(p + raw_normal * 0.65);
+                let sh1_len = length(sh1_sample.xyz);
+                let sh1_dir = select(normal, sh1_sample.xyz / max(sh1_len, 0.0001), sh1_len > 0.002);
+                let sh1_kappa = clamp(sh1_sample.w, 0.0, 1.0);
+
+                let gi_lift_rgb = sample_gi_world(p + normal * 0.55);
+                let pos_gi_base = max(vec3<f32>(0.0), light_sample.rgb * 0.42 + gi_lift_rgb * 0.58);
+                let neg_gi = min(vec3<f32>(0.0), min(light_sample.rgb, gi_lift_rgb));
+
+                let ndl_gi = clamp(dot(normal, sh1_dir) * 0.5 + 0.5, 0.0, 1.0);
+                let zh_pos = mix(1.0, 0.28 + 1.20 * (ndl_gi * ndl_gi * (2.0 - ndl_gi)), sh1_kappa * 0.90);
+                let ndl_dark = clamp(dot(normal, -sh1_dir) * 0.5 + 0.5, 0.0, 1.0);
+                let zh_neg = mix(1.0, 0.45 + 0.95 * ndl_dark, sh1_kappa * 0.80);
+                let block_light = pos_gi_base * zh_pos * mix(1.0, ao, 0.64) + neg_gi * zh_neg;
                 
                 // Player Ambient Glow (shoulder-offset lantern vector so micro-normals & fissure lips cast crisp raking relief!)
                 let lamp_vec = (u.cam_pos.xyz + u.cam_right.xyz * 0.42 + u.cam_up.xyz * 0.28) - p;
@@ -3162,19 +3187,32 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
 
                 stained_base = stained_base * clamp(1.0 + surf_imp.albedo_grain, 0.76, 1.22);
                 var caustic_add = vec3<f32>(0.0);
+                let gi_dir_e = length(pos_gi_base) * sh1_kappa;
+                let lamp_dir_e = length(player_glow) * 0.55;
+                let cave_l_dir = select(
+                    select(vec3<f32>(0.0, 1.0, 0.0), sh1_dir, sh1_len > 0.015),
+                    normalize(mix(lamp_dir, sh1_dir, clamp(gi_dir_e / max(gi_dir_e + lamp_dir_e, 0.001), 0.0, 1.0))),
+                    u.cam_pos.w > 0.5
+                );
                 if (clear_liq_path > 0.06) {
                     // Wetten submerged rock & project Snell-refracted Hessian-Jacobian tricuspid caustic webs!
                     stained_base *= mix(1.0, 0.72, clamp(clear_liq_path * 1.8, 0.0, 1.0));
-                    let c_light_dir = select(select(vec3<f32>(0.0, 1.0, 0.0), lamp_dir, u.cam_pos.w > 0.5), light_dir, sun_intensity > 0.12);
-                    let src_e = sun_intensity * 1.55 + min(length(pos_gi_base), 1.8) * 0.82 + min(length(player_glow), 1.8) * 0.48;
+                    let c_light_dir = select(cave_l_dir, light_dir, sun_intensity > 0.12);
+                    let src_e = sun_intensity * 1.55 + min(length(pos_gi_base), 2.2) * (0.65 + 0.55 * sh1_kappa) + min(length(player_glow), 1.8) * 0.48;
                     caustic_add = eval_underwater_caustics(p, normal, c_light_dir, clear_liq_path, meniscus_ior, caustic_col_acc, src_e, t);
                 }
                 let rock_albedo = mix(stained_base, stained_base * 0.07, crack_core * 0.94);
                 let total_light = max(vec3<f32>(0.0), direct + ambient + moon_light + block_light + player_glow + caustic_add);
                 var gold_spec = stain_spec * min(length(total_light), 2.0);
-                let spec_l_dir = select(select(normal, lamp_dir, u.cam_pos.w > 0.5), light_dir, sun_intensity > 0.15);
+                let spec_cave_dir = select(
+                    select(normal, sh1_dir, sh1_len > 0.015),
+                    normalize(mix(lamp_dir, sh1_dir, clamp(gi_dir_e / max(gi_dir_e + lamp_dir_e, 0.001), 0.0, 1.0))),
+                    u.cam_pos.w > 0.5
+                );
+                let spec_l_dir = select(spec_cave_dir, light_dir, sun_intensity > 0.15);
                 let raw_h = -cur_rd + spec_l_dir;
                 let h_vec = raw_h / max(length(raw_h), 0.001);
+                let gi_spec_tint = mix(vec3<f32>(0.92, 0.96, 1.0), clamp(pos_gi_base * 1.25, vec3<f32>(0.2), vec3<f32>(1.6)), clamp(sh1_kappa, 0.0, 0.75));
                 if (mat_id_u == 5u) {
                     let n_dot_h = max(dot(normal, h_vec), 0.0);
                     let spec_mod = 0.58 + 1.65 * surf_imp.spec_glint;
@@ -3182,7 +3220,11 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                     gold_spec += vec3<f32>(1.45, 1.12, 0.28) * (glint * min(length(total_light), 2.4) + 0.08);
                 } else if (surf_imp.spec_glint > 0.002) {
                     let micro_spec = surf_imp.spec_glint * pow(max(dot(normal, h_vec), 0.0), 14.0) * min(length(total_light), 2.2);
-                    gold_spec += mix(vec3<f32>(0.92, 0.96, 1.0), base_color + vec3<f32>(0.32), 0.45) * micro_spec;
+                    gold_spec += mix(gi_spec_tint, base_color + vec3<f32>(0.32), 0.40) * micro_spec;
+                } else if (sh1_kappa > 0.18 && max(pos_gi_base.r, max(pos_gi_base.g, pos_gi_base.b)) > 0.08) {
+                    // Subtle raking cave sheen on damp rock / crystal walls facing strong directional cave lights!
+                    let damp_glint = pow(max(dot(normal, h_vec), 0.0), 22.0) * sh1_kappa * 0.18;
+                    gold_spec += pos_gi_base * damp_glint;
                 }
                 let solid_col = rock_albedo * total_light + emissive + gold_spec;
                 hit_color = solid_col * trans_rgb + in_scatter_rgb;
@@ -3325,7 +3367,13 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                         hit_ent_normal = normal;
                         let e_wrap = p - floor(p / 160.0) * 160.0;
                         let e_uvw = clamp(e_wrap / 160.0, vec3<f32>(0.002), vec3<f32>(0.998));
-                        let e_gi = textureSampleLevel(light_texture, voxel_sampler, e_uvw, 0.0).rgb;
+                        let e_gi_raw = textureSampleLevel(light_texture, voxel_sampler, e_uvw, 0.0).rgb;
+                        let e_sh1 = sample_gi_sh1_world(p + normal * 0.65);
+                        let e_sh1_len = length(e_sh1.xyz);
+                        let e_sh1_dir = select(normal, e_sh1.xyz / max(e_sh1_len, 0.0001), e_sh1_len > 0.002);
+                        let e_ndl = clamp(dot(normal, e_sh1_dir) * 0.5 + 0.5, 0.0, 1.0);
+                        let e_zh = mix(1.0, 0.32 + 1.15 * e_ndl, clamp(e_sh1.w, 0.0, 1.0) * 0.85);
+                        let e_gi = max(vec3<f32>(0.0), e_gi_raw) * e_zh + min(vec3<f32>(0.0), e_gi_raw);
                         hit_ent_gi_e = min(length(max(vec3<f32>(0.0), e_gi)), 1.8);
                         let e_probe_n = normalize(vec3<f32>(normal.x * 0.35, max(normal.y, 0.45), normal.z * 0.35));
                         let e_sky = eval_sky_exposure(p, e_probe_n, box_max.y);
@@ -3370,7 +3418,8 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                             let m_id_u = m_samp.dom_id;
                             if (m_id_u == 5u || m_id_u == 8u || m_id_u == 9u || m_id_u == 14u || m_id_u == 15u) {
                                 let refl_m = reflect(rd, normal);
-                                let spec_dir = select(normalize(-rd + vec3<f32>(0.2, 0.7, 0.2)), light_dir, sun_intensity > 0.08);
+                                let cave_m_dir = select(normalize(-rd + vec3<f32>(0.2, 0.7, 0.2)), e_sh1_dir, e_sh1_len > 0.015);
+                                let spec_dir = select(cave_m_dir, light_dir, sun_intensity > 0.08);
                                 let sp_pow = pow(max(dot(refl_m, spec_dir), 0.0), select(22.0, 14.0, m_id_u == 5u));
                                 let sp_tint = select(vec3<f32>(0.65, 0.75, 0.88), vec3<f32>(1.35, 1.05, 0.26), m_id_u == 5u);
                                 mono_spec = sp_tint * sp_pow * min(length(mono_lit), 2.2) * 0.55;

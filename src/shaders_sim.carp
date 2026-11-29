@@ -2583,6 +2583,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 @group(0) @binding(7) var gas_texture:         texture_3d<f32>;
 @group(0) @binding(8) var<storage, read_write> light_buffer: array<vec4<f32>>; // buffer backed light!
 @group(0) @binding(9) var vel_texture:         texture_3d<f32>;
+@group(0) @binding(10) var<storage, read_write> light_emit_half: array<vec2<u32>>;
 
 fn positive_mod(n: i32, m: i32) -> i32 {
     let r = n % m;
@@ -2707,6 +2708,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     if (is_slot_unstreamed_u(ip, u.solid_params, u.win_mask)) {
         field_out[idx] = vec4<f32>(0.0);
         light_buffer[idx] = vec4<f32>(0.0);
+        light_emit_half[idx] = vec2<u32>(0u, 0u);
         return;
     }
     let win_min = get_win_min();
@@ -3365,45 +3367,33 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         }
     }
 
-    // --- Step 4: Global Illumination (.rgb, with Negative GI Darklight!) + Smoothed Structural Stress (.a) ---
+    // --- Step 4: Direct 1m Radiant Source Bake (for 3D Radiance Cascades) + Smoothed Structural Stress (.a) ---
     let prev_entry = light_buffer[idx];
-    let current_light = prev_entry.rgb;
     let prev_stress = prev_entry.a;
-    var next_pos_light = max(vec3<f32>(0.0), current_light) * 0.90;
-    var next_neg_light = min(vec3<f32>(0.0), current_light) * 0.90;
+    var direct_pos = vec3<f32>(0.0);
+    var direct_neg = vec3<f32>(0.0);
     var max_adj_solid_stress: f32 = 0.0;
-    
-    // Check neighbors to pull both positive light and negative Darklight across the active 5x5x5 window
-    for (var i = 0u; i < 6u; i++) {
-        let nd = dirs6[i];
-        if (!step_in_window(ip, nd, win_min)) { continue; }
-        let np = (ip + nd + vec3<i32>(160)) % 160;
-        let n_idx = u32(np.x) + u32(np.y) * 160u + u32(np.z) * 25600u;
-        let neighbor_entry = light_buffer[n_idx];
-        let neighbor_light = neighbor_entry.rgb;
-        
-        let in_pos = max(vec3<f32>(0.0), neighbor_light - vec3<f32>(0.10, 0.10, 0.10));
-        let in_neg = min(vec3<f32>(0.0), neighbor_light + vec3<f32>(0.10, 0.10, 0.10));
-        next_pos_light = max(next_pos_light, in_pos);
-        next_neg_light = min(next_neg_light, in_neg);
 
-        // Dilate solid stress 1 voxel outward into adjacent surface-skin air so SDF zero-crossings don't dilute to 0
-        if (sol.y > 0.0 && raw_sol.g < 1.8) {
+    // Dilate solid stress 1 voxel outward into adjacent surface-skin air so SDF zero-crossings don't dilute to 0
+    if (sol.y > 0.0 && raw_sol.g < 1.8) {
+        for (var i = 0u; i < 6u; i++) {
+            let nd = dirs6[i];
+            if (!step_in_window(ip, nd, win_min)) { continue; }
+            let np = (ip + nd + vec3<i32>(160)) % 160;
             let n_sol_tex = textureLoad(solid_texture, np, 0);
             if (n_sol_tex.g <= 0.0 && abs(n_sol_tex.r) > 0.5) {
-                max_adj_solid_stress = max(max_adj_solid_stress, neighbor_entry.a);
+                let n_idx = u32(np.x) + u32(np.y) * 160u + u32(np.z) * 25600u;
+                max_adj_solid_stress = max(max_adj_solid_stress, light_buffer[n_idx].a);
             }
         }
     }
-    
+
     // Registry-driven TAG_LUMINESCENT emission across exposed cave solids, liquids, and gases (supports negative Darklight!)
-    var is_lum_solid = false;
     let sol_id_abs = round(abs(raw_sol.r));
     if (raw_sol.g <= 0.0 && raw_sol.g > -1.6 && sol_id_abs > 0.5) {
         let s_base = clamp(u32(sol_id_abs), 0u, 255u) * 8u;
         let s_tags = registry_data[s_base + 7u];
         if ((s_tags & TAG_LUMINESCENT) != 0u) {
-            is_lum_solid = true;
             let s_col = vec3<f32>(
                 bitcast<f32>(registry_data[s_base + 1u]),
                 bitcast<f32>(registry_data[s_base + 2u]),
@@ -3411,9 +3401,9 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             );
             let s_str = bitcast<f32>(registry_data[s_base + 4u]);
             if (s_str >= 0.0) {
-                next_pos_light = max(next_pos_light, s_col * s_str);
+                direct_pos = max(direct_pos, s_col * s_str);
             } else {
-                next_neg_light = min(next_neg_light, s_col * s_str);
+                direct_neg = min(direct_neg, s_col * s_str);
             }
         }
     }
@@ -3428,10 +3418,11 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 bitcast<f32>(registry_data[l_base + 3u])
             );
             let l_str = bitcast<f32>(registry_data[l_base + 4u]);
+            let l_fill = clamp(raw_liq.g * 1.35, 0.25, 1.0);
             if (l_str >= 0.0) {
-                next_pos_light = max(next_pos_light, l_col * l_str);
+                direct_pos = max(direct_pos, l_col * (l_str * l_fill));
             } else {
-                next_neg_light = min(next_neg_light, l_col * l_str);
+                direct_neg = min(direct_neg, l_col * (l_str * l_fill));
             }
         }
     }
@@ -3446,10 +3437,11 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 bitcast<f32>(registry_data[g_base + 3u])
             );
             let g_str = bitcast<f32>(registry_data[g_base + 4u]);
+            let g_fill = clamp(raw_gas.g * 1.45, 0.20, 1.0);
             if (g_str >= 0.0) {
-                next_pos_light = max(next_pos_light, g_col * g_str);
+                direct_pos = max(direct_pos, g_col * (g_str * g_fill));
             } else {
-                next_neg_light = min(next_neg_light, g_col * g_str);
+                direct_neg = min(direct_neg, g_col * (g_str * g_fill));
             }
         }
     }
@@ -3457,21 +3449,18 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     // Cave Lightning, Piezoelectric Discharge & Electrified Puddle Cyan-Violet Glow!
     let elec_glow = max(air_voltage, select(0.0, raw_liq.b, liq_id_u > 0u && raw_liq.g > 0.05));
     if (elec_glow > 0.12) {
-        is_lum_solid = true;
         let arc_flicker = 0.82 + 0.28 * sin(u.time * 37.0 + f32(idx % 97u));
-        next_pos_light = max(next_pos_light, vec3<f32>(0.38, 0.88, 2.75) * (elec_glow * arc_flicker));
+        direct_pos = max(direct_pos, vec3<f32>(0.38, 0.88, 2.75) * (elec_glow * arc_flicker));
     }
 
     // Photomancer Solar Flare & Blinding Detonation GI Flash!
     if (law_flare > 0.05) {
-        is_lum_solid = true;
-        next_pos_light = max(next_pos_light, vec3<f32>(3.4, 2.65, 1.55) * law_flare);
+        direct_pos = max(direct_pos, vec3<f32>(3.4, 2.65, 1.55) * law_flare);
     }
 
     // Negative GI (Darklight) sink emission!
     if (emit_darklight) {
-        is_lum_solid = true;
-        next_neg_light = min(next_neg_light, vec3<f32>(-1.85, -1.65, -1.35));
+        direct_neg = min(direct_neg, vec3<f32>(-1.85, -1.65, -1.35));
     }
 
     // Held Luminescent Vessel (Crystal Sack, Lava/Ambrosia Flask, or Bottled Fire Bellows) acts as a live hand-lantern!
@@ -3481,16 +3470,20 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         let f_tags = registry_data[f_base + 7u];
         if ((f_tags & TAG_LUMINESCENT) != 0u) {
             let hand_world = u.cam_pos.xyz + normalize(u.cam_right.xyz) * 0.4 + normalize(u.cam_dir.xyz) * 0.75;
-            let hw = hand_world - floor(hand_world / 160.0) * 160.0;
-            let hand_ip = vec3<i32>(clamp(hw, vec3<f32>(0.0), vec3<f32>(159.0)));
-            if (all(ip == hand_ip)) {
+            let d_hand = length(world_p - hand_world);
+            if (d_hand < 1.85) {
                 let f_col = vec3<f32>(
                     bitcast<f32>(registry_data[f_base + 1u]),
                     bitcast<f32>(registry_data[f_base + 2u]),
                     bitcast<f32>(registry_data[f_base + 3u])
                 );
                 let f_str = bitcast<f32>(registry_data[f_base + 4u]);
-                next_pos_light = max(next_pos_light, f_col * f_str * (0.45 + 0.65 * u.match_info.y));
+                let h_fall = clamp(1.0 - d_hand * 0.42, 0.25, 1.0);
+                if (f_str >= 0.0) {
+                    direct_pos = max(direct_pos, f_col * (f_str * (0.55 + 0.75 * u.match_info.y) * h_fall));
+                } else {
+                    direct_neg = min(direct_neg, f_col * (f_str * (0.55 + 0.75 * u.match_info.y) * h_fall));
+                }
             }
         }
     }
@@ -3499,14 +3492,12 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     if (u.match_info.x > 0.5) {
         for (var mi = 0u; mi < 8u; mi++) {
             let m = u.matches[mi];
-            if (m.w > 0.01 && all(abs(m.xyz - u.cam_pos.xyz) < vec3<f32>(76.0))) {
-                let mw = m.xyz - floor(m.xyz / 160.0) * 160.0;
-                let mip = vec3<i32>(clamp(mw, vec3<f32>(0.0), vec3<f32>(159.0)));
-                let d_ip = abs(ip - mip);
-                if (d_ip.x <= 1 && d_ip.y <= 1 && d_ip.z <= 1) {
+            if (m.w > 0.01) {
+                let d_m = length(world_p - m.xyz);
+                if (d_m < 1.95) {
                     let flicker = 0.88 + 0.14 * sin(u.time * 23.0 + f32(mi) * 2.1);
-                    let fall = select(0.58, 1.0, all(d_ip == vec3<i32>(0)));
-                    next_pos_light = max(next_pos_light, vec3<f32>(1.0, 0.56, 0.16) * (2.75 * clamp(m.w + 0.25, 0.35, 1.0) * flicker * fall));
+                    let fall = clamp(1.0 - d_m * 0.40, 0.28, 1.0);
+                    direct_pos = max(direct_pos, vec3<f32>(1.0, 0.56, 0.16) * (3.15 * clamp(m.w + 0.25, 0.35, 1.0) * flicker * fall));
                 }
             }
         }
@@ -3519,53 +3510,69 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         glow_mask = glow_mask & (glow_mask - 1u);
         let cl = u.critter_lights[ak];
         let cc = u.critter_colors[ak];
-        if (abs(cl.w) > 0.5 && all(abs(cl.xyz - u.cam_pos.xyz) < vec3<f32>(76.0))) {
-            let cw = cl.xyz - floor(cl.xyz / 160.0) * 160.0;
-            let cip = vec3<i32>(clamp(cw, vec3<f32>(0.0), vec3<f32>(159.0)));
-            let d_ip = abs(ip - cip);
-            if (d_ip.x <= 1 && d_ip.y <= 1 && d_ip.z <= 1) {
+        if (abs(cl.w) > 0.5) {
+            let d_c = length(world_p - cl.xyz);
+            if (d_c < 2.15) {
                 let pulse = 0.90 + 0.10 * sin(u.time * 4.8 + f32(ak) * 1.7);
-                let fall = select(0.62, 1.0, all(d_ip == vec3<i32>(0)));
+                let fall = clamp(1.0 - d_c * 0.38, 0.25, 1.0);
                 if (cl.w >= 0.0) {
-                    next_pos_light = max(next_pos_light, cc.rgb * (pulse * fall));
+                    direct_pos = max(direct_pos, cc.rgb * (1.25 * pulse * fall));
                 } else {
-                    next_neg_light = min(next_neg_light, -cc.rgb * (pulse * fall));
+                    direct_neg = min(direct_neg, -cc.rgb * (1.25 * pulse * fall));
                 }
             }
         }
     }
 
+    // Spell Projectiles & Mancer Orbs
     let spell_cnt = min(u32(round(u.pad3)), 32u);
     for (var si: u32 = 0u; si < spell_cnt; si = si + 1u) {
         let sl = u.spell_lights[si];
         let sc = u.spell_colors[si];
-        if (sl.w > 0.05 && all(abs(sl.xyz - u.cam_pos.xyz) < vec3<f32>(76.0))) {
-            let sw = sl.xyz - floor(sl.xyz / 160.0) * 160.0;
-            let sip = vec3<i32>(clamp(sw, vec3<f32>(0.0), vec3<f32>(159.0)));
-            let sd_ip = abs(ip - sip);
-            let krad = clamp(i32(ceil(sl.w)), 1, 3);
-            if (sd_ip.x <= krad && sd_ip.y <= krad && sd_ip.z <= krad) {
-                let d_len = length(vec3<f32>(sd_ip));
-                let fall = clamp(1.0 - d_len / (f32(krad) + 0.85), 0.18, 1.0);
+        if (sl.w > 0.05) {
+            let krad = clamp(sl.w, 1.2, 3.6);
+            let d_s = length(world_p - sl.xyz);
+            if (d_s <= krad) {
+                let fall = clamp(1.0 - d_s / (krad + 0.65), 0.20, 1.0);
                 let pulse = 0.92 + 0.08 * sin(u.time * 7.5 + f32(si) * 1.9);
-                next_pos_light = max(next_pos_light, sc.rgb * (pulse * fall));
+                direct_pos = max(direct_pos, sc.rgb * (1.20 * pulse * fall));
             }
         }
     }
-    
-    var next_light = next_pos_light + next_neg_light;
-    // Non-luminescent interior rock blocks light transmission while letting surface texels catch neighbor glow
-    if (!is_lum_solid && raw_sol.g <= -0.5 && sol_id_abs != 0.0) { 
-        next_light *= 0.05; 
+
+    // Active Black Hole Accretion Disk & Supernova Shockwave Illumination!
+    if (abs(u.bh_pos[0].w) > 0.02) {
+        for (var bk: u32 = 0u; bk < 4u; bk = bk + 1u) {
+            let bp = u.bh_pos[bk];
+            let rs_b = abs(bp.w);
+            if (rs_b > 0.02) {
+                let d_bh = length(world_p - bp.xyz);
+                let bc = u.bh_col[bk];
+                if (bc.w >= 0.0 && d_bh < rs_b * 3.8 + 2.5) {
+                    // Bright relativistic photon-ring / supernova shell around horizon, Darklight sink inside core!
+                    if (d_bh < rs_b * 1.15 && bp.w > 0.0) {
+                        direct_neg = min(direct_neg, vec3<f32>(-2.2, -2.0, -1.8));
+                    } else {
+                        let ring_w = clamp(1.0 - abs(d_bh - rs_b * 2.0) / max(rs_b * 2.2 + 1.5, 1.0), 0.0, 1.0);
+                        direct_pos = max(direct_pos, bc.rgb * (ring_w * 3.2));
+                    }
+                }
+            }
+        }
     }
-    
+
     var next_stress: f32 = 0.0;
     if (sol.y <= 0.0 && abs(sol.x) > 0.5) {
         next_stress = mix(prev_stress, solid_stress, 0.20);
     } else if (raw_sol.g < 1.8) {
         next_stress = max_adj_solid_stress;
     }
-    light_buffer[idx] = vec4<f32>(next_light, next_stress);
+
+    let direct_emit = clamp(direct_pos + direct_neg, vec3<f32>(-8.0), vec3<f32>(16.0));
+    light_emit_half[idx] = vec2<u32>(
+        pack2x16float(direct_emit.xy),
+        pack2x16float(vec2<f32>(direct_emit.z, next_stress))
+    );
 }
 
 "))
@@ -3591,9 +3598,9 @@ fn positive_mod(n: i32, m: i32) -> i32 {
 }
 
 fn get_win_min() -> vec3<i32> {
-    let cx = i32(floor(u.cam_pos.x / 32.0)) - 2;
-    let cy = i32(floor(u.cam_pos.y / 32.0)) - 2;
-    let cz = i32(floor(u.cam_pos.z / 32.0)) - 2;
+    let cx = i32(round(u.cam_dir.w)) - 2;
+    let cy = i32(round(u.cam_right.w)) - 2;
+    let cz = i32(round(u.cam_up.w)) - 2;
     return vec3<i32>(
         positive_mod(cx, 5) * 32,
         positive_mod(cy, 5) * 32,
@@ -4920,5 +4927,760 @@ fn main(
     }
 }
 "))
+
+;; =============================================================================
+;; Milestone C: 3D Octahedral Radiance Cascades (C2 10^3 -> C1 20^3 -> C0 40^3)
+;;              + Bilateral SDF Resolve (160^3) + World-Locked L1 SH Flux (64^3)
+;; =============================================================================
+
+(def rc-common-wgsl
+  (String.append wgsl-uniforms-struct "
+fn is_slot_unstreamed_u(ip: vec3<i32>, sp: vec4<f32>, wm: vec4<f32>) -> bool {
+    if (sp.y < 0.5) { return false; }
+    let slot = u32((ip.x / 32) + (ip.y / 32) * 5 + (ip.z / 32) * 25);
+    let w_idx = slot / 21u;
+    let b_idx = slot % 21u;
+    var wf: f32 = 0.0;
+    switch (w_idx) {
+        case 0u: { wf = sp.z; }
+        case 1u: { wf = sp.w; }
+        case 2u: { wf = wm.x; }
+        case 3u: { wf = wm.y; }
+        case 4u: { wf = wm.z; }
+        default: { wf = wm.w; }
+    }
+    return ((u32(round(wf)) >> b_idx) & 1u) != 0u;
+}
+
+fn positive_mod_rc(n: i32, m: i32) -> i32 {
+    let r = n % m;
+    if (r < 0) { return r + m; }
+    return r;
+}
+
+fn get_win_min_rc(u_cd: vec4<f32>, u_cr: vec4<f32>, u_cu: vec4<f32>) -> vec3<i32> {
+    let cx = i32(round(u_cd.w)) - 2;
+    let cy = i32(round(u_cr.w)) - 2;
+    let cz = i32(round(u_cu.w)) - 2;
+    return vec3<i32>(
+        positive_mod_rc(cx, 5) * 32,
+        positive_mod_rc(cy, 5) * 32,
+        positive_mod_rc(cz, 5) * 32
+    );
+}
+
+fn oct_decode_rc(uv01: vec2<f32>) -> vec3<f32> {
+    let f = uv01 * 2.0 - vec2<f32>(1.0);
+    var n = vec3<f32>(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+    let t = max(-n.z, 0.0);
+    n.x = n.x + select(t, -t, n.x >= 0.0);
+    n.y = n.y + select(t, -t, n.y >= 0.0);
+    return normalize(n);
+}
+
+fn unpack_rgba16_rc(v: vec2<u32>) -> vec4<f32> {
+    let a = unpack2x16float(v.x);
+    let b = unpack2x16float(v.y);
+    return vec4<f32>(a.x, a.y, b.x, b.y);
+}
+
+fn pack_rgba16_rc(v: vec4<f32>) -> vec2<u32> {
+    let cv = clamp(v, vec4<f32>(-32.0), vec4<f32>(64.0));
+    return vec2<u32>(pack2x16float(cv.xy), pack2x16float(cv.zw));
+}
+"))
+
+;; Pass RC-1: Bake 80^3 (2.0m brick) Signed Emitter + 1-Bounce Albedo + Extinction Volume
+;; Writes emit_80 into emit_buf[0 .. 511999] (`gas-half-buffer`, 8.19 MB of 32.77 MB)
+;; Dispatch: 8,000 workgroups (@workgroup_size(64) = 512,000 bricks)
+(def rc-emit-80-wgsl
+  (String.append &rc-common-wgsl "
+@group(0) @binding(0) var<storage, read>       light_emit_half: array<vec2<u32>>;
+@group(0) @binding(1) var<storage, read>       prev_light_buf:  array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> emit_buf:        array<vec4<f32>>;
+@group(0) @binding(3) var<uniform>             u:               Uniforms;
+@group(0) @binding(4) var<storage, read>       registry_data:   array<u32>;
+@group(0) @binding(5) var solid_texture:       texture_3d<f32>;
+@group(0) @binding(6) var liquid_texture:      texture_3d<f32>;
+@group(0) @binding(7) var gas_texture:         texture_3d<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
+    let idx80 = global_id.x;
+    if (idx80 >= 512000u) { return; }
+
+    let bx = i32(idx80 % 80u);
+    let by = i32((idx80 / 80u) % 80u);
+    let bz = i32(idx80 / 6400u);
+    let wm = get_win_min_rc(u.cam_dir, u.cam_right, u.cam_up);
+    let win_world_y = (round(u.cam_right.w) - 2.0) * 32.0 + f32(by * 2 + 1);
+    let sun_d = normalize(u.sun_dir.xyz + vec3<f32>(0.0, 0.0001, 0.0));
+    let sun_up = clamp(u.sun_dir.y * 3.2, 0.0, 1.0);
+
+    var sum_pos = vec3<f32>(0.0);
+    var peak_pos = vec3<f32>(0.0);
+    var sum_neg = vec3<f32>(0.0);
+    var peak_neg = vec3<f32>(0.0);
+    var bounce_sum = vec3<f32>(0.0);
+    var bounce_cnt: f32 = 0.0;
+    var media_ext: f32 = 0.0;
+
+    for (var dz: i32 = 0; dz < 2; dz = dz + 1) {
+        let uz = bz * 2 + dz;
+        let wz = (wm.z + uz) % 160;
+        for (var dy: i32 = 0; dy < 2; dy = dy + 1) {
+            let uy = by * 2 + dy;
+            let wy = (wm.y + uy) % 160;
+            for (var dx: i32 = 0; dx < 2; dx = dx + 1) {
+                let ux = bx * 2 + dx;
+                let wx = (wm.x + ux) % 160;
+                let ip = vec3<i32>(wx, wy, wz);
+                if (is_slot_unstreamed_u(ip, u.solid_params, u.win_mask)) {
+                    continue;
+                }
+                let v_idx = u32(wx) + u32(wy) * 160u + u32(wz) * 25600u;
+                let de = unpack_rgba16_rc(light_emit_half[v_idx]).rgb;
+                let ep = max(vec3<f32>(0.0), de);
+                let en = min(vec3<f32>(0.0), de);
+                sum_pos = sum_pos + ep;
+                peak_pos = max(peak_pos, ep);
+                sum_neg = sum_neg + en;
+                peak_neg = min(peak_neg, en);
+
+                let sol_t = textureLoad(solid_texture, ip, 0);
+                let liq_t = textureLoad(liquid_texture, ip, 0);
+                let gas_t = textureLoad(gas_texture, ip, 0);
+
+                // Media optical extinction (smoke, dense gas, murky liquid)
+                if (gas_t.r > 0.5 && gas_t.g > 0.04) {
+                    let gid = u32(round(gas_t.r));
+                    let g_sigma = select(0.16, 0.52, gid == 1u || gid == 4u);
+                    media_ext = media_ext + gas_t.g * g_sigma;
+                }
+                if (liq_t.r > 0.5 && liq_t.g > 0.05) {
+                    let lid = u32(round(liq_t.r));
+                    let l_sigma = select(0.14, 0.45, lid == 2u || lid == 6u || lid == 12u);
+                    media_ext = media_ext + liq_t.g * l_sigma;
+                }
+
+                // 1-Bounce Cave Albedo Color Bleeding + Sunlit Cave-Mouth Indirect Bounce
+                let sid_abs = round(abs(sol_t.r));
+                if (sid_abs > 0.5 && sol_t.g <= 0.35 && sol_t.g > -1.35 && max(ep.r, max(ep.g, ep.b)) < 0.05 && min(en.r, min(en.g, en.b)) > -0.05) {
+                    let s_base = clamp(u32(sid_abs), 0u, 255u) * 8u;
+                    let alb = clamp(vec3<f32>(
+                        bitcast<f32>(registry_data[s_base + 1u]),
+                        bitcast<f32>(registry_data[s_base + 2u]),
+                        bitcast<f32>(registry_data[s_base + 3u])
+                    ), vec3<f32>(0.04), vec3<f32>(0.92));
+                    let prev_l = clamp(prev_light_buf[v_idx].rgb, vec3<f32>(-1.2), vec3<f32>(3.0));
+                    bounce_sum = bounce_sum + alb * prev_l * 0.25;
+                    bounce_cnt = bounce_cnt + 1.0;
+
+                    // Indirect bounce off sunlit cliff/shaft lips into cave mouths
+                    if (sun_up > 0.04 && win_world_y > -4.0 && dx == 0 && dy == 0 && dz == 0) {
+                        let q_sun = vec3<f32>(f32(ux), f32(uy), f32(uz)) + sun_d * 10.0;
+                        if (all(q_sun >= vec3<f32>(1.0)) && all(q_sun <= vec3<f32>(158.0))) {
+                            let ip_s = (wm + vec3<i32>(q_sun)) % vec3<i32>(160);
+                            if (textureLoad(solid_texture, ip_s, 0).g > 5.5) {
+                                bounce_sum = bounce_sum + alb * vec3<f32>(1.0, 0.94, 0.82) * (sun_up * 0.22);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let pos_e = mix(sum_pos * 0.125, peak_pos, 0.64);
+    let neg_e = mix(sum_neg * 0.125, peak_neg, 0.64);
+    let ind_e = bounce_sum / max(bounce_cnt, 1.0);
+    let out_rgb = clamp(pos_e + neg_e + ind_e, vec3<f32>(-8.0), vec3<f32>(16.0));
+    emit_buf[idx80] = vec4<f32>(out_rgb, clamp(media_ext * 0.125, 0.0, 3.5));
+}
+"))
+
+;; Pass RC-1b: Pool 80^3 (2m) -> 20^3 (8m) Mip Volume at emit_buf[512000 .. 519999]
+;; Prevents point-light/match/spell aliasing or ray skipping at 18m..96m in C1/C2!
+;; Dispatch: 125 workgroups (@workgroup_size(64) = 8,000 bricks)
+(def rc-mip-20-wgsl "
+@group(0) @binding(0) var<storage, read_write> emit_buf: array<vec4<f32>>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
+    let idx20 = global_id.x;
+    if (idx20 >= 8000u) { return; }
+
+    let mx = (idx20 % 20u) * 4u;
+    let my = ((idx20 / 20u) % 20u) * 4u;
+    let mz = (idx20 / 400u) * 4u;
+
+    var sum_rgb = vec3<f32>(0.0);
+    var peak_p = vec3<f32>(0.0);
+    var peak_n = vec3<f32>(0.0);
+    var sum_ext: f32 = 0.0;
+
+    for (var dz: u32 = 0u; dz < 4u; dz = dz + 1u) {
+        let z_off = (mz + dz) * 6400u;
+        for (var dy: u32 = 0u; dy < 4u; dy = dy + 1u) {
+            let yz_off = z_off + (my + dy) * 80u + mx;
+            for (var dx: u32 = 0u; dx < 4u; dx = dx + 1u) {
+                let v = emit_buf[yz_off + dx];
+                sum_rgb = sum_rgb + v.rgb;
+                peak_p = max(peak_p, max(vec3<f32>(0.0), v.rgb));
+                peak_n = min(peak_n, min(vec3<f32>(0.0), v.rgb));
+                sum_ext = sum_ext + v.w;
+            }
+        }
+    }
+
+    let avg_rgb = sum_rgb * (1.0 / 64.0);
+    // Preserve compact Cave Lanterns / Matches across cathedral distances while keeping exact sheet flux
+    let mip_rgb = avg_rgb * 1.25 + (peak_p + peak_n) * 0.065;
+    emit_buf[512000u + idx20] = vec4<f32>(mip_rgb, sum_ext * (1.0 / 64.0));
+}
+")
+
+(def rc-trace-helpers-wgsl
+  (String.append &rc-common-wgsl "
+@group(0) @binding(0) var<storage, read> emit_buf: array<vec4<f32>>;
+@group(0) @binding(1) var<uniform>       u:        Uniforms;
+@group(0) @binding(2) var solid_texture: texture_3d<f32>;
+@group(0) @binding(3) var voxel_sampler: sampler;
+
+fn sample_emit80_rc(q_win: vec3<f32>) -> vec4<f32> {
+    let gc = clamp(q_win * 0.5 - vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(79.0));
+    let i0 = min(vec3<u32>(floor(gc)), vec3<u32>(78u));
+    let f = clamp(gc - vec3<f32>(i0), vec3<f32>(0.0), vec3<f32>(1.0));
+    let base = i0.x + i0.y * 80u + i0.z * 6400u;
+    let c000 = emit_buf[base];
+    let c100 = emit_buf[base + 1u];
+    let c010 = emit_buf[base + 80u];
+    let c110 = emit_buf[base + 81u];
+    let c001 = emit_buf[base + 6400u];
+    let c101 = emit_buf[base + 6401u];
+    let c011 = emit_buf[base + 6480u];
+    let c111 = emit_buf[base + 6481u];
+    let c00 = mix(c000, c100, f.x);
+    let c10 = mix(c010, c110, f.x);
+    let c01 = mix(c001, c101, f.x);
+    let c11 = mix(c011, c111, f.x);
+    return mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
+}
+
+fn sample_emit20_rc(q_win: vec3<f32>) -> vec4<f32> {
+    let gc = clamp(q_win * 0.125 - vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(19.0));
+    let i0 = min(vec3<u32>(floor(gc)), vec3<u32>(18u));
+    let f = clamp(gc - vec3<f32>(i0), vec3<f32>(0.0), vec3<f32>(1.0));
+    let base = 512000u + i0.x + i0.y * 20u + i0.z * 400u;
+    let c000 = emit_buf[base];
+    let c100 = emit_buf[base + 1u];
+    let c010 = emit_buf[base + 20u];
+    let c110 = emit_buf[base + 21u];
+    let c001 = emit_buf[base + 400u];
+    let c101 = emit_buf[base + 401u];
+    let c011 = emit_buf[base + 420u];
+    let c111 = emit_buf[base + 421u];
+    let c00 = mix(c000, c100, f.x);
+    let c10 = mix(c010, c110, f.x);
+    let c01 = mix(c001, c101, f.x);
+    let c11 = mix(c011, c111, f.x);
+    return mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
+}
+
+fn sample_solid_edt_win(q_win: vec3<f32>, wm_f: vec3<f32>) -> f32 {
+    let w_p = fract((wm_f + q_win) * (1.0 / 160.0)) * 160.0;
+    let ip = vec3<i32>(clamp(w_p, vec3<f32>(0.0), vec3<f32>(159.0)));
+    if (is_slot_unstreamed_u(ip, u.solid_params, u.win_mask)) {
+        return 32.0;
+    }
+    let uvw = clamp(w_p * (1.0 / 160.0), vec3<f32>(0.003125), vec3<f32>(0.996875));
+    return textureSampleLevel(solid_texture, voxel_sampler, uvw, 0.0).g;
+}
+"))
+
+;; Pass RC-2: Cascade C2 (10^3 probes x 16x16 = 256 octahedral dirs = 256,000 intervals)
+;; Interval [19.2m, 96.0m] -> writes f16x4(L_rgb, beta) into voxel-half-buffer (2.05 MB)
+;; Dispatch: 4,000 workgroups (@workgroup_size(64))
+(def rc-cascade-2-wgsl
+  (String.append &rc-trace-helpers-wgsl "
+@group(0) @binding(4) var<storage, read_write> c2_out: array<vec2<u32>>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
+    let gid = global_id.x;
+    if (gid >= 256000u) { return; }
+
+    let d_idx = gid % 256u;
+    let p_idx = gid / 256u;
+    let px = p_idx % 10u;
+    let py = (p_idx / 10u) % 10u;
+    let pz = p_idx / 100u;
+
+    let p_win = vec3<f32>(f32(px) * 16.0 + 8.0, f32(py) * 16.0 + 8.0, f32(pz) * 16.0 + 8.0);
+    let wm_f = vec3<f32>(get_win_min_rc(u.cam_dir, u.cam_right, u.cam_up));
+    let p_sdf = sample_solid_edt_win(p_win, wm_f);
+    if (p_sdf < -15.0) {
+        c2_out[gid] = vec2<u32>(0u, 0u);
+        return;
+    }
+
+    let du = d_idx % 16u;
+    let dv = d_idx / 16u;
+    let dir = oct_decode_rc(vec2<f32>(f32(du) + 0.5, f32(dv) + 0.5) * (1.0 / 16.0));
+
+    var L_acc = vec3<f32>(0.0);
+    var beta: f32 = 1.0;
+    var t: f32 = 19.2;
+    let t_end: f32 = 96.0;
+
+    for (var s: u32 = 0u; s < 10u; s = s + 1u) {
+        if (t >= t_end || beta < 0.015) { break; }
+        let q_win = p_win + dir * t;
+        if (any(q_win < vec3<f32>(1.0)) || any(q_win > vec3<f32>(159.0))) {
+            break;
+        }
+        let d_s = sample_solid_edt_win(q_win, wm_f);
+        let dt = min(t_end - t, clamp(max(d_s * 0.88, 1.8), 1.8, 14.0));
+        let em = sample_emit20_rc(q_win);
+        // Emission BEFORE rock occlusion so distant crystal/lava walls register cleanly!
+        let w_emit = clamp(dt * 0.16, 0.18, 1.35);
+        L_acc = L_acc + em.rgb * (beta * w_emit);
+        let tau_rock = smoothstep(-0.55, 0.35, d_s);
+        beta = beta * tau_rock * exp(-em.w * dt * 0.35);
+        t = t + dt;
+    }
+
+    c2_out[gid] = pack_rgba16_rc(vec4<f32>(L_acc, beta));
+}
+"))
+
+;; Pass RC-3: Cascade C1 (20^3 probes x 8x8 = 64 octahedral dirs = 512,000 intervals)
+;; Interval [4.8m, 19.2m] + 2x2 angular x 8-probe trilinear merge of C2 -> liquid-half-buffer (4.10 MB)
+;; Dispatch: 8,000 workgroups (@workgroup_size(64))
+(def rc-cascade-1-wgsl
+  (String.append &rc-trace-helpers-wgsl "
+@group(0) @binding(4) var<storage, read>       c2_in:  array<vec2<u32>>;
+@group(0) @binding(5) var<storage, read_write> c1_out: array<vec2<u32>>;
+
+fn fetch_c2_cone(p2: vec3<u32>, du1: u32, dv1: u32) -> vec3<f32> {
+    let p_base = (p2.x + p2.y * 10u + p2.z * 100u) * 256u;
+    let u0 = du1 * 2u;
+    let v0 = dv1 * 2u;
+    let r00 = unpack_rgba16_rc(c2_in[p_base + u0 + v0 * 16u]).rgb;
+    let r10 = unpack_rgba16_rc(c2_in[p_base + (u0 + 1u) + v0 * 16u]).rgb;
+    let r01 = unpack_rgba16_rc(c2_in[p_base + u0 + (v0 + 1u) * 16u]).rgb;
+    let r11 = unpack_rgba16_rc(c2_in[p_base + (u0 + 1u) + (v0 + 1u) * 16u]).rgb;
+    return (r00 + r10 + r01 + r11) * 0.25;
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
+    let gid = global_id.x;
+    if (gid >= 512000u) { return; }
+
+    let d_idx = gid % 64u;
+    let p_idx = gid / 64u;
+    let px = p_idx % 20u;
+    let py = (p_idx / 20u) % 20u;
+    let pz = p_idx / 400u;
+
+    let p_win = vec3<f32>(f32(px) * 8.0 + 4.0, f32(py) * 8.0 + 4.0, f32(pz) * 8.0 + 4.0);
+    let wm_f = vec3<f32>(get_win_min_rc(u.cam_dir, u.cam_right, u.cam_up));
+    let p_sdf = sample_solid_edt_win(p_win, wm_f);
+    if (p_sdf < -8.2) {
+        c1_out[gid] = vec2<u32>(0u, 0u);
+        return;
+    }
+
+    let du = d_idx % 8u;
+    let dv = d_idx / 8u;
+    let dir = oct_decode_rc(vec2<f32>(f32(du) + 0.5, f32(dv) + 0.5) * (1.0 / 8.0));
+
+    var L_acc = vec3<f32>(0.0);
+    var beta: f32 = 1.0;
+    var t: f32 = 4.8;
+    let t_end: f32 = 19.2;
+
+    for (var s: u32 = 0u; s < 9u; s = s + 1u) {
+        if (t >= t_end || beta < 0.015) { break; }
+        let q_win = p_win + dir * t;
+        if (any(q_win < vec3<f32>(1.0)) || any(q_win > vec3<f32>(159.0))) {
+            beta = 0.0;
+            break;
+        }
+        let d_s = sample_solid_edt_win(q_win, wm_f);
+        let dt = min(t_end - t, clamp(max(d_s * 0.86, 1.25), 1.25, 3.6));
+        let em80 = sample_emit80_rc(q_win);
+        let em20 = sample_emit20_rc(q_win);
+        let mip_t = clamp((t - 6.0) * (1.0 / 12.0), 0.0, 1.0);
+        let em = mix(em80, em20, mip_t * 0.65);
+        let w_emit = clamp(dt * 0.34, 0.22, 1.15);
+        L_acc = L_acc + em.rgb * (beta * w_emit);
+        let tau_rock = smoothstep(-0.48, 0.28, d_s);
+        beta = beta * tau_rock * exp(-em.w * dt * 0.45);
+        t = t + dt;
+    }
+
+    // Merge far C2 cascade when ray segment stays open!
+    if (beta > 0.015) {
+        let gc2 = clamp((p_win - vec3<f32>(8.0)) * (1.0 / 16.0), vec3<f32>(0.0), vec3<f32>(9.0));
+        let i0 = min(vec3<u32>(floor(gc2)), vec3<u32>(8u));
+        let f = clamp(gc2 - vec3<f32>(i0), vec3<f32>(0.0), vec3<f32>(1.0));
+        let f000 = fetch_c2_cone(i0 + vec3<u32>(0u, 0u, 0u), du, dv);
+        let f100 = fetch_c2_cone(i0 + vec3<u32>(1u, 0u, 0u), du, dv);
+        let f010 = fetch_c2_cone(i0 + vec3<u32>(0u, 1u, 0u), du, dv);
+        let f110 = fetch_c2_cone(i0 + vec3<u32>(1u, 1u, 0u), du, dv);
+        let f001 = fetch_c2_cone(i0 + vec3<u32>(0u, 0u, 1u), du, dv);
+        let f101 = fetch_c2_cone(i0 + vec3<u32>(1u, 0u, 1u), du, dv);
+        let f011 = fetch_c2_cone(i0 + vec3<u32>(0u, 1u, 1u), du, dv);
+        let f111 = fetch_c2_cone(i0 + vec3<u32>(1u, 1u, 1u), du, dv);
+        let c00 = mix(f000, f100, f.x);
+        let c10 = mix(f010, f110, f.x);
+        let c01 = mix(f001, f101, f.x);
+        let c11 = mix(f011, f111, f.x);
+        let L_far = mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
+        L_acc = L_acc + beta * L_far;
+    }
+
+    c1_out[gid] = pack_rgba16_rc(vec4<f32>(L_acc, beta));
+}
+"))
+
+;; Pass RC-4: Cascade C0 (40^3 probes x 4x4 = 16 octahedral dirs = 1,024,000 intervals)
+;; Interval [0.75m, 4.8m] + C1 merge -> reduces 16 dirs in 1.5 KB LDS to 2 x vec4<f32> per probe:
+;;   c0_sh_out[p_idx * 2 + 0] = vec4(L0.rgb, probe_sdf)
+;;   c0_sh_out[p_idx * 2 + 1] = vec4(L1.xyz, aniso)
+;; Dispatch: 16,000 workgroups (@workgroup_size(16, 4, 1) = 4 probes/wg, 2.05 MB output in voxel-half-buffer)
+(def rc-cascade-0-wgsl
+  (String.append &rc-trace-helpers-wgsl "
+@group(0) @binding(4) var<storage, read>       c1_in:     array<vec2<u32>>;
+@group(0) @binding(5) var<storage, read_write> c0_sh_out: array<vec4<f32>>;
+
+var<workgroup> sh_L0: array<vec3<f32>, 64>;
+var<workgroup> sh_L1: array<vec3<f32>, 64>;
+var<workgroup> sh_ab: array<f32, 64>;
+
+fn fetch_c1_cone(p1: vec3<u32>, du0: u32, dv0: u32) -> vec3<f32> {
+    let p_base = (p1.x + p1.y * 20u + p1.z * 400u) * 64u;
+    let u0 = du0 * 2u;
+    let v0 = dv0 * 2u;
+    let r00 = unpack_rgba16_rc(c1_in[p_base + u0 + v0 * 8u]).rgb;
+    let r10 = unpack_rgba16_rc(c1_in[p_base + (u0 + 1u) + v0 * 8u]).rgb;
+    let r01 = unpack_rgba16_rc(c1_in[p_base + u0 + (v0 + 1u) * 8u]).rgb;
+    let r11 = unpack_rgba16_rc(c1_in[p_base + (u0 + 1u) + (v0 + 1u) * 8u]).rgb;
+    return (r00 + r10 + r01 + r11) * 0.25;
+}
+
+@compute @workgroup_size(16, 4, 1)
+fn main(
+    @builtin(workgroup_id)        wg_id:    vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>
+) {
+    let p_idx = wg_id.x * 4u + local_id.y;
+    let d_idx = local_id.x;
+    let flat_l = local_id.y * 16u + d_idx;
+
+    let px = p_idx % 40u;
+    let py = (p_idx / 40u) % 40u;
+    let pz = p_idx / 1600u;
+
+    let p_win = vec3<f32>(f32(px) * 4.0 + 2.0, f32(py) * 4.0 + 2.0, f32(pz) * 4.0 + 2.0);
+    let wm_f = vec3<f32>(get_win_min_rc(u.cam_dir, u.cam_right, u.cam_up));
+    let p_sdf = sample_solid_edt_win(p_win, wm_f);
+
+    let du = d_idx % 4u;
+    let dv = d_idx / 4u;
+    let dir = oct_decode_rc(vec2<f32>(f32(du) + 0.5, f32(dv) + 0.5) * 0.25);
+
+    var L_ray = vec3<f32>(0.0);
+    if (p_sdf >= -0.95 && p_idx < 64000u) {
+        // Slightly lift near-wall probes along ray so grazing wall probes gather room light cleanly
+        var beta: f32 = 1.0;
+        var t: f32 = 0.75;
+        let t_end: f32 = 4.80;
+
+        for (var s: u32 = 0u; s < 5u; s = s + 1u) {
+            if (t >= t_end || beta < 0.015) { break; }
+            let q_win = p_win + dir * t;
+            if (any(q_win < vec3<f32>(0.75)) || any(q_win > vec3<f32>(159.25))) {
+                beta = 0.0;
+                break;
+            }
+            let d_s = sample_solid_edt_win(q_win, wm_f);
+            let dt = min(t_end - t, clamp(max(d_s * 0.80, 0.85), 0.85, 1.35));
+            let em = sample_emit80_rc(q_win);
+            let w_emit = clamp(dt * 0.52, 0.30, 0.85);
+            L_ray = L_ray + em.rgb * (beta * w_emit);
+            let tau_rock = smoothstep(-0.42, 0.24, d_s);
+            beta = beta * tau_rock * exp(-em.w * dt * 0.55);
+            t = t + dt;
+        }
+
+        if (beta > 0.015) {
+            let gc1 = clamp((p_win - vec3<f32>(4.0)) * (1.0 / 8.0), vec3<f32>(0.0), vec3<f32>(19.0));
+            let i0 = min(vec3<u32>(floor(gc1)), vec3<u32>(18u));
+            let f = clamp(gc1 - vec3<f32>(i0), vec3<f32>(0.0), vec3<f32>(1.0));
+            let f000 = fetch_c1_cone(i0 + vec3<u32>(0u, 0u, 0u), du, dv);
+            let f100 = fetch_c1_cone(i0 + vec3<u32>(1u, 0u, 0u), du, dv);
+            let f010 = fetch_c1_cone(i0 + vec3<u32>(0u, 1u, 0u), du, dv);
+            let f110 = fetch_c1_cone(i0 + vec3<u32>(1u, 1u, 0u), du, dv);
+            let f001 = fetch_c1_cone(i0 + vec3<u32>(0u, 0u, 1u), du, dv);
+            let f101 = fetch_c1_cone(i0 + vec3<u32>(1u, 0u, 1u), du, dv);
+            let f011 = fetch_c1_cone(i0 + vec3<u32>(0u, 1u, 1u), du, dv);
+            let f111 = fetch_c1_cone(i0 + vec3<u32>(1u, 1u, 1u), du, dv);
+            let c00 = mix(f000, f100, f.x);
+            let c10 = mix(f010, f110, f.x);
+            let c01 = mix(f001, f101, f.x);
+            let c11 = mix(f011, f111, f.x);
+            let L_far = mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
+            L_ray = L_ray + beta * L_far;
+        }
+    }
+
+    let lum_pos = dot(max(vec3<f32>(0.0), L_ray), vec3<f32>(0.299, 0.587, 0.114));
+    let lum_neg = dot(max(vec3<f32>(0.0), -L_ray), vec3<f32>(0.299, 0.587, 0.114));
+    sh_L0[flat_l] = L_ray;
+    sh_L1[flat_l] = dir * (lum_pos - lum_neg);
+    sh_ab[flat_l] = lum_pos + lum_neg;
+    workgroupBarrier();
+
+    if (d_idx < 4u) {
+        let b = local_id.y * 16u + d_idx;
+        sh_L0[b] = sh_L0[b] + sh_L0[b + 4u] + sh_L0[b + 8u] + sh_L0[b + 12u];
+        sh_L1[b] = sh_L1[b] + sh_L1[b + 4u] + sh_L1[b + 8u] + sh_L1[b + 12u];
+        sh_ab[b] = sh_ab[b] + sh_ab[b + 4u] + sh_ab[b + 8u] + sh_ab[b + 12u];
+    }
+    workgroupBarrier();
+
+    if (d_idx == 0u && p_idx < 64000u) {
+        let b0 = local_id.y * 16u;
+        let sum_L0 = (sh_L0[b0] + sh_L0[b0 + 1u] + sh_L0[b0 + 2u] + sh_L0[b0 + 3u]) * (2.65 / 16.0);
+        let sum_L1 = (sh_L1[b0] + sh_L1[b0 + 1u] + sh_L1[b0 + 2u] + sh_L1[b0 + 3u]) * (2.65 / 16.0);
+        let sum_ab = (sh_ab[b0] + sh_ab[b0 + 1u] + sh_ab[b0 + 2u] + sh_ab[b0 + 3u]) * (2.65 / 16.0);
+        let aniso = clamp(length(sum_L1) / max(sum_ab, 0.002), 0.0, 1.0);
+        c0_sh_out[p_idx * 2u]      = vec4<f32>(sum_L0, p_sdf);
+        c0_sh_out[p_idx * 2u + 1u] = vec4<f32>(sum_L1, aniso);
+    }
+}
+"))
+
+;; Pass RC-5: Full-Res 160^3 SDF-Bilateral Cascade Resolve + 1m Contact Gather + f16 Pack
+;; Reads light_emit_half (`light-half-buffer`, read-only!), C0 (`voxel-half-buffer`), emit_80 (`gas-half-buffer`),
+;; updates light_buffer[idx] (`light-gpu-buffer`) AND writes packed f16x4 into light_tex_half (`liquid-half-buffer`)!
+;; Dispatch: 64,000 workgroups (@workgroup_size(64) = 4,096,000 voxels)
+(def rc-resolve-160-wgsl
+  (String.append &rc-common-wgsl "
+@group(0) @binding(0) var<storage, read>       light_emit_half: array<vec2<u32>>;
+@group(0) @binding(1) var<storage, read>       c0_sh_in:        array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read>       emit_buf:        array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> light_buffer:    array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> light_tex_half:  array<vec2<u32>>;
+@group(0) @binding(5) var<uniform>             u:               Uniforms;
+@group(0) @binding(6) var solid_texture:       texture_3d<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
+    let idx = global_id.x;
+    if (idx >= 4096000u) { return; }
+
+    let x = i32(idx % 160u);
+    let y = i32((idx / 160u) % 160u);
+    let z = i32(idx / 25600u);
+    let ip = vec3<i32>(x, y, z);
+
+    if (is_slot_unstreamed_u(ip, u.solid_params, u.win_mask)) {
+        light_buffer[idx] = vec4<f32>(0.0);
+        light_tex_half[idx] = vec2<u32>(0u, 0u);
+        return;
+    }
+
+    let self_pack = unpack_rgba16_rc(light_emit_half[idx]);
+    let self_emit = self_pack.rgb;
+    let next_stress = self_pack.w;
+
+    let sol_t = textureLoad(solid_texture, ip, 0);
+    let d_sol = sol_t.g;
+    let sid_abs = round(abs(sol_t.r));
+    let is_self_lum = max(abs(self_emit.r), max(abs(self_emit.g), abs(self_emit.b))) > 0.02;
+
+    // Deep non-emissive interior rock skips cascade gather cleanly
+    if (!is_self_lum && d_sol <= -1.25 && sid_abs > 0.5) {
+        let out_rock = vec4<f32>(0.0, 0.0, 0.0, next_stress);
+        light_buffer[idx] = out_rock;
+        light_tex_half[idx] = pack_rgba16_rc(out_rock);
+        return;
+    }
+
+    let wm = get_win_min_rc(u.cam_dir, u.cam_right, u.cam_up);
+    let lp = (ip - wm + vec3<i32>(160)) % vec3<i32>(160);
+    let p_win = vec3<f32>(lp) + vec3<f32>(0.5);
+
+    // 1. Exact 1.0m Self + 6-Neighbor Micro-Contact Kernel (preserves crisp sub-2m torch/crystal lip glow)
+    var local_pos = max(vec3<f32>(0.0), self_emit);
+    var local_neg = min(vec3<f32>(0.0), self_emit);
+    var grad_sdf = vec3<f32>(0.0);
+
+    let dirs6 = array<vec3<i32>, 6>(
+        vec3<i32>(1, 0, 0), vec3<i32>(-1, 0, 0),
+        vec3<i32>(0, 1, 0), vec3<i32>(0, -1, 0),
+        vec3<i32>(0, 0, 1), vec3<i32>(0, 0, -1)
+    );
+    for (var k: u32 = 0u; k < 6u; k = k + 1u) {
+        let nd = dirs6[k];
+        let nlp = lp + nd;
+        if (any(nlp < vec3<i32>(0)) || any(nlp >= vec3<i32>(160))) { continue; }
+        let nip = (ip + nd + vec3<i32>(160)) % vec3<i32>(160);
+        if (is_slot_unstreamed_u(nip, u.solid_params, u.win_mask)) { continue; }
+        let n_sol_g = textureLoad(solid_texture, nip, 0).g;
+        grad_sdf = grad_sdf + vec3<f32>(nd) * (n_sol_g - d_sol);
+        let n_idx = u32(nip.x) + u32(nip.y) * 160u + u32(nip.z) * 25600u;
+        let ne = unpack_rgba16_rc(light_emit_half[n_idx]).rgb;
+        local_pos = max(local_pos, max(vec3<f32>(0.0), ne) * 0.68);
+        local_neg = min(local_neg, min(vec3<f32>(0.0), ne) * 0.68);
+    }
+
+    // 2. SDF-Normal-Biased Bilateral Trilinear Interpolation of 40^3 C0 Cascade (zero 1m wall leaks!)
+    let glen = length(grad_sdf);
+    let n_out = select(vec3<f32>(0.0), grad_sdf / max(glen, 0.001), glen > 0.02);
+    let sample_win = clamp(p_win + n_out * clamp(1.15 - d_sol, 0.0, 1.45), vec3<f32>(2.0), vec3<f32>(158.0));
+    let gc0 = clamp((sample_win - vec3<f32>(2.0)) * 0.25, vec3<f32>(0.0), vec3<f32>(39.0));
+    let i0 = min(vec3<u32>(floor(gc0)), vec3<u32>(38u));
+    let f = clamp(gc0 - vec3<f32>(i0), vec3<f32>(0.0), vec3<f32>(1.0));
+
+    var rc_sum = vec3<f32>(0.0);
+    var w_sum: f32 = 0.0;
+    for (var cz: u32 = 0u; cz < 2u; cz = cz + 1u) {
+        let wz = select(1.0 - f.z, f.z, cz == 1u);
+        for (var cy: u32 = 0u; cy < 2u; cy = cy + 1u) {
+            let wy = select(1.0 - f.y, f.y, cy == 1u);
+            for (var cx: u32 = 0u; cx < 2u; cx = cx + 1u) {
+                let wx = select(1.0 - f.x, f.x, cx == 1u);
+                let p_c0 = (i0.x + cx) + (i0.y + cy) * 40u + (i0.z + cz) * 1600u;
+                let sh0 = c0_sh_in[p_c0 * 2u];
+                let w_sdf = smoothstep(-0.85, 0.35, sh0.w);
+                let wt = wx * wy * wz * (0.002 + w_sdf);
+                rc_sum = rc_sum + sh0.rgb * wt;
+                w_sum = w_sum + wt;
+            }
+        }
+    }
+
+    var rc_rgb = rc_sum / max(w_sum, 0.0001);
+    // Pocket-cave fallback when all 8 4m C0 corners lie deep inside solid rock
+    if (w_sum < 0.02) {
+        let eb_idx = clamp(u32(sample_win.x * 0.5), 0u, 79u)
+                   + clamp(u32(sample_win.y * 0.5), 0u, 79u) * 80u
+                   + clamp(u32(sample_win.z * 0.5), 0u, 79u) * 6400u;
+        rc_rgb = mix(emit_buf[eb_idx].rgb * 0.65, rc_rgb, clamp(w_sum * 50.0, 0.0, 1.0));
+    }
+
+    let rc_pos = max(vec3<f32>(0.0), rc_rgb);
+    let rc_neg = min(vec3<f32>(0.0), rc_rgb);
+    var target_light = max(local_pos, rc_pos + local_pos * 0.32) + min(local_neg, rc_neg + local_neg * 0.32);
+    if (!is_self_lum && d_sol <= -0.55 && sid_abs > 0.5) {
+        target_light = target_light * 0.12;
+    }
+
+    // Adaptive world-locked temporal EMA: buttery smooth on calm flicker, rapid response on blasts/flashes!
+    let prev_rgb = light_buffer[idx].rgb;
+    let delta_l = length(target_light - prev_rgb);
+    let alpha_t = clamp(0.32 + delta_l * 0.38, 0.32, 0.92);
+    let resolved_rgb = clamp(mix(prev_rgb, target_light, alpha_t), vec3<f32>(-8.0), vec3<f32>(16.0));
+
+    let out_val = vec4<f32>(resolved_rgb, next_stress);
+    light_buffer[idx] = out_val;
+    light_tex_half[idx] = pack_rgba16_rc(out_val);
+}
+"))
+
+;; Pass RC-6: World-Locked 64^3 (2.5m pitch = 160m / 64 exact!) L1 Spherical Harmonics Flux Pack
+;; Combines bilateral C0 L1 flux + local <2.5m emit_80 gradient so cave stalactites, wet stone,
+;; crystals, gold, monoliths, liquid meniscuses & pool caustics catch true 3D directional light!
+;; Dispatch: 4,096 workgroups (@workgroup_size(64) = 262,144 texels, 512 B/row WebGPU aligned!)
+(def rc-pack-sh1-64-wgsl
+  (String.append &rc-common-wgsl "
+@group(0) @binding(0) var<storage, read>       c0_sh_in:     array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read>       emit_buf:     array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> sh1_state:    array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> sh1_half_out: array<vec2<u32>>;
+@group(0) @binding(4) var<uniform>             u:            Uniforms;
+
+fn emit80_signed_lum(p_win: vec3<f32>) -> f32 {
+    let bi = clamp(vec3<i32>(floor(p_win * 0.5)), vec3<i32>(0), vec3<i32>(79));
+    let v = emit_buf[u32(bi.x) + u32(bi.y) * 80u + u32(bi.z) * 6400u].rgb;
+    let lp = dot(max(vec3<f32>(0.0), v), vec3<f32>(0.299, 0.587, 0.114));
+    let ln = dot(max(vec3<f32>(0.0), -v), vec3<f32>(0.299, 0.587, 0.114));
+    return lp - ln;
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
+    let b_idx = global_id.x;
+    if (b_idx >= 262144u) { return; }
+
+    // b = (bx, by, bz) in [0..63]^3 is world-toroidal: wrapped_p = (b + 0.5) * 2.5 in [0..160)^3!
+    let bx = f32(b_idx % 64u);
+    let by = f32((b_idx / 64u) % 64u);
+    let bz = f32(b_idx / 4096u);
+    let wrapped_p = vec3<f32>(bx + 0.5, by + 0.5, bz + 0.5) * 2.5;
+    let ip_approx = vec3<i32>(clamp(wrapped_p, vec3<f32>(0.0), vec3<f32>(159.0)));
+    if (is_slot_unstreamed_u(ip_approx, u.solid_params, u.win_mask)) {
+        sh1_state[b_idx] = vec4<f32>(0.0);
+        sh1_half_out[b_idx] = vec2<u32>(0u, 0u);
+        return;
+    }
+
+    let wm_f = vec3<f32>(get_win_min_rc(u.cam_dir, u.cam_right, u.cam_up));
+    let p_win = fract((wrapped_p - wm_f + vec3<f32>(160.0)) * (1.0 / 160.0)) * 160.0;
+
+    let gc0 = clamp((p_win - vec3<f32>(2.0)) * 0.25, vec3<f32>(0.0), vec3<f32>(39.0));
+    let i0 = min(vec3<u32>(floor(gc0)), vec3<u32>(38u));
+    let f = clamp(gc0 - vec3<f32>(i0), vec3<f32>(0.0), vec3<f32>(1.0));
+
+    var l1_sum = vec3<f32>(0.0);
+    var aniso_sum: f32 = 0.0;
+    var w_sum: f32 = 0.0;
+    for (var cz: u32 = 0u; cz < 2u; cz = cz + 1u) {
+        let wz = select(1.0 - f.z, f.z, cz == 1u);
+        for (var cy: u32 = 0u; cy < 2u; cy = cy + 1u) {
+            let wy = select(1.0 - f.y, f.y, cy == 1u);
+            for (var cx: u32 = 0u; cx < 2u; cx = cx + 1u) {
+                let wx = select(1.0 - f.x, f.x, cx == 1u);
+                let p_c0 = (i0.x + cx) + (i0.y + cy) * 40u + (i0.z + cz) * 1600u;
+                let sh0 = c0_sh_in[p_c0 * 2u];
+                let sh1 = c0_sh_in[p_c0 * 2u + 1u];
+                let w_sdf = smoothstep(-0.85, 0.35, sh0.w);
+                let wt = wx * wy * wz * (0.005 + w_sdf);
+                l1_sum = l1_sum + sh1.xyz * wt;
+                aniso_sum = aniso_sum + sh1.w * wt;
+                w_sum = w_sum + wt;
+            }
+        }
+    }
+
+    var l1_vec = l1_sum / max(w_sum, 0.0001);
+    var aniso = aniso_sum / max(w_sum, 0.0001);
+
+    // Add local 2.0m emitter gradient so close torches/matches/crystals (< 3m) give crisp directional glints!
+    if (all(p_win > vec3<f32>(2.6)) && all(p_win < vec3<f32>(157.4))) {
+        let gx = emit80_signed_lum(p_win + vec3<f32>(2.2, 0.0, 0.0)) - emit80_signed_lum(p_win - vec3<f32>(2.2, 0.0, 0.0));
+        let gy = emit80_signed_lum(p_win + vec3<f32>(0.0, 2.2, 0.0)) - emit80_signed_lum(p_win - vec3<f32>(0.0, 2.2, 0.0));
+        let gz = emit80_signed_lum(p_win + vec3<f32>(0.0, 0.0, 2.2)) - emit80_signed_lum(p_win - vec3<f32>(0.0, 0.0, 2.2));
+        let loc_g = vec3<f32>(gx, gy, gz) * 0.55;
+        l1_vec = l1_vec + loc_g;
+        aniso = clamp(max(aniso, length(loc_g) * 0.65), 0.0, 1.0);
+    }
+
+    let target_sh1 = vec4<f32>(l1_vec, clamp(aniso, 0.0, 1.0));
+    let prev_sh1 = sh1_state[b_idx];
+    let d_sh1 = length(target_sh1.xyz - prev_sh1.xyz);
+    let a_sh1 = clamp(0.30 + d_sh1 * 0.40, 0.30, 0.90);
+    let next_sh1 = mix(prev_sh1, target_sh1, a_sh1);
+
+    sh1_state[b_idx] = next_sh1;
+    sh1_half_out[b_idx] = pack_rgba16_rc(next_sh1);
+}
+"))
+
 
 
