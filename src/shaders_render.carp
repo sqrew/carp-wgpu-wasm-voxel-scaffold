@@ -54,6 +54,7 @@ struct Uniforms {
     spell_colors: array<vec4<f32>, 32>,
     bh_pos: array<vec4<f32>, 4>,
     bh_col: array<vec4<f32>, 4>,
+    win_mask: vec4<f32>,
 }
 
 struct FragmentOutput {
@@ -75,6 +76,7 @@ struct FragmentOutput {
 @group(0) @binding(11) var curl_texture: texture_3d<f32>;
 @group(0) @binding(12) var far_solid_texture: texture_3d<f32>;
 @group(0) @binding(13) var rigid_brick_texture: texture_3d<f32>;
+@group(0) @binding(14) var media_texture: texture_3d<f32>;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -116,7 +118,8 @@ fn getShadow(ro: vec3<f32>, rd: vec3<f32>, mint: f32, maxt: f32, k: f32) -> f32 
         let p = ro + rd * t;
         let wrapped_p = p - floor(p / 160.0) * 160.0;
         let uvw = clamp(wrapped_p / 160.0, vec3<f32>(0.002), vec3<f32>(0.998));
-        let h = textureSampleLevel(solid_texture, voxel_sampler, uvw, 0.0).g * 0.5;
+        let raw_sg = textureSampleLevel(solid_texture, voxel_sampler, uvw, 0.0).g;
+        let h = select(raw_sg * 0.5, raw_sg * 0.88, raw_sg > 2.2);
         
         if (h < 0.008) {
             return 0.05; // Never completely black, some scattered light
@@ -2401,9 +2404,9 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
     let ro = u.cam_pos.xyz;
     let rd = normalize(u.cam_dir.xyz * 2.0 + uv.x * u.cam_right.xyz + uv.y * u.cam_up.xyz);
     
-    let cx = floor(u.cam_pos.x / 32.0);
-    let cy = floor(u.cam_pos.y / 32.0);
-    let cz = floor(u.cam_pos.z / 32.0);
+    let cx = round(u.cam_dir.w);
+    let cy = round(u.cam_right.w);
+    let cz = round(u.cam_up.w);
     let box_min = vec3<f32>(cx - 2.0, cy - 2.0, cz - 2.0) * 32.0;
     let box_max = box_min + 160.0;
     
@@ -2540,8 +2543,23 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
             let raw_dist = val.g * 0.5;
             var dist = raw_dist;
             let graze_floor = mix(0.012, 0.22, smoothstep(140.0, 196.0, f32(step)));
+
+            // 64^3 unwrapped safe-leap distances (in world meters): .r = any media, .g = gas, .b = liquid/schlieren
+            let m_uvw = clamp((p - box_min) * (1.0 / 160.0), vec3<f32>(0.008), vec3<f32>(0.992));
+            let media_d = textureSampleLevel(media_texture, voxel_sampler, m_uvw, 0.0);
+            let skip_ls  = !in_liq && (media_d.b > 0.35);
+            let skip_gas = media_d.g > 0.35;
+            let can_leap = skip_ls && skip_gas && (val.g > 2.2);
+
             var step_len = clamp(raw_dist, graze_floor, 0.85);
-            if (t < 44.0 && shell_steps < 52) {
+            if (can_leap) {
+                var leap = min(val.g * 0.88, media_d.r);
+                let rem_box = (t_far - 0.62) - t;
+                if (rem_box > 0.85) {
+                    leap = min(leap, rem_box);
+                }
+                step_len = clamp(leap, 0.85, 24.0);
+            } else if (t < 44.0 && shell_steps < 52) {
                 if (raw_dist < 0.36 && raw_dist > -0.095) {
                     shell_steps = shell_steps + 1;
                     let shell_relax = smoothstep(28.0, 50.0, f32(shell_steps));
@@ -2564,13 +2582,15 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                         if (rb_s < r_inf_s) {
                             let bh_step = clamp(max(0.048, rs_s * 0.11) + max(0.0, rb_s - rs_s * 1.15) * 0.20, 0.048, 0.68);
                             step_len = min(step_len, bh_step);
+                        } else {
+                            step_len = min(step_len, max(0.68, rb_s - r_inf_s + 0.25));
                         }
                     }
                 }
             }
 
             // 3D Eikonal Schlieren Ray-Bending in open air (strictly outside 1-voxel trilinear footprint of stained/piezo solids, skipped on lensed Black Hole geodesics!)
-            if (bh_mask == 0u && t > 1.5 && raw_dist > 0.95 && abs(val.r) < 0.001 && abs(val.b) > 0.0025 && abs(val.b) < 0.065) {
+            if (!skip_ls && bh_mask == 0u && t > 1.5 && raw_dist > 0.95 && abs(val.r) < 0.001 && abs(val.b) > 0.0025 && abs(val.b) < 0.065) {
                 let dn0 = val.b;
                 let eps_u = 1.0 / 160.0;
                 let sx = textureSampleLevel(solid_texture, voxel_sampler, clamp(uvw + vec3<f32>(eps_u, 0.0, 0.0), vec3<f32>(0.002), vec3<f32>(0.998)), 0.0);
@@ -2584,9 +2604,10 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                 cur_rd = normalize(rd + tot_bend);
             }
             
-            // Accumulate Refractive Meniscus Liquids and Gases
+            // Accumulate Refractive Meniscus Liquids and Gases (skipped when 64^3 media EDT proves zero media in range!)
             let ip_cell = vec3<i32>(clamp(wrapped_p, vec3<f32>(0.0), vec3<f32>(159.0)));
 
+            if (!skip_ls || in_liq) {
             let liq_val = textureSampleLevel(liquid_texture, voxel_sampler, uvw, 0.0);
             if (!in_liq && liq_val.g > 0.02) {
                 step_len = min(step_len, 0.16);
@@ -2773,7 +2794,9 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                 trans_rgb *= t_slab;
                 }
             }
+            } // end if (!skip_ls || in_liq)
 
+            if (!skip_gas) {
             let sp1 = sample_spectral_3d(p * 2.45 - vec3<f32>(0.0, u.time * 0.82, u.time * 0.32));
             let c_gas = sample_curl_3d(p * 1.85 - vec3<f32>(0.0, u.time * 0.65, u.time * 0.24));
             let p_gas = p + sp1.rgb * 0.84 + c_gas.rgb * 0.52;
@@ -2835,6 +2858,7 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                     trans_rgb *= (1.0 - alpha);
                 }
             }
+            } // end if (!skip_gas)
 
             if (bh_mask != 0u) {
                 var hit_horizon = false;

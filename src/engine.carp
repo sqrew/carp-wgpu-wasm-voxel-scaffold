@@ -638,6 +638,139 @@
 ])
 
 (defmodule EngineState
+  (defn positive-mod [n m]
+    (let [r (Int.mod n m)]
+      (if (< r 0) (+ r m) r)))
+
+  ;; Streams 128m (`32^3` x `4m` texel) L1 toroidal clipmap slabs around `cam-pos` (`640m` total span!)
+  (defn stream-far-chunks-limit! [world eng ren cam-pos max-far-loads]
+    (let [fcx (Double.to-int (Double.floor (/ @(Vector3.x cam-pos) 128.0)))
+          fcy (Double.to-int (Double.floor (/ @(Vector3.y cam-pos) 128.0)))
+          fcz (Double.to-int (Double.floor (/ @(Vector3.z cam-pos) 128.0)))
+          l0-chunks (World.chunks world)
+          fchunks (World.far-chunks world)
+          noise (World.noise-state world)
+          strata (World.strata world)
+          archive (World.archive world)
+          far-loaded 0]
+      (for [ly 0 5]
+        (for [lz 0 5]
+          (for [lx 0 5]
+            (when (< far-loaded max-far-loads)
+              (let [fqx (- (+ fcx lx) 2)
+                    fqy (- (+ fcy ly) 2)
+                    fqz (- (+ fcz lz) 2)
+                    ftx (EngineState.positive-mod fqx 5)
+                    fty (EngineState.positive-mod fqy 5)
+                    ftz (EngineState.positive-mod fqz 5)
+                    slot-idx (+ ftx (+ (* fty 5) (* ftz 25)))
+                    fc (Array.unsafe-nth fchunks slot-idx)]
+                (when (or (/= @(Chunk.coord-x fc) fqx)
+                          (or (/= @(Chunk.coord-y fc) fqy)
+                              (/= @(Chunk.coord-z fc) fqz)))
+                  (let [stamp (World.next-archive-stamp! world)]
+                    (do
+                      (Chunk.populate-far! fc l0-chunks noise strata archive fqx fqy fqz stamp)
+                      (Renderer.update-far-chunk-texture eng ren fqx fqy fqz (Chunk.voxel-data fc))
+                      (set! far-loaded (inc far-loaded))))))))))))
+
+  (defn stream-chunks-limit! [world eng ren cam-pos max-loads]
+    (let [snap? (> max-loads 10)
+          cx (if snap?
+               (Double.to-int (Double.floor (/ @(Vector3.x cam-pos) 32.0)))
+               (World.step-hysteresis @(World.win-cx world) @(Vector3.x cam-pos)))
+          cy (if snap?
+               (Double.to-int (Double.floor (/ @(Vector3.y cam-pos) 32.0)))
+               (World.step-hysteresis @(World.win-cy world) @(Vector3.y cam-pos)))
+          cz (if snap?
+               (Double.to-int (Double.floor (/ @(Vector3.z cam-pos) 32.0)))
+               (World.step-hysteresis @(World.win-cz world) @(Vector3.z cam-pos)))
+          chunks (World.chunks world)
+          pending (World.slot-pending world)
+          noise (World.noise-state world)
+          strata (World.strata world)
+          archive (World.archive world)
+          loaded-count 0
+          any-gpu-change false]
+      (do
+        (World.set-win-cx! world cx)
+        (World.set-win-cy! world cy)
+        (World.set-win-cz! world cz)
+
+        ;; Pass A (Frame-0 Evict & Instant GPU Slab Clear):
+        ;; Immediately archive & wipe any newly shifted toroidal slots on Frame 0 so underground
+        ;; caves/lakes/sand NEVER alias into the sky while waiting for budgeted Terrain.generate!
+        (for [ly 0 5]
+          (for [lz 0 5]
+            (for [lx 0 5]
+              (let [qx (- (+ cx lx) 2)
+                    qy (- (+ cy ly) 2)
+                    qz (- (+ cz lz) 2)
+                    tx (EngineState.positive-mod qx 5)
+                    ty (EngineState.positive-mod qy 5)
+                    tz (EngineState.positive-mod qz 5)
+                    slot-idx (+ tx (+ (* ty 5) (* tz 25)))
+                    current-chunk (Array.unsafe-nth chunks slot-idx)]
+                (when (and (not @(Array.unsafe-nth pending slot-idx))
+                           (or (/= @(Chunk.coord-x current-chunk) qx)
+                               (or (/= @(Chunk.coord-y current-chunk) qy)
+                                   (/= @(Chunk.coord-z current-chunk) qz))))
+                  (let [old-qx @(Chunk.coord-x current-chunk)
+                        old-qy @(Chunk.coord-y current-chunk)
+                        old-qz @(Chunk.coord-z current-chunk)
+                        p-old (Array.unsafe-raw (Chunk.voxel-data current-chunk))]
+                    (do
+                      (when (> old-qx -900000)
+                        (let [fslot (World.stamp-chunk-to-far! world old-qx old-qy old-qz p-old)
+                              stamp (World.next-archive-stamp! world)]
+                          (do
+                            (when (>= fslot 0)
+                              (let [fc (Array.unsafe-nth (World.far-chunks world) fslot)]
+                                (Renderer.update-far-chunk-texture eng ren @(Chunk.coord-x fc) @(Chunk.coord-y fc) @(Chunk.coord-z fc) (Chunk.voxel-data fc))))
+                            (ChunkArchive.store! archive old-qx old-qy old-qz p-old stamp))))
+                      (Chunk.set-coord-x! current-chunk -999999)
+                      (Chunk.set-coord-y! current-chunk -999999)
+                      (Chunk.set-coord-z! current-chunk -999999)
+                      (Array.aset! pending slot-idx true)
+                      (Renderer.clear-chunk-slot! eng ren tx ty tz)
+                      (set! any-gpu-change true))))))))
+
+        ;; Pass B: Stream bottom-to-top (`ly = 0 -> 4`) up to `max-loads` chunks per frame
+        (for [ly 0 5]
+          (for [lz 0 5]
+            (for [lx 0 5]
+              (when (< loaded-count max-loads)
+                (let [qx (- (+ cx lx) 2)
+                      qy (- (+ cy ly) 2)
+                      qz (- (+ cz lz) 2)
+                      tx (EngineState.positive-mod qx 5)
+                      ty (EngineState.positive-mod qy 5)
+                      tz (EngineState.positive-mod qz 5)
+                      slot-idx (+ tx (+ (* ty 5) (* tz 25)))
+                      current-chunk (Array.unsafe-nth chunks slot-idx)]
+                  (when (or @(Array.unsafe-nth pending slot-idx)
+                            (or (/= @(Chunk.coord-x current-chunk) qx)
+                                (or (/= @(Chunk.coord-y current-chunk) qy)
+                                    (/= @(Chunk.coord-z current-chunk) qz))))
+                    (let [p-data (Array.unsafe-raw (Chunk.voxel-data current-chunk))
+                          stamp (World.next-archive-stamp! world)]
+                      (do
+                        (Chunk.set-coord-x! current-chunk qx)
+                        (Chunk.set-coord-y! current-chunk qy)
+                        (Chunk.set-coord-z! current-chunk qz)
+                        (when (not (ChunkArchive.load! archive qx qy qz p-data stamp))
+                          (Terrain.generate! noise strata qx qy qz p-data))
+                        (Renderer.update-chunk-texture eng ren qx qy qz (Chunk.voxel-data current-chunk))
+                        (Array.aset! pending slot-idx false)
+                        (set! loaded-count (inc loaded-count))
+                        (set! any-gpu-change true)))))))))
+        (when any-gpu-change
+          (Renderer.pack-buffers-to-textures! eng ren))
+        (EngineState.stream-far-chunks-limit! world eng ren cam-pos (if (> max-loads 10) 125 1)))))
+
+  (defn stream-chunks! [world eng ren cam-pos]
+    (EngineState.stream-chunks-limit! world eng ren cam-pos 3))
+
   (defn create [title width height]
     (match (Engine.create title width height)
       (Result.Error e) (Result.Error (str* "Engine platform failed: " e))
@@ -669,6 +802,8 @@
                   (for [fi 0 num-fchunks]
                     (let [fc (Array.unsafe-nth fchunks fi)]
                       (Renderer.update-far-chunk-texture &platform-eng &ren @(Chunk.coord-x fc) @(Chunk.coord-y fc) @(Chunk.coord-z fc) (Chunk.voxel-data fc)))))
+                ; Sync hysteretic L0 window anchor & stream any vertical spawn-offset slabs cleanly before Frame 1!
+                (EngineState.stream-chunks-limit! &world &platform-eng &ren (Camera.pos (Player.camera &player)) 125)
                 (Renderer.pack-buffers-to-textures! &platform-eng &ren)
                 (Camera.update-basis! (Player.camera &player))
                 
@@ -744,10 +879,6 @@
         (Renderer.draw-line! ren &w2 &w6 color)
         (Renderer.draw-line! ren &w3 &w7 color))))
 
-  (defn positive-mod [n m]
-    (let [r (Int.mod n m)]
-      (if (< r 0) (+ r m) r)))
-
   (defn consume-ready-chunk-sync! [state]
     (when (gpu-readback-is-chunk-ready)
       (let [vq (EngineState.voxels state)
@@ -795,86 +926,6 @@
             (let [dummy (the (Ptr Float) (Arena.calloc-array (EngineState.scratch-arena state) 131072l))]
               (gpu-readback-consume-chunk dummy)))))))
 
-  ;; Streams 128m (`32^3` x `4m` texel) L1 toroidal clipmap slabs around `cam-pos` (`640m` total span!)
-  (defn stream-far-chunks-limit! [world eng ren cam-pos max-far-loads]
-    (let [fcx (Double.to-int (Double.floor (/ @(Vector3.x cam-pos) 128.0)))
-          fcy (Double.to-int (Double.floor (/ @(Vector3.y cam-pos) 128.0)))
-          fcz (Double.to-int (Double.floor (/ @(Vector3.z cam-pos) 128.0)))
-          l0-chunks (World.chunks world)
-          fchunks (World.far-chunks world)
-          noise (World.noise-state world)
-          strata (World.strata world)
-          archive (World.archive world)
-          far-loaded 0]
-      (for [ly 0 5]
-        (for [lz 0 5]
-          (for [lx 0 5]
-            (when (< far-loaded max-far-loads)
-              (let [fqx (- (+ fcx lx) 2)
-                    fqy (- (+ fcy ly) 2)
-                    fqz (- (+ fcz lz) 2)
-                    ftx (EngineState.positive-mod fqx 5)
-                    fty (EngineState.positive-mod fqy 5)
-                    ftz (EngineState.positive-mod fqz 5)
-                    slot-idx (+ ftx (+ (* fty 5) (* ftz 25)))
-                    fc (Array.unsafe-nth fchunks slot-idx)]
-                (when (or (/= @(Chunk.coord-x fc) fqx)
-                          (or (/= @(Chunk.coord-y fc) fqy)
-                              (/= @(Chunk.coord-z fc) fqz)))
-                  (let [stamp (World.next-archive-stamp! world)]
-                    (do
-                      (Chunk.populate-far! fc l0-chunks noise strata archive fqx fqy fqz stamp)
-                      (Renderer.update-far-chunk-texture eng ren fqx fqy fqz (Chunk.voxel-data fc))
-                      (set! far-loaded (inc far-loaded))))))))))))
-
-  (defn stream-chunks-limit! [world eng ren cam-pos max-loads]
-    (let [cx (Double.to-int (Double.floor (/ @(Vector3.x cam-pos) 32.0)))
-          cy (Double.to-int (Double.floor (/ @(Vector3.y cam-pos) 32.0)))
-          cz (Double.to-int (Double.floor (/ @(Vector3.z cam-pos) 32.0)))
-          chunks (World.chunks world)
-          noise (World.noise-state world)
-          strata (World.strata world)
-          archive (World.archive world)
-          loaded-count 0]
-      (do
-        ;; Stream bottom-to-top (`ly = 0 -> 4`) so lower foundations always land in GPU memory before upper roofs!
-        (for [ly 0 5]
-          (for [lz 0 5]
-            (for [lx 0 5]
-              (when (< loaded-count max-loads)
-                (let [qx (- (+ cx lx) 2)
-                      qy (- (+ cy ly) 2)
-                      qz (- (+ cz lz) 2)
-                      tx (EngineState.positive-mod qx 5)
-                      ty (EngineState.positive-mod qy 5)
-                      tz (EngineState.positive-mod qz 5)
-                      slot-idx (+ tx (+ (* ty 5) (* tz 25)))
-                      current-chunk (Array.unsafe-nth chunks slot-idx)]
-                  (when (or (/= @(Chunk.coord-x current-chunk) qx)
-                            (or (/= @(Chunk.coord-y current-chunk) qy)
-                                (/= @(Chunk.coord-z current-chunk) qz)))
-                    (let [old-qx @(Chunk.coord-x current-chunk)
-                          old-qy @(Chunk.coord-y current-chunk)
-                          old-qz @(Chunk.coord-z current-chunk)
-                          fslot (World.stamp-chunk-to-far! world old-qx old-qy old-qz (Array.unsafe-raw (Chunk.voxel-data current-chunk)))
-                          stamp (World.next-archive-stamp! world)]
-                      (do
-                        (when (>= fslot 0)
-                          (let [fc (Array.unsafe-nth (World.far-chunks world) fslot)]
-                            (Renderer.update-far-chunk-texture eng ren @(Chunk.coord-x fc) @(Chunk.coord-y fc) @(Chunk.coord-z fc) (Chunk.voxel-data fc))))
-                        (Chunk.evict-and-load! current-chunk noise strata archive qx qy qz stamp)
-                        (Renderer.update-chunk-texture eng ren qx qy qz (Chunk.voxel-data current-chunk))
-                        (set! loaded-count (inc loaded-count))))))))))
-        (when (> loaded-count 0)
-          (Renderer.pack-buffers-to-textures! eng ren))
-        (EngineState.stream-far-chunks-limit! world eng ren cam-pos (if (> max-loads 10) 125 1)))))
-
-  (defn stream-chunks! [world eng ren cam-pos]
-    (EngineState.stream-chunks-limit! world eng ren cam-pos 2))
-
-
-
-  
   (defn register-inputs! [state]
     (let [input (EngineState.input state)]
       (do
@@ -1629,22 +1680,23 @@
                     (do
                       (VoxelQueue.set-sync-frame! vq fc)
                       (Renderer.sync-chunk-async! platform-eng ren @(VoxelQueue.sync-qx vq) @(VoxelQueue.sync-qy vq) @(VoxelQueue.sync-qz vq)))
-                    (let [p-pos (Camera.pos cam)
-                          px @(Vector3.x p-pos)
-                          py @(Vector3.y p-pos)
-                          pz @(Vector3.z p-pos)
-                          dx (- (Int.mod fc 5) 2)
+                    (let [dx (- (Int.mod fc 5) 2)
                           dy (- (Int.mod (/ fc 5) 5) 2)
                           dz (- (Int.mod (/ fc 25) 5) 2)
-                          cx (+ (Double.to-int (Double.floor (/ px 32.0))) dx)
-                          cy (+ (Double.to-int (Double.floor (/ py 32.0))) dy)
-                          cz (+ (Double.to-int (Double.floor (/ pz 32.0))) dz)]
-                      (do
-                        (VoxelQueue.set-sync-qx! vq cx)
-                        (VoxelQueue.set-sync-qy! vq cy)
-                        (VoxelQueue.set-sync-qz! vq cz)
-                        (VoxelQueue.set-sync-frame! vq fc)
-                        (Renderer.sync-chunk-async! platform-eng ren cx cy cz))))))))))))
+                          cx (+ @(World.win-cx world) dx)
+                          cy (+ @(World.win-cy world) dy)
+                          cz (+ @(World.win-cz world) dz)
+                          tx (EngineState.positive-mod cx 5)
+                          ty (EngineState.positive-mod cy 5)
+                          tz (EngineState.positive-mod cz 5)
+                          sidx (+ tx (+ (* ty 5) (* tz 25)))]
+                      (when (not @(Array.unsafe-nth (World.slot-pending world) sidx))
+                        (do
+                          (VoxelQueue.set-sync-qx! vq cx)
+                          (VoxelQueue.set-sync-qy! vq cy)
+                          (VoxelQueue.set-sync-qz! vq cz)
+                          (VoxelQueue.set-sync-frame! vq fc)
+                          (Renderer.sync-chunk-async! platform-eng ren cx cy cz)))))))))))))
 
   (defn post-update! [state]
     ())
@@ -1678,40 +1730,67 @@
         (Array.aset! uniforms 7 (if @(Player.flashlight-on player) 1.0f 0.0f))
         (ParticleSystem.set-env-light! (EngineState.particles state) time (if @(Player.flashlight-on player) 1.0f 0.0f))
         
-        (Array.aset! uniforms 8 (Double.to-float @(Vector3.x c-dir)))
-        (Array.aset! uniforms 9 (Double.to-float @(Vector3.y c-dir)))
-        (Array.aset! uniforms 10 (Double.to-float @(Vector3.z c-dir)))
-        (Array.aset! uniforms 11 0.0f)
-        
-        (Array.aset! uniforms 12 (Double.to-float @(Vector3.x c-right)))
-        (Array.aset! uniforms 13 (Double.to-float @(Vector3.y c-right)))
-        (Array.aset! uniforms 14 (Double.to-float @(Vector3.z c-right)))
-        (Array.aset! uniforms 15 0.0f)
-        
-        (Array.aset! uniforms 16 (Double.to-float @(Vector3.x c-up)))
-        (Array.aset! uniforms 17 (Double.to-float @(Vector3.y c-up)))
-        (Array.aset! uniforms 18 (Double.to-float @(Vector3.z c-up)))
-        (Array.aset! uniforms 19 0.0f)
-        
-        (Array.aset! uniforms 20 (Double.to-float sun-x))
-        (Array.aset! uniforms 21 (Double.to-float sun-y))
-        (Array.aset! uniforms 22 (Double.to-float sun-z))
-        (Array.aset! uniforms 23 0.0f)
-        
-        (Array.aset! uniforms 24 @(EngineState.hit-x state))
-        (Array.aset! uniforms 25 @(EngineState.hit-y state))
-        (Array.aset! uniforms 26 @(EngineState.hit-z state))
-        (Array.aset! uniforms 27 @(EngineState.hit-active state))
-        
-        (Array.aset! uniforms 28 @(EngineState.liquid-spawn state))
-        (Array.aset! uniforms 29 0.5f)
-        (Array.aset! uniforms 30 @(EngineState.gas-spawn state))
-        (Array.aset! uniforms 31 0.5f)
-        
-        (Array.aset! uniforms 32 @(EngineState.solid-spawn state))
-        (Array.aset! uniforms 33 0.5f)
-        (Array.aset! uniforms 34 0.0f)
-        (Array.aset! uniforms 35 0.0f)
+        (let [wref (EngineState.world state)
+              pend (World.slot-pending wref)
+              m0 0
+              m1 0
+              m2 0
+              m3 0
+              m4 0
+              m5 0
+              any-p false]
+          (do
+            (for [si 0 125]
+              (when @(Array.unsafe-nth pend si)
+                (let [wi (/ si 21)
+                      bi (Int.mod si 21)
+                      bv (Int.bit-shift-left 1 bi)]
+                  (do
+                    (set! any-p true)
+                    (if (= wi 0) (set! m0 (+ m0 bv))
+                    (if (= wi 1) (set! m1 (+ m1 bv))
+                    (if (= wi 2) (set! m2 (+ m2 bv))
+                    (if (= wi 3) (set! m3 (+ m3 bv))
+                    (if (= wi 4) (set! m4 (+ m4 bv))
+                                 (set! m5 (+ m5 bv)))))))))))
+            (Array.aset! uniforms 8 (Double.to-float @(Vector3.x c-dir)))
+            (Array.aset! uniforms 9 (Double.to-float @(Vector3.y c-dir)))
+            (Array.aset! uniforms 10 (Double.to-float @(Vector3.z c-dir)))
+            (Array.aset! uniforms 11 (Float.from-int @(World.win-cx wref)))
+            
+            (Array.aset! uniforms 12 (Double.to-float @(Vector3.x c-right)))
+            (Array.aset! uniforms 13 (Double.to-float @(Vector3.y c-right)))
+            (Array.aset! uniforms 14 (Double.to-float @(Vector3.z c-right)))
+            (Array.aset! uniforms 15 (Float.from-int @(World.win-cy wref)))
+            
+            (Array.aset! uniforms 16 (Double.to-float @(Vector3.x c-up)))
+            (Array.aset! uniforms 17 (Double.to-float @(Vector3.y c-up)))
+            (Array.aset! uniforms 18 (Double.to-float @(Vector3.z c-up)))
+            (Array.aset! uniforms 19 (Float.from-int @(World.win-cz wref)))
+            
+            (Array.aset! uniforms 20 (Double.to-float sun-x))
+            (Array.aset! uniforms 21 (Double.to-float sun-y))
+            (Array.aset! uniforms 22 (Double.to-float sun-z))
+            (Array.aset! uniforms 23 0.0f)
+            
+            (Array.aset! uniforms 24 @(EngineState.hit-x state))
+            (Array.aset! uniforms 25 @(EngineState.hit-y state))
+            (Array.aset! uniforms 26 @(EngineState.hit-z state))
+            (Array.aset! uniforms 27 @(EngineState.hit-active state))
+            
+            (Array.aset! uniforms 28 @(EngineState.liquid-spawn state))
+            (Array.aset! uniforms 29 0.5f)
+            (Array.aset! uniforms 30 @(EngineState.gas-spawn state))
+            (Array.aset! uniforms 31 0.5f)
+            
+            (Array.aset! uniforms 32 @(EngineState.solid-spawn state))
+            (Array.aset! uniforms 33 (if any-p 1.0f 0.0f))
+            (Array.aset! uniforms 34 (Float.from-int m0))
+            (Array.aset! uniforms 35 (Float.from-int m1))
+            (Array.aset! uniforms 1516 (Float.from-int m2))
+            (Array.aset! uniforms 1517 (Float.from-int m3))
+            (Array.aset! uniforms 1518 (Float.from-int m4))
+            (Array.aset! uniforms 1519 (Float.from-int m5))))
         
         
         (let [ecs (EngineState.ecs-world state)

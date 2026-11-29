@@ -31,6 +31,10 @@
   mono-gen (Array Uint32)
   mono-clump-cnt (Array Int)
   mono-clump-sph (Array Double)
+  win-cx Int
+  win-cy Int
+  win-cz Int
+  slot-pending (Array Bool)
 ])(deftype ChunkCoord [x Int y Int z Int])
 
 (deftemplate world-l0-decode-scratch-ptr (Fn [] (Ptr Float))
@@ -178,7 +182,22 @@
           (Array.replicate 16 &(Uint64.from-long 0l))
           (Array.replicate 16 &(Uint32.from-long 0l))
           (Array.replicate 16 &0)
-          (Array.replicate 768 &0.0)))))
+          (Array.replicate 768 &0.0)
+          1 1 1
+          (Array.replicate 125 &false)))))
+
+  ;; +/- 6.0m deadband past 32m chunk borders prevents jump/bob boundary thrashing (snaps on >48m warps)
+  (defn step-hysteresis [prev-c pos-d]
+    (let [lo (- (* (Double.from-int prev-c) 32.0) 6.0)
+          hi (+ (* (Double.from-int (+ prev-c 1)) 32.0) 6.0)
+          mid (+ (* (Double.from-int prev-c) 32.0) 16.0)]
+      (if (> (Double.abs (- pos-d mid)) 48.0)
+        (Double.to-int (Double.floor (/ pos-d 32.0)))
+        (if (< pos-d lo)
+          (Double.to-int (Double.floor (/ (+ pos-d 6.0) 32.0)))
+          (if (> pos-d hi)
+            (Double.to-int (Double.floor (/ (- pos-d 6.0) 32.0)))
+            prev-c)))))
 
   (defn record-carve! [world hx hy hz signed-r]
     (let [cnt @(World.carve-count world)
