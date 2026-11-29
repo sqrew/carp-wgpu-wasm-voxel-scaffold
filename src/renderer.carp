@@ -256,18 +256,24 @@
   rigid-brick-texture M-RenderTexture
   media-texture M-RenderTexture
   media-half-buffer M-VertexBuffer
+  edt-solid-seed-pipeline WGPUComputePipeline
+  edt-solid-seed-bind-group WGPUBindGroup
   edt-solid-x-pipeline WGPUComputePipeline
   edt-solid-x-bind-group WGPUBindGroup
   edt-solid-y-pipeline WGPUComputePipeline
   edt-solid-y-bind-group WGPUBindGroup
   edt-solid-z-pipeline WGPUComputePipeline
   edt-solid-z-bind-group WGPUBindGroup
+  edt-media-seed-pipeline WGPUComputePipeline
+  edt-media-seed-bind-group WGPUBindGroup
   edt-media-x-pipeline WGPUComputePipeline
   edt-media-x-bind-group WGPUBindGroup
   edt-media-y-pipeline WGPUComputePipeline
   edt-media-y-bind-group WGPUBindGroup
   edt-media-z-pipeline WGPUComputePipeline
   edt-media-z-bind-group WGPUBindGroup
+  solid-edt-dirty Int
+  sim-tick Int
   light-sh1-texture M-RenderTexture
   sh1-gpu-buffer M-VertexBuffer
   sh1-half-buffer M-VertexBuffer
@@ -618,18 +624,30 @@
          
          lp (LinePass.create ctx &format 50000)
 
+         edt-ss-pipe (WGPU.create-pipeline ctx &edt-solid-seed-wgsl "main")
          edt-sx-pipe (WGPU.create-pipeline ctx &edt-solid-x-wgsl "main")
          edt-sy-pipe (WGPU.create-pipeline ctx &edt-solid-y-wgsl "main")
          edt-sz-pipe (WGPU.create-pipeline ctx &edt-solid-z-wgsl "main")
-         edt-mx-pipe (WGPU.create-pipeline ctx &edt-media-seed-x-wgsl "main")
+         edt-ms-pipe (WGPU.create-pipeline ctx &edt-media-seed-wgsl "main")
+         edt-mx-pipe (WGPU.create-pipeline ctx &edt-media-x-wgsl "main")
          edt-my-pipe (WGPU.create-pipeline ctx &edt-media-y-wgsl "main")
          edt-mz-pipe (WGPU.create-pipeline ctx &edt-media-z-pack-wgsl "main")
 
-         edt-sx-bg (let [b (builder-new)]
+         edt-ss-bg (let [b (builder-new)]
                      (do
                        (builder-add-buffer b @&write-raw)
-                       (builder-add-buffer b @&half-raw)
+                       (builder-add-buffer b @&gas-half-raw)
                        (builder-add-buffer b @&main-ub-raw)
+                       (let [ebg (builder-build-compute ctx edt-ss-pipe b)]
+                         (do (builder-free b)
+                             (if (WGPURender.bindgroup-null?- ebg)
+                               (Result.Error @"Failed to create edt-solid-seed bind group")
+                               (Result.Success ebg))))))
+
+         edt-sx-bg (let [b (builder-new)]
+                     (do
+                       (builder-add-buffer b @&gas-half-raw)
+                       (builder-add-buffer b @&half-raw)
                        (let [ebg (builder-build-compute ctx edt-sx-pipe b)]
                          (do (builder-free b)
                              (if (WGPURender.bindgroup-null?- ebg)
@@ -657,13 +675,23 @@
                                (Result.Error @"Failed to create edt-solid-z bind group")
                                (Result.Success ebg))))))
 
-         edt-mx-bg (let [b (builder-new)]
+         edt-ms-bg (let [b (builder-new)]
                      (do
                        (builder-add-buffer b @&write-raw)
                        (builder-add-buffer b @&liquid-raw)
                        (builder-add-buffer b @&gas-raw)
-                       (builder-add-buffer b @&half-raw)
+                       (builder-add-buffer b @&gas-half-raw)
                        (builder-add-buffer b @&main-ub-raw)
+                       (let [ebg (builder-build-compute ctx edt-ms-pipe b)]
+                         (do (builder-free b)
+                             (if (WGPURender.bindgroup-null?- ebg)
+                               (Result.Error @"Failed to create edt-media-seed bind group")
+                               (Result.Success ebg))))))
+
+         edt-mx-bg (let [b (builder-new)]
+                     (do
+                       (builder-add-buffer b @&gas-half-raw)
+                       (builder-add-buffer b @&half-raw)
                        (let [ebg (builder-build-compute ctx edt-mx-pipe b)]
                          (do (builder-free b)
                              (if (WGPURender.bindgroup-null?- ebg)
@@ -801,8 +829,9 @@
                                             vel-gpu-buf vel-half-buf vel-pack-bg vel-sim-pipe vel-sim-bg
                                             detail-tex detail-sampler curl-tex far-voxel-tex rigid-brick-tex
                                             media-tex media-half-buf
-                                            edt-sx-pipe edt-sx-bg edt-sy-pipe edt-sy-bg edt-sz-pipe edt-sz-bg
-                                            edt-mx-pipe edt-mx-bg edt-my-pipe edt-my-bg edt-mz-pipe edt-mz-bg
+                                            edt-ss-pipe edt-ss-bg edt-sx-pipe edt-sx-bg edt-sy-pipe edt-sy-bg edt-sz-pipe edt-sz-bg
+                                            edt-ms-pipe edt-ms-bg edt-mx-pipe edt-mx-bg edt-my-pipe edt-my-bg edt-mz-pipe edt-mz-bg
+                                            2 0
                                             light-sh1-tex sh1-gpu-buf sh1-half-buf
                                             rc-e80-pipe rc-e80-bg rc-m20-pipe rc-m20-bg
                                             rc-c2-pipe rc-c2-bg rc-c1-pipe rc-c1-bg rc-c0-pipe rc-c0-bg
@@ -820,6 +849,7 @@
           staging-buf @(M-VertexBuffer.p (Renderer.voxel-staging-buffer ren))
           copy-ub @(M-UniformBuffer.p (Renderer.copy-uniform-buffer ren))]
       (do
+        (Renderer.set-solid-edt-dirty! ren 2)
         (WGPURender.update-vertex-buffer ctx staging-buf chunk-data)
         (let [params-arr [offset-x offset-y offset-z 0.0f]]
           (Engine.update-uniform-buffer eng copy-ub &params-arr))
@@ -839,6 +869,7 @@
           staging-buf @(M-VertexBuffer.p (Renderer.voxel-staging-buffer ren))
           copy-ub @(M-UniformBuffer.p (Renderer.copy-uniform-buffer ren))]
       (do
+        (Renderer.set-solid-edt-dirty! ren 2)
         (WGPUVertexBufferWrapper.update-offset ctx staging-buf (Uint64.from-long 0l) patch-ptr (Uint64.from-long 524288l))
         (let [params-arr [offset-x offset-y offset-z 1.0f]]
           (Engine.update-uniform-buffer eng copy-ub &params-arr))
@@ -855,6 +886,7 @@
           copy-ub @(M-UniformBuffer.p (Renderer.copy-uniform-buffer ren))
           params-arr [offset-x offset-y offset-z 2.0f]]
       (do
+        (Renderer.set-solid-edt-dirty! ren 2)
         (Engine.update-uniform-buffer eng copy-ub &params-arr)
         (let [batch-encoder (GPUBatcher.begin-batch ctx)]
           (do
@@ -917,8 +949,14 @@
 
 (defn run-simulation-passes! [eng ren]
     (let [ctx @(M-WGPUContext.p (Engine.ctx eng))
+          next-tick (+ @(Renderer.sim-tick ren) 1)
+          dirty-cnt @(Renderer.solid-edt-dirty ren)
+          run-edt? (or (> dirty-cnt 0) (= (Int.mod next-tick 4) 0))
           batch-encoder (GPUBatcher.begin-batch ctx)]
       (do
+        (Renderer.set-sim-tick! ren next-tick)
+        (when (> dirty-cnt 0)
+          (Renderer.set-solid-edt-dirty! ren (- dirty-cnt 1)))
         (gpu-readback-tick ctx)
         ;; 0. Update 3D Velocity + Dynamic Pressure Field FIRST & copy to vel-texture so Frame N wakes part fog/liquids on Frame N!
         (GPUBatcher.batch-dispatch batch-encoder @(Renderer.vel-sim-pipeline ren) @(Renderer.vel-sim-bind-group ren) 64000)
@@ -942,13 +980,17 @@
         ;; 3. Run solid sim (which now reads from the updated read-buffer!)
         (GPUBatcher.batch-dispatch batch-encoder @(Renderer.solid-sim-pipeline ren) @(Renderer.solid-sim-bind-group ren) 64000)
         
-        ;; 4. Run the Structural Stress Field pass (which modifies write-buffer)
+        ;; 4. Run the Structural Stress Field + Direct 1m Emitter pass (modifies write-buffer & writes light-half-buffer)
         (GPUBatcher.batch-dispatch batch-encoder @(Renderer.field-sim-pipeline ren) @(Renderer.field-sim-bind-group ren) 64000)
 
-        ;; 4.5. Milestone B: Sub-Voxel 3-Pass Exact 3D Solid EDT (160^3, 0 MB extra VRAM via idle half-buffers)
-        (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-solid-x-pipeline ren) @(Renderer.edt-solid-x-bind-group ren) 3200)
-        (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-solid-y-pipeline ren) @(Renderer.edt-solid-y-bind-group ren) 3200)
-        (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-solid-z-pipeline ren) @(Renderer.edt-solid-z-bind-group ren) 3200)
+        ;; 4.5. Milestone B (Polaris wave64): Dirty/Stagger-Gated Coalesced Seed + 3-Pass Exact 3D Solid EDT
+        ;; Runs immediately on any edit/explosion/chunk-stream/patch + 15 Hz background sweep!
+        (when run-edt?
+          (do
+            (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-solid-seed-pipeline ren) @(Renderer.edt-solid-seed-bind-group ren) 64000)
+            (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-solid-x-pipeline ren)    @(Renderer.edt-solid-x-bind-group ren)    3200)
+            (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-solid-y-pipeline ren)    @(Renderer.edt-solid-y-bind-group ren)    3200)
+            (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-solid-z-pipeline ren)    @(Renderer.edt-solid-z-bind-group ren)    3200)))
         
         ;; 5. Copy final falling-sand solids + healed Euclidean SDF to read-buffer for the pack pass & chunk sync
         (GPUBatcher.batch-copy-buffer batch-encoder
@@ -956,10 +998,11 @@
                                       (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p (Renderer.voxel-gpu-buffer-read ren)))
                                       65536000l)
 
-        ;; 5.5. Milestone B: 64^3 (2.5m Brick) 2-Channel Media Safe-Leap EDT -> media-half-buffer
-        (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-media-x-pipeline ren) @(Renderer.edt-media-x-bind-group ren) 512)
-        (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-media-y-pipeline ren) @(Renderer.edt-media-y-bind-group ren) 512)
-        (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-media-z-pipeline ren) @(Renderer.edt-media-z-bind-group ren) 512)
+        ;; 5.5. Milestone B (Polaris wave64): 64^3 (2.5m Brick) Early-Exit Seeder + 2-Channel Media Safe-Leap EDT
+        (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-media-seed-pipeline ren) @(Renderer.edt-media-seed-bind-group ren) 4096)
+        (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-media-x-pipeline ren)    @(Renderer.edt-media-x-bind-group ren)    512)
+        (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-media-y-pipeline ren)    @(Renderer.edt-media-y-bind-group ren)    512)
+        (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-media-z-pipeline ren)    @(Renderer.edt-media-z-bind-group ren)    512)
         
         ;; 6. Ping-pong the field buffer
         (GPUBatcher.batch-copy-buffer batch-encoder
@@ -981,7 +1024,7 @@
           batch-encoder (GPUBatcher.begin-batch ctx)]
       (do
         (gpu-readback-tick ctx)
-        ;; 1. Pack & copy solid, liquid, gas, and media textures FIRST so Radiance Cascades trace Frame-0 fresh EDT!
+        ;; Strictly pack & copy solid, liquid, gas, and media textures (safe for stream-chunks-limit! without double-running RC!)
         (GPUBatcher.batch-dispatch batch-encoder @(Renderer.pack-pipeline ren) @(Renderer.pack-bind-group ren) 64000)
         (GPUBatcher.batch-dispatch batch-encoder @(Renderer.pack-pipeline ren) @(Renderer.liquid-pack-bind-group ren) 64000)
         (GPUBatcher.batch-dispatch batch-encoder @(Renderer.pack-pipeline ren) @(Renderer.gas-pack-bind-group ren) 64000)
@@ -1010,8 +1053,13 @@
                                        @(M-RenderTexture.p (Renderer.media-texture ren))
                                        0 0 0
                                        64 64 64)
+        (GPUBatcher.end-batch ctx batch-encoder))))
 
-        ;; 2. Milestone C: 3D Octahedral Radiance Cascades (C2 10^3 -> C1 20^3 -> C0 40^3) + Bilateral L0/L1 Resolve
+  (defn run-radiance-cascades! [eng ren]
+    (let [ctx @(M-WGPUContext.p (Engine.ctx eng))
+          batch-encoder (GPUBatcher.begin-batch ctx)]
+      (do
+        ;; Milestone C: 3D Octahedral Radiance Cascades (C2 10^3 -> C1 20^3 -> C0 40^3) + Bilateral L0/L1 Resolve
         (GPUBatcher.batch-dispatch batch-encoder @(Renderer.rc-emit-80-pipeline ren) @(Renderer.rc-emit-80-bind-group ren) 8000)
         (GPUBatcher.batch-dispatch batch-encoder @(Renderer.rc-mip-20-pipeline ren)  @(Renderer.rc-mip-20-bind-group ren)  125)
         (GPUBatcher.batch-dispatch batch-encoder @(Renderer.rc-c2-pipeline ren)      @(Renderer.rc-c2-bind-group ren)      4000)
@@ -1020,7 +1068,6 @@
         (GPUBatcher.batch-dispatch batch-encoder @(Renderer.rc-resolve-pipeline ren) @(Renderer.rc-resolve-bind-group ren) 64000)
         (GPUBatcher.batch-dispatch batch-encoder @(Renderer.rc-sh1-pipeline ren)     @(Renderer.rc-sh1-bind-group ren)     4096)
 
-        ;; 3. Copy packed L0+stress (`liquid-half-buffer`) -> light_texture (160^3) & L1 (`sh1-half-buffer`) -> light_sh1_texture (64^3)
         (GPUBatcher.batch-copy-texture batch-encoder
                                        (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p (Renderer.liquid-half-buffer ren)))
                                        0l
@@ -1040,6 +1087,7 @@
       (Diagnostics.with-zone diag "Resize Check" (Renderer.handle-resize! eng ren))
       (Diagnostics.with-zone diag "Compute Sim Passes" (Renderer.run-simulation-passes! eng ren))
       (Diagnostics.with-zone diag "Pack Buffers to Textures" (Renderer.pack-buffers-to-textures! eng ren))
+      (Diagnostics.with-zone diag "Radiance Cascades GI" (Renderer.run-radiance-cascades! eng ren))
       (Diagnostics.with-zone diag "Particle Compute"
         (ParticleSystem.flush-and-dispatch! @(M-WGPUContext.p (Engine.ctx eng)) ps dt (Camera.pos cam)))
       (match (Engine.begin-frame eng)
