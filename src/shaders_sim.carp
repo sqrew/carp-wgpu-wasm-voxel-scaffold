@@ -55,14 +55,16 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let g_idx = gx + gy * 160u + gz * 25600u;
 
     // Mode 2.0 (`p._pad > 1.5`): Instant Frame-0 GPU Slab Clear on newly shifted toroidal slot!
+    let sleep_zero = vec4<f32>(0.0, 0.0, 0.0, 10.0);
+    let air_rest_f = vec4<f32>(819.0, 0.0, 2047.9996, -1.0);
     if (p._pad > 1.5) {
         let air_vox = vec4<f32>(0.0, 96.0, 0.0, 10.0);
         voxel_gpu_buffer_read[g_idx] = air_vox;
         voxel_gpu_buffer_write[g_idx] = air_vox;
-        field_gpu_buffer_read[g_idx] = vec4<f32>(0.0);
-        field_gpu_buffer_write[g_idx] = vec4<f32>(0.0);
-        liquid_gpu_buffer[g_idx] = vec4<f32>(0.0);
-        gas_gpu_buffer[g_idx] = vec4<f32>(0.0);
+        field_gpu_buffer_read[g_idx] = air_rest_f;
+        field_gpu_buffer_write[g_idx] = air_rest_f;
+        liquid_gpu_buffer[g_idx] = sleep_zero;
+        gas_gpu_buffer[g_idx] = sleep_zero;
         light_gpu_buffer[g_idx] = vec4<f32>(0.0);
         return;
     }
@@ -97,12 +99,12 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             field_gpu_buffer_read[g_idx] = init_f;
             field_gpu_buffer_write[g_idx] = init_f;
             if (patch_val.y < -0.25) {
-                liquid_gpu_buffer[g_idx] = vec4<f32>(0.0);
-                gas_gpu_buffer[g_idx] = vec4<f32>(0.0);
+                liquid_gpu_buffer[g_idx] = sleep_zero;
+                gas_gpu_buffer[g_idx] = sleep_zero;
             }
         } else {
-            field_gpu_buffer_read[g_idx] = vec4<f32>(0.0);
-            field_gpu_buffer_write[g_idx] = vec4<f32>(0.0);
+            field_gpu_buffer_read[g_idx] = air_rest_f;
+            field_gpu_buffer_write[g_idx] = air_rest_f;
         }
         return;
     }
@@ -110,6 +112,10 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     var final_val = cpu_val;
     if (final_val.x == 0.0) {
         final_val.z = 0.0;
+        final_val.w = 10.0;
+    } else if (final_val.x > 0.5 && final_val.w < 10.0) {
+        let cf = fract(max(0.0, final_val.w));
+        final_val.w = select(10.0, 10.0 + clamp(cf, 0.01, 0.99) * 5.90, cf > 0.005);
     }
 
     voxel_gpu_buffer_read[g_idx] = final_val;
@@ -121,8 +127,8 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         field_gpu_buffer_read[g_idx] = init_field;
         field_gpu_buffer_write[g_idx] = init_field;
     } else {
-        field_gpu_buffer_read[g_idx] = vec4<f32>(0.0);
-        field_gpu_buffer_write[g_idx] = vec4<f32>(0.0);
+        field_gpu_buffer_read[g_idx] = air_rest_f;
+        field_gpu_buffer_write[g_idx] = air_rest_f;
     }
 
     let abs_sf = abs(seed_fluid);
@@ -131,14 +137,14 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     if (final_val.y > 0.0 && seed_fluid < -0.5) {
         let l_vol = select(1.0, clamp(f_rem * 1.40, 0.03, 1.35), f_rem > 0.01);
         liquid_gpu_buffer[g_idx] = vec4<f32>(f_id, l_vol, 0.0, 0.0);
-        gas_gpu_buffer[g_idx] = vec4<f32>(0.0);
+        gas_gpu_buffer[g_idx] = sleep_zero;
     } else if (final_val.y > 0.0 && seed_fluid > 0.5) {
         let g_vol = select(0.9, clamp(f_rem * 1.90, 0.05, 1.85), f_rem > 0.01);
-        liquid_gpu_buffer[g_idx] = vec4<f32>(0.0);
+        liquid_gpu_buffer[g_idx] = sleep_zero;
         gas_gpu_buffer[g_idx] = vec4<f32>(f_id, g_vol, 0.0, 0.0);
     } else {
-        liquid_gpu_buffer[g_idx] = vec4<f32>(0.0);
-        gas_gpu_buffer[g_idx] = vec4<f32>(0.0);
+        liquid_gpu_buffer[g_idx] = sleep_zero;
+        gas_gpu_buffer[g_idx] = sleep_zero;
     }
 }
 ")
@@ -255,6 +261,20 @@ fn is_slot_unstreamed_u(ip: vec3<i32>, sp: vec4<f32>, wm: vec4<f32>) -> bool {
     }
     return ((u32(round(wf)) >> b_idx) & 1u) != 0u;
 }
+
+fn is_bh_within_u(wp: vec3<f32>, bh_pos: array<vec4<f32>, 4>, r_mul: f32, r_add: f32) -> bool {
+    if (abs(bh_pos[0].w) <= 0.02) { return false; }
+    for (var bi: u32 = 0u; bi < 4u; bi = bi + 1u) {
+        let bp = bh_pos[bi];
+        let rs = abs(bp.w);
+        if (rs > 0.02) {
+            let d = wp - bp.xyz;
+            let r = rs * r_mul + r_add;
+            if (dot(d, d) <= r * r) { return true; }
+        }
+    }
+    return false;
+}
 ")
 
 (def wgsl-uniforms-struct "
@@ -339,6 +359,7 @@ fn get_liq_props(id: f32) -> LiquidProps {
 @group(0) @binding(6) var liquid_texture:      texture_3d<f32>;
 @group(0) @binding(7) var gas_texture:         texture_3d<f32>;
 @group(0) @binding(8) var vel_texture:         texture_3d<f32>;
+@group(0) @binding(9) var media_texture:       texture_3d<f32>;
 
 fn positive_mod(n: i32, m: i32) -> i32 {
     let r = n % m;
@@ -534,7 +555,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     if (idx >= 4096000u) { return; }
 
     // Dummy reads to prevent compiler from optimizing out unused bindings
-    let dummy_val = input_buffer[0] + solid_buffer[0] + vec4<f32>(bitcast<f32>(registry_data[0])) + textureLoad(vel_texture, vec3<i32>(0), 0);
+    let dummy_val = input_buffer[0] + solid_buffer[0] + vec4<f32>(bitcast<f32>(registry_data[0])) + textureLoad(vel_texture, vec3<i32>(0), 0) + textureLoad(media_texture, vec3<i32>(0), 0);
     if (dummy_val.x > 999999.0) {
         output_buffer[idx] = textureLoad(gas_texture, vec3<i32>(0), 0);
     }
@@ -544,22 +565,36 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let z = idx / 25600u;
     let ip = vec3<i32>(i32(x), i32(y), i32(z));
     if (is_slot_unstreamed_u(ip, u.solid_params, u.win_mask)) {
-        output_buffer[idx] = vec4<f32>(0.0);
+        output_buffer[idx] = vec4<f32>(0.0, 0.0, 0.0, 10.0);
         return;
     }
     let win_min = get_win_min();
     let lp = (ip - win_min + vec3<i32>(160)) % 160;
     let zero_d = vec3<i32>(0, 0, 0);
 
-    let sol_val = get_solid(ip, zero_d, win_min);
+    let sol_val = textureLoad(solid_texture, ip, 0);
     let sol_id = sol_val.x;
     let is_sol_block = sol_val.y * 0.5 < 0.008;
-    let rx_hash_l = fract(sin(dot(vec3<f32>(ip), vec3<f32>(12.9898, 78.233, 37.719)) + floor(u.time * 60.0) * 1.17) * 43758.5453);
+    let bp64 = (lp * 2) / 5;
+    let media_d = textureLoad(media_texture, bp64, 0);
+    let far_from_media = (media_d.b > 1.5) && (media_d.g > 1.5);
+
     if (is_sol_block) {
+        let prev_l_sol = textureLoad(liquid_texture, ip, 0);
+        let abs_sid = abs(sol_id);
+        let inert_rock = (abs_sid <= 2.5) || (abs_sid == 18.0) || (abs_sid == 255.0);
+        // Fast exit for buried rock (< -1.35m) or dry Stone/Soil far from any liquid/gas (> 6m): 0 neighbor loads!
+        if ((sol_val.y < -1.35 && inert_rock) || (far_from_media && inert_rock)) {
+            if (prev_l_sol.w < 9.5 || prev_l_sol.y > 0.0) {
+                output_buffer[idx] = vec4<f32>(0.0, 0.0, 0.0, 10.0);
+            }
+            return;
+        }
         // Solid -> Liquid Hand-Off: if this solid voxel is melting/reacting into a Liquid (256 <= rx.x < 512), spawn that liquid!
         var melt_liq_id = 0.0;
-        if (abs(sol_id) > 0.5 && abs(sol_id) != 255.0) {
-            let s_id_u = clamp(u32(round(abs(sol_id))), 0u, 255u);
+        if (abs_sid > 0.5 && abs_sid != 255.0) {
+            let rx_hash_l = fract(sin(dot(vec3<f32>(ip), vec3<f32>(12.9898, 78.233, 37.719)) + floor(u.time * 60.0) * 1.17) * 43758.5453);
+            let s_id_u = clamp(u32(round(abs_sid)), 0u, 255u);
             let s_tough = bitcast<f32>(registry_data[s_id_u * 8u + 6u]);
             let rx_prob = clamp(1.25 / max(s_tough, 0.8), 0.12, 1.0);
             if (rx_hash_l < rx_prob) {
@@ -573,17 +608,17 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                     if (!step_in_window(ip, sd, win_min)) { continue; }
                     let ns = get_solid(ip, sd, win_min);
                     if (ns.y <= 0.0 && abs(ns.x) > 0.5) {
-                        let rx = get_reaction(abs(sol_id), 0u, abs(ns.x), 0u);
+                        let rx = get_reaction(abs_sid, 0u, abs(ns.x), 0u);
                         if (rx.x >= 256.0 && rx.x < 512.0) { melt_liq_id = rx.x - 256.0; break; }
                     }
                     let nl = get_liquid(ip, sd, win_min);
                     if (nl.y > 0.05 && nl.x > 0.5) {
-                        let rx = get_reaction(abs(sol_id), 0u, nl.x, 256u);
+                        let rx = get_reaction(abs_sid, 0u, nl.x, 256u);
                         if (rx.x >= 256.0 && rx.x < 512.0) { melt_liq_id = rx.x - 256.0; break; }
                     }
                     let ng = get_gas(ip, sd, win_min);
                     if (ng.y > 0.05 && ng.x > 0.5) {
-                        let rx = get_reaction(abs(sol_id), 0u, ng.x, 512u);
+                        let rx = get_reaction(abs_sid, 0u, ng.x, 512u);
                         if (rx.x >= 256.0 && rx.x < 512.0) { melt_liq_id = rx.x - 256.0; break; }
                     }
                 }
@@ -591,52 +626,83 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         }
         if (melt_liq_id > 0.5) {
             output_buffer[idx] = vec4<f32>(melt_liq_id, 0.95, 0.0, 0.0);
-        } else {
-            output_buffer[idx] = vec4<f32>(0.0);
+        } else if (prev_l_sol.w < 9.5 || prev_l_sol.y > 0.0) {
+            output_buffer[idx] = vec4<f32>(0.0, 0.0, 0.0, 10.0);
         }
         return;
     }
 
-    let self_liq = get_liquid(ip, zero_d, win_min);
+    let self_liq = textureLoad(liquid_texture, ip, 0);
     let self_vol = self_liq.y;
+    let wp_self = get_world_pos(ip, u.cam_pos.xyz) + vec3<f32>(0.5);
+    let vox_cnt_l = min(u32(round(u.match_info.z)), 64u);
+    let brush_liq = u.hit_pos.w > 0.5 && u.edit_params.x > 0.5 && distance(wp_self, u.hit_pos.xyz) <= (u.brush_radius + 1.5);
+
+    // Fast 64^3 Media-EDT Empty-Air Skip: >4.85m from any liquid (completely immune to valley breeze & Black Hole wind!)
+    if (media_d.b > 0.05 && self_vol <= 0.001 && !brush_liq) {
+        var has_steam_here = false;
+        if (media_d.g < 4.0) {
+            let mg = textureLoad(gas_texture, ip, 0);
+            if (mg.x == 1.0 && mg.y > 0.05) { has_steam_here = true; }
+        }
+        if (!has_steam_here) {
+            var act_near = false;
+            for (var vi: u32 = 0u; vi < vox_cnt_l; vi = vi + 1u) {
+                let vp = u.vox_pos[vi];
+                let va = u.vox_act[vi];
+                if (vp.w > 0.05 && va.x >= 256.5 && va.x < 511.5 && va.y > 0.001 && distance(wp_self, vp.xyz) <= (vp.w + 1.5)) {
+                    act_near = true;
+                    break;
+                }
+            }
+            if (!act_near) {
+                if (self_liq.w < 9.5 || self_liq.x != 0.0) {
+                    output_buffer[idx] = vec4<f32>(0.0, 0.0, 0.0, 10.0);
+                }
+                return;
+            }
+        }
+    }
+
+    let l1 = get_liquid(ip, vec3<i32>(-1,0,0), win_min);
+    let l2 = get_liquid(ip, vec3<i32>(1,0,0), win_min);
+    let l3 = get_liquid(ip, vec3<i32>(0,-1,0), win_min);
+    let l4 = get_liquid(ip, vec3<i32>(0,1,0), win_min);
+    let l5 = get_liquid(ip, vec3<i32>(0,0,-1), win_min);
+    let l6 = get_liquid(ip, vec3<i32>(0,0,1), win_min);
+    let my_gas_v = get_gas(ip, zero_d, win_min);
+    let max_nl_vol = max(max(l1.y, l2.y), max(max(l3.y, l4.y), max(l5.y, l6.y)));
+
+    // Unconditional Empty-Air 1m Halo Exit (fires even when next_sleep == 0.0 and even inside Mach-10 Black Hole wind!):
+    if (self_vol <= 0.001 && max_nl_vol <= 0.001 && my_gas_v.y <= 0.05 && !brush_liq) {
+        var act_pos = false;
+        for (var vi: u32 = 0u; vi < vox_cnt_l; vi = vi + 1u) {
+            let vp = u.vox_pos[vi];
+            let va = u.vox_act[vi];
+            if (vp.w > 0.05 && va.x >= 256.5 && va.x < 511.5 && va.y > 0.001 && distance(wp_self, vp.xyz) <= (vp.w + 1.5)) {
+                act_pos = true;
+                break;
+            }
+        }
+        if (!act_pos) {
+            if (self_liq.w < 9.5 || self_liq.x != 0.0) {
+                output_buffer[idx] = vec4<f32>(0.0, 0.0, 0.0, 10.0);
+            }
+            return;
+        }
+    }
+
     let self_vel = get_vel(ip, zero_d, win_min);
     let self_v2 = dot(self_vel.xyz, self_vel.xyz);
     let active_tg = has_law_tg_liq();
-    let wp_self = get_world_pos(ip, u.cam_pos.xyz) + vec3<f32>(0.5);
     let tg_self = eval_law_tg_liq(wp_self, active_tg);
     var next_id = self_liq.x;
     var next_vol = self_vol;
     var next_age = self_liq.z;
     var next_sleep = self_liq.w;
     
-    if (next_sleep >= 10.0 && self_liq.z < 0.01 && self_v2 < 0.0005 && abs(self_vel.w) < 0.5) {
-        let l1 = get_liquid(ip, vec3<i32>(-1,0,0), win_min);
-        let l2 = get_liquid(ip, vec3<i32>(1,0,0), win_min);
-        let l3 = get_liquid(ip, vec3<i32>(0,-1,0), win_min);
-        let l4 = get_liquid(ip, vec3<i32>(0,1,0), win_min);
-        let l5 = get_liquid(ip, vec3<i32>(0,0,-1), win_min);
-        let l6 = get_liquid(ip, vec3<i32>(0,0,1), win_min);
-        let nv1 = get_vel(ip, vec3<i32>(-1,0,0), win_min).xyz;
-        let nv2 = get_vel(ip, vec3<i32>(1,0,0), win_min).xyz;
-        let nv3 = get_vel(ip, vec3<i32>(0,-1,0), win_min).xyz;
-        let nv4 = get_vel(ip, vec3<i32>(0,1,0), win_min).xyz;
-        let nv5 = get_vel(ip, vec3<i32>(0,0,-1), win_min).xyz;
-        let nv6 = get_vel(ip, vec3<i32>(0,0,1), win_min).xyz;
-        let max_nv2 = max(max(dot(nv1, nv1), dot(nv2, nv2)), max(max(dot(nv3, nv3), dot(nv4, nv4)), max(dot(nv5, nv5), dot(nv6, nv6))));
-        let n1 = l1.w; let n2 = l2.w; let n3 = l3.w;
-        let n4 = l4.w; let n5 = l5.w; let n6 = l6.w;
-        let max_c = max(max(l1.z, l2.z), max(max(l3.z, l4.z), max(l5.z, l6.z)));
-        let my_gas = get_gas(ip, zero_d, win_min).w;
-        var match_near = false;
-        if (u.match_info.x > 0.5) {
-            for (var mi: u32 = 0u; mi < 8u; mi = mi + 1u) {
-                let m = u.matches[mi];
-                if (m.w > 0.01 && distance(wp_self, m.xyz) <= 2.4) { match_near = true; break; }
-            }
-        }
-        let law_wake = tg_self.y < 0.30 || tg_self.x < 0.20;
+    if (next_sleep >= 10.0 && self_liq.z < 0.01 && self_v2 < 0.0005 && abs(self_vel.w) < 0.5 && !brush_liq) {
         var vox_near = false;
-        let vox_cnt_l = min(u32(round(u.match_info.z)), 64u);
         for (var vi: u32 = 0u; vi < vox_cnt_l; vi = vi + 1u) {
             let vp = u.vox_pos[vi];
             let va = u.vox_act[vi];
@@ -645,12 +711,31 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 break;
             }
         }
-        let sleep_grav_d = select(vec3<i32>(0, -1, 0), vec3<i32>(0, 1, 0), tg_self.y < 0.30);
-        let sleep_sup_liq = select(l3, l4, tg_self.y < 0.30);
-        let unsupported_sleep = self_vol > 0.01 && !is_solid(ip, sleep_grav_d, win_min) && sleep_sup_liq.y < 0.95;
-        if (!unsupported_sleep && !match_near && !vox_near && !law_wake && max_nv2 < 0.0005 && max_c < 0.01 && n1 >= 10.0 && n2 >= 10.0 && n3 >= 10.0 && n4 >= 10.0 && n5 >= 10.0 && n6 >= 10.0 && my_gas >= 10.0 && u.edit_params.y == 0.0) {
-             output_buffer[idx] = self_liq;
-             return;
+        if (!vox_near) {
+            let nv1 = get_vel(ip, vec3<i32>(-1,0,0), win_min).xyz;
+            let nv2 = get_vel(ip, vec3<i32>(1,0,0), win_min).xyz;
+            let nv3 = get_vel(ip, vec3<i32>(0,-1,0), win_min).xyz;
+            let nv4 = get_vel(ip, vec3<i32>(0,1,0), win_min).xyz;
+            let nv5 = get_vel(ip, vec3<i32>(0,0,-1), win_min).xyz;
+            let nv6 = get_vel(ip, vec3<i32>(0,0,1), win_min).xyz;
+            let max_nv2 = max(max(dot(nv1, nv1), dot(nv2, nv2)), max(max(dot(nv3, nv3), dot(nv4, nv4)), max(dot(nv5, nv5), dot(nv6, nv6))));
+            let n1 = l1.w; let n2 = l2.w; let n3 = l3.w;
+            let n4 = l4.w; let n5 = l5.w; let n6 = l6.w;
+            let max_c = max(max(l1.z, l2.z), max(max(l3.z, l4.z), max(l5.z, l6.z)));
+            var match_near = false;
+            if (u.match_info.x > 0.5) {
+                for (var mi: u32 = 0u; mi < 8u; mi = mi + 1u) {
+                    let m = u.matches[mi];
+                    if (m.w > 0.01 && distance(wp_self, m.xyz) <= 2.4) { match_near = true; break; }
+                }
+            }
+            let law_wake = tg_self.y < 0.30 || tg_self.x < 0.20;
+            let sleep_grav_d = select(vec3<i32>(0, -1, 0), vec3<i32>(0, 1, 0), tg_self.y < 0.30);
+            let sleep_sup_liq = select(l3, l4, tg_self.y < 0.30);
+            let unsupported_sleep = self_vol > 0.01 && !is_solid(ip, sleep_grav_d, win_min) && sleep_sup_liq.y < 0.95;
+            if (!unsupported_sleep && !match_near && !law_wake && max_nv2 < 0.0005 && max_c < 0.01 && n1 >= 10.0 && n2 >= 10.0 && n3 >= 10.0 && n4 >= 10.0 && n5 >= 10.0 && n6 >= 10.0 && my_gas_v.w >= 10.0) {
+                 return;
+            }
         }
     }
 
@@ -1023,7 +1108,9 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
     let end_grav_d = select(down_d, up_d, tg_self.y < 0.30);
     let unsupported_end = next_vol > 0.01 && !is_solid(ip, end_grav_d, win_min) && get_liquid(ip, end_grav_d, win_min).y < 0.95;
-    if (!unsupported_end && abs(next_vol - self_vol) < 0.001 && self_v2 < 0.0005) {
+    if (next_vol <= 0.001 && self_vol <= 0.001) {
+        next_sleep = 10.0;
+    } else if (!unsupported_end && abs(next_vol - self_vol) < 0.001 && self_v2 < 0.0005) {
         next_sleep = min(next_sleep + 1.0, 10.0);
     } else {
         next_sleep = 0.0;
@@ -1096,7 +1183,10 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         }
     }
 
-    output_buffer[idx] = vec4<f32>(next_id, next_vol, next_age, next_sleep);
+    let out_liq = vec4<f32>(next_id, next_vol, next_age, next_sleep);
+    if (any(abs(out_liq - self_liq) > vec4<f32>(0.0001))) {
+        output_buffer[idx] = out_liq;
+    }
 }
 "))
 
@@ -1158,6 +1248,7 @@ fn get_gas_props(id: f32) -> GasProps {
 @group(0) @binding(6) var liquid_texture:      texture_3d<f32>;
 @group(0) @binding(7) var gas_texture:         texture_3d<f32>;
 @group(0) @binding(8) var vel_texture:         texture_3d<f32>;
+@group(0) @binding(9) var media_texture:       texture_3d<f32>;
 
 fn positive_mod(n: i32, m: i32) -> i32 {
     let r = n % m;
@@ -1301,7 +1392,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     if (idx >= 4096000u) { return; }
 
     // Dummy reads to prevent compiler from optimizing out unused bindings
-    let dummy_val = input_buffer[0] + solid_buffer[0] + vec4<f32>(bitcast<f32>(registry_data[0])) + textureLoad(vel_texture, vec3<i32>(0), 0);
+    let dummy_val = input_buffer[0] + solid_buffer[0] + vec4<f32>(bitcast<f32>(registry_data[0])) + textureLoad(vel_texture, vec3<i32>(0), 0) + textureLoad(media_texture, vec3<i32>(0), 0);
     if (dummy_val.x > 999999.0) {
         output_buffer[idx] = textureLoad(liquid_texture, vec3<i32>(0), 0);
     }
@@ -1311,44 +1402,115 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let z = idx / 25600u;
     let ip = vec3<i32>(i32(x), i32(y), i32(z));
     if (is_slot_unstreamed_u(ip, u.solid_params, u.win_mask)) {
-        output_buffer[idx] = vec4<f32>(0.0);
-        return;
-    }
-    let win_min = get_win_min();
-    let zero_d = vec3<i32>(0, 0, 0);
-
-    if (is_solid(ip, zero_d, win_min)) {
         output_buffer[idx] = vec4<f32>(0.0, 0.0, 0.0, 10.0);
         return;
     }
+    let win_min = get_win_min();
+    let lp = (ip - win_min + vec3<i32>(160)) % 160;
+    let zero_d = vec3<i32>(0, 0, 0);
 
-    let self_gas = get_gas(ip, zero_d, win_min);
+    let sol_here = textureLoad(solid_texture, ip, 0);
+    let self_gas = textureLoad(gas_texture, ip, 0);
+    if (sol_here.y * 0.5 < 0.008) {
+        if (self_gas.w < 9.5 || self_gas.y > 0.0) {
+            output_buffer[idx] = vec4<f32>(0.0, 0.0, 0.0, 10.0);
+        }
+        return;
+    }
+
     let self_vol = self_gas.y;
-    let self_vel = get_vel(ip, zero_d, win_min);
-    let self_v2 = dot(self_vel.xyz, self_vel.xyz);
-    let active_tg = has_law_tg_gas();
+    let self_vel = textureLoad(vel_texture, ip, 0);
     let wp_self = get_world_pos(ip, u.cam_pos.xyz) + vec3<f32>(0.5);
-    let tg_self = eval_law_tg_gas(wp_self, active_tg);
+    let vox_cnt_g = min(u32(round(u.match_info.z)), 64u);
+    let media_d = textureLoad(media_texture, (lp * 2) / 5, 0);
+    let brush_gas = u.hit_pos.w > 0.5 && u.edit_params.z > 0.5 && distance(wp_self, u.hit_pos.xyz) <= (u.brush_radius + 1.5);
+
+    // Fast 64^3 Media-EDT Empty-Air Skip: >8.25m from any gas & >4.85m from any liquid (immune to valley breeze & Black Hole wind!)
+    if (media_d.g > 0.05 && media_d.b > 0.05 && self_vol <= 0.001 && !brush_gas && abs(self_vel.w) < 4.2) {
+        var wake_ext = false;
+        if (u.match_info.x > 0.5) {
+            for (var mi: u32 = 0u; mi < 8u; mi = mi + 1u) {
+                let m = u.matches[mi];
+                if (m.w > 0.01 && distance(wp_self, m.xyz) <= 2.4) { wake_ext = true; break; }
+            }
+        }
+        if (!wake_ext) {
+            for (var vi: u32 = 0u; vi < vox_cnt_g; vi = vi + 1u) {
+                let vp = u.vox_pos[vi];
+                let va = u.vox_act[vi];
+                if (vp.w > 0.05 && va.x >= 512.5 && va.y > 0.001 && distance(wp_self, vp.xyz) <= (vp.w + 1.5)) {
+                    wake_ext = true;
+                    break;
+                }
+            }
+        }
+        if (!wake_ext && sol_here.y <= 1.6) {
+            let sb = round(abs(get_solid(ip, vec3<i32>(0, -1, 0), win_min).x));
+            if (sb == 17.0 || sb == 25.0) { wake_ext = true; }
+        }
+        if (!wake_ext) {
+            if (self_gas.w < 9.5 || self_gas.x != 0.0) {
+                output_buffer[idx] = vec4<f32>(0.0, 0.0, 0.0, 10.0);
+            }
+            return;
+        }
+    }
+
+    let self_v2 = dot(self_vel.xyz, self_vel.xyz);
     var next_id = self_gas.x;
     var next_vol = self_vol;
     var next_age = self_gas.z;
     var next_sleep = self_gas.w;
+
+    let g1 = get_gas(ip, vec3<i32>(-1,0,0), win_min);
+    let g2 = get_gas(ip, vec3<i32>(1,0,0), win_min);
+    let g3 = get_gas(ip, vec3<i32>(0,-1,0), win_min);
+    let g4 = get_gas(ip, vec3<i32>(0,1,0), win_min);
+    let g5 = get_gas(ip, vec3<i32>(0,0,-1), win_min);
+    let g6 = get_gas(ip, vec3<i32>(0,0,1), win_min);
+    let my_liq_v = get_liquid(ip, zero_d, win_min);
+    let max_ng_vol = max(max(g1.y, g2.y), max(max(g3.y, g4.y), max(g5.y, g6.y)));
+
+    // Unconditional Empty-Air 1m Halo Exit (immune to valley breeze, thermals, and Black Hole wind!)
+    if (self_vol <= 0.001 && max_ng_vol <= 0.001 && my_liq_v.y <= 0.04 && !brush_gas && abs(self_vel.w) < 4.2) {
+        let liq_b1_fast = get_liquid(ip, vec3<i32>(0, -1, 0), win_min);
+        let liq_b2_fast = get_liquid(ip, vec3<i32>(0, -2, 0), win_min);
+        let dew_eyewall = (-self_vel.w > 0.82 && self_v2 > 16.8 && self_vel.y > 1.35);
+        if (liq_b1_fast.y <= 0.16 && liq_b2_fast.y <= 0.28 && !dew_eyewall) {
+            var wake_halo = false;
+            if (u.match_info.x > 0.5) {
+                for (var mi: u32 = 0u; mi < 8u; mi = mi + 1u) {
+                    let m = u.matches[mi];
+                    if (m.w > 0.01 && distance(wp_self, m.xyz) <= 2.4) { wake_halo = true; break; }
+                }
+            }
+            if (!wake_halo) {
+                for (var vi: u32 = 0u; vi < vox_cnt_g; vi = vi + 1u) {
+                    let vp = u.vox_pos[vi];
+                    let va = u.vox_act[vi];
+                    if (vp.w > 0.05 && va.x >= 512.5 && va.y > 0.001 && distance(wp_self, vp.xyz) <= (vp.w + 1.5)) {
+                        wake_halo = true;
+                        break;
+                    }
+                }
+            }
+            if (!wake_halo && sol_here.y <= 1.6) {
+                let sb = round(abs(get_solid(ip, vec3<i32>(0, -1, 0), win_min).x));
+                if (sb == 17.0 || sb == 25.0) { wake_halo = true; }
+            }
+            if (!wake_halo) {
+                if (self_gas.w < 9.5 || self_gas.x != 0.0) {
+                    output_buffer[idx] = vec4<f32>(0.0, 0.0, 0.0, 10.0);
+                }
+                return;
+            }
+        }
+    }
+
+    let active_tg = has_law_tg_gas();
+    let tg_self = eval_law_tg_gas(wp_self, active_tg);
     
-    if (next_sleep >= 10.0 && self_v2 < 0.0004 && abs(self_vel.w) < 0.5) {
-        let n1 = get_gas(ip, vec3<i32>(-1,0,0), win_min).w;
-        let n2 = get_gas(ip, vec3<i32>(1,0,0), win_min).w;
-        let n3 = get_gas(ip, vec3<i32>(0,-1,0), win_min).w;
-        let n4 = get_gas(ip, vec3<i32>(0,1,0), win_min).w;
-        let n5 = get_gas(ip, vec3<i32>(0,0,-1), win_min).w;
-        let n6 = get_gas(ip, vec3<i32>(0,0,1), win_min).w;
-        let gv1 = get_vel(ip, vec3<i32>(-1,0,0), win_min).xyz;
-        let gv2 = get_vel(ip, vec3<i32>(1,0,0), win_min).xyz;
-        let gv3 = get_vel(ip, vec3<i32>(0,-1,0), win_min).xyz;
-        let gv4 = get_vel(ip, vec3<i32>(0,1,0), win_min).xyz;
-        let gv5 = get_vel(ip, vec3<i32>(0,0,-1), win_min).xyz;
-        let gv6 = get_vel(ip, vec3<i32>(0,0,1), win_min).xyz;
-        let max_gv2 = max(max(dot(gv1, gv1), dot(gv2, gv2)), max(max(dot(gv3, gv3), dot(gv4, gv4)), max(dot(gv5, gv5), dot(gv6, gv6))));
-        let my_liq = get_liquid(ip, zero_d, win_min).w;
+    if (next_sleep >= 10.0 && abs(self_vel.w) < 0.5 && !brush_gas) {
         var match_near = false;
         if (u.match_info.x > 0.5) {
             for (var mi: u32 = 0u; mi < 8u; mi = mi + 1u) {
@@ -1356,9 +1518,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 if (m.w > 0.01 && distance(wp_self, m.xyz) <= 2.4) { match_near = true; break; }
             }
         }
-        let law_wake = tg_self.y < 0.30 || tg_self.x < 0.20;
         var vox_near = false;
-        let vox_cnt_g = min(u32(round(u.match_info.z)), 64u);
         for (var vi: u32 = 0u; vi < vox_cnt_g; vi = vi + 1u) {
             let vp = u.vox_pos[vi];
             let va = u.vox_act[vi];
@@ -1367,9 +1527,18 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 break;
             }
         }
-        if (!match_near && !vox_near && !law_wake && max_gv2 < 0.0004 && n1 >= 10.0 && n2 >= 10.0 && n3 >= 10.0 && n4 >= 10.0 && n5 >= 10.0 && n6 >= 10.0 && my_liq >= 10.0 && u.edit_params.w == 0.0) {
-             output_buffer[idx] = self_gas;
-             return;
+        if (self_v2 < 0.0004 && !match_near && !vox_near) {
+            let gv1 = get_vel(ip, vec3<i32>(-1,0,0), win_min).xyz;
+            let gv2 = get_vel(ip, vec3<i32>(1,0,0), win_min).xyz;
+            let gv3 = get_vel(ip, vec3<i32>(0,-1,0), win_min).xyz;
+            let gv4 = get_vel(ip, vec3<i32>(0,1,0), win_min).xyz;
+            let gv5 = get_vel(ip, vec3<i32>(0,0,-1), win_min).xyz;
+            let gv6 = get_vel(ip, vec3<i32>(0,0,1), win_min).xyz;
+            let max_gv2 = max(max(dot(gv1, gv1), dot(gv2, gv2)), max(max(dot(gv3, gv3), dot(gv4, gv4)), max(dot(gv5, gv5), dot(gv6, gv6))));
+            let law_wake = tg_self.y < 0.30 || tg_self.x < 0.20;
+            if (!law_wake && max_gv2 < 0.0004 && g1.w >= 10.0 && g2.w >= 10.0 && g3.w >= 10.0 && g4.w >= 10.0 && g5.w >= 10.0 && g6.w >= 10.0 && my_liq_v.w >= 10.0) {
+                 return;
+            }
         }
     }
 
@@ -1838,14 +2007,16 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         next_id = 0.0;
     }
 
-    if (abs(next_vol - self_vol) < 0.001 && self_v2 < 0.0004 && tau_self > 0.25) {
+    if (next_vol <= 0.001 && self_vol <= 0.001) {
+        next_sleep = 10.0;
+    } else if (abs(next_vol - self_vol) < 0.001 && self_v2 < 0.0004 && tau_self > 0.25) {
         next_sleep = min(next_sleep + 1.0, 10.0);
     } else {
         next_sleep = 0.0;
     }
     
     if (next_vol > 0.0) {
-        next_age = next_age + tau_self;
+        next_age = min(next_age + tau_self, 32.0);
     } else {
         next_age = 0.0;
     }
@@ -1877,7 +2048,10 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         }
     }
 
-    output_buffer[idx] = vec4<f32>(next_id, next_vol, next_age, next_sleep);
+    let out_gas = vec4<f32>(next_id, next_vol, next_age, next_sleep);
+    if (any(abs(out_gas - self_gas) > vec4<f32>(0.0001))) {
+        output_buffer[idx] = out_gas;
+    }
 }
 "))
 
@@ -2206,7 +2380,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let win_min = get_win_min();
     let zero_d = vec3<i32>(0, 0, 0);
 
-    let self_sol = get_solid(ip, zero_d, win_min);
+    let self_sol = input_buffer[idx];
     let self_vol = self_sol.y;
     var next_id = self_sol.x;
     var next_vol = self_vol;
@@ -2215,6 +2389,32 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
     let dummy_val = u.time + solid_buffer[0].x + vec4<f32>(bitcast<f32>(registry_data[0])).x + textureLoad(solid_texture, vec3<i32>(0), 0).x + textureLoad(liquid_texture, vec3<i32>(0), 0).x + textureLoad(gas_texture, vec3<i32>(0), 0).x + textureLoad(vel_texture, vec3<i32>(0), 0).x + textureLoad(detail_texture, vec3<i32>(0), 0).x;
     if (dummy_val < -99999.0) { return; }
+
+    let wp_s = get_world_pos(ip, u.cam_pos.xyz) + vec3<f32>(0.5);
+    let vox_cnt_s = min(u32(round(u.match_info.z)), 64u);
+
+    // Fast Open-Sky (>2.2m from any solid/sand) & Deep Cohesive Rock (<-1.45m interior Stone/Soil/Seal/Bedrock) Exit:
+    // Skips 7x vel_texture loads + 6x Z-strided input_buffer loads + 65.5 MB redundant store across ~85% of the 160^3 window!
+    if (next_sleep >= 10.0 && u.hit_pos.w < 0.5) {
+        let open_sky_fast = (self_vol > 2.2) && (abs(self_sol.x) < 0.1);
+        let deep_rock_fast = (self_sol.x > 0.5) && (self_vol < -1.45) && (self_sol.x <= 2.5 || self_sol.x == 18.0 || self_sol.x == 255.0) && !is_bh_within_u(wp_s, u.bh_pos, 24.5, 10.5);
+        if (open_sky_fast || deep_rock_fast) {
+            var vox_hit_fast = false;
+            for (var vi = 0u; vi < vox_cnt_s; vi++) {
+                let vp = u.vox_pos[vi];
+                let va = u.vox_act[vi];
+                if (vp.w > 0.05 && abs(va.x) > 0.5 && abs(va.x) < 254.5 && abs(va.y) > 0.001 && distance(wp_s, vp.xyz) <= (vp.w * 1.45 + 8.5)) {
+                    vox_hit_fast = true;
+                    break;
+                }
+            }
+            if (!vox_hit_fast) {
+                if (open_sky_fast || textureLoad(vel_texture, ip, 0).w < 4.2) {
+                    return;
+                }
+            }
+        }
+    }
 
     let active_tg = has_law_tg_sol();
     let self_gv = effective_grain_vel(ip, win_min);
@@ -2228,7 +2428,6 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         let n5 = get_solid(ip, vec3<i32>(0,0,-1), win_min).w;
         let n6 = get_solid(ip, vec3<i32>(0,0,1), win_min).w;
         var match_near = false;
-        let wp_s = get_world_pos(ip, u.cam_pos.xyz) + vec3<f32>(0.5);
         if (u.match_info.x > 0.5) {
             for (var mi = 0u; mi < 8u; mi++) {
                 let m = u.matches[mi];
@@ -2244,7 +2443,6 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             if (tg_s.y < 0.30 || tg_s.x < 0.20 || tg_s.x > 0.65) { law_near = true; }
         }
         var vox_near = false;
-        let vox_cnt_s = min(u32(round(u.match_info.z)), 64u);
         for (var vi = 0u; vi < vox_cnt_s; vi++) {
             let vp = u.vox_pos[vi];
             let va = u.vox_act[vi];
@@ -2254,7 +2452,6 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             }
         }
         if (n1 >= 10.0 && n2 >= 10.0 && n3 >= 10.0 && n4 >= 10.0 && n5 >= 10.0 && n6 >= 10.0 && u.hit_pos.w == 0.0 && !match_near && !vox_near && !law_near) {
-             output_buffer[idx] = self_sol;
              return;
         }
     }
@@ -2566,7 +2763,10 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         next_vol = 0.5;
     }
 
-    output_buffer[idx] = vec4<f32>(next_id, next_vol, next_age, next_sleep);
+    let out_sol = vec4<f32>(next_id, next_vol, next_age, next_sleep);
+    if (any(abs(out_sol - self_sol) > vec4<f32>(0.0001))) {
+        output_buffer[idx] = out_sol;
+    }
 }
 "))
 
@@ -2583,7 +2783,8 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 @group(0) @binding(7) var gas_texture:         texture_3d<f32>;
 @group(0) @binding(8) var<storage, read_write> light_buffer: array<vec4<f32>>; // buffer backed light!
 @group(0) @binding(9) var vel_texture:         texture_3d<f32>;
-@group(0) @binding(10) var<storage, read_write> light_emit_half: array<vec2<u32>>;
+@group(0) @binding(10) var media_texture:      texture_3d<f32>;
+@group(0) @binding(11) var<storage, read>      macro_gi: array<vec4<f32>>;
 
 fn positive_mod(n: i32, m: i32) -> i32 {
     let r = n % m;
@@ -2708,7 +2909,6 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     if (is_slot_unstreamed_u(ip, u.solid_params, u.win_mask)) {
         field_out[idx] = vec4<f32>(0.0);
         light_buffer[idx] = vec4<f32>(0.0);
-        light_emit_half[idx] = vec2<u32>(0u, 0u);
         return;
     }
     let win_min = get_win_min();
@@ -2717,7 +2917,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
     let sol = solid_buffer[idx];
     // Dummy use of all bindings to prevent WebGPU from optimizing them out of the pipeline layout!
-    let dummy_val = u.time + textureLoad(solid_texture, vec3<i32>(0), 0).x + textureLoad(liquid_texture, vec3<i32>(0), 0).x + textureLoad(gas_texture, vec3<i32>(0), 0).x + textureLoad(vel_texture, vec3<i32>(0), 0).x + vec4<f32>(bitcast<f32>(registry_data[0])).x;
+    let dummy_val = u.time + textureLoad(solid_texture, vec3<i32>(0), 0).x + textureLoad(liquid_texture, vec3<i32>(0), 0).x + textureLoad(gas_texture, vec3<i32>(0), 0).x + textureLoad(vel_texture, vec3<i32>(0), 0).x + textureLoad(media_texture, vec3<i32>(0), 0).x + macro_gi[0].x + vec4<f32>(bitcast<f32>(registry_data[0])).x;
     if (dummy_val < -99999.0) { return; }
 
     let raw_sol = textureLoad(solid_texture, ip, 0);
@@ -2739,10 +2939,13 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     var air_voltage: f32 = 0.0;
     var emit_darklight: bool = false;
     var law_flare: f32 = 0.0;
+    let self_f = field_in[idx];
 
     if (sol.y <= 0.0 && sol.x <= 0.0) {
         // Falling Sand or empty interior voxel: keep field_out zeroed so it never leaks into Air or Solid passes!
-        field_out[idx] = vec4<f32>(0.0);
+        if (any(abs(self_f) > vec4<f32>(0.0001))) {
+            field_out[idx] = vec4<f32>(0.0);
+        }
         if (sol.x < -0.5) {
             solid_stress = 0.78;
         }
@@ -2755,655 +2958,791 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         //   .w = -(1.0 + pack_quartet(Prey/Blood, Siren Stank, Fear/Apex, Neuro-Spore)) [strictly <= -1.0!]
         // Plus Refractive Index Offset Delta_n in solid_buffer[idx].z!
         // =====================================================================
-        let self_f = field_in[idx];
-        let self_tp = unpack_air_tp(self_f);
-        let self_vm = unpack_air_vm(self_f);
-        let self_tg = unpack_air_tg(self_f);
-        let self_rec = unpack_air_rec(self_f);
-
-        var sum_T: f32 = 0.0;
-        var t_cnt: f32 = 0.0;
-        var updraft_T: f32 = 0.20;
-        var sum_P: f32 = 0.0;
-        var max_V: f32 = self_vm.x * 0.72;
-        var sum_M: f32 = 0.0;
-        var sum_tau: f32 = 0.0;
-        var sum_G: f32 = 0.0;
-        var air_cnt: f32 = 0.0;
-        var p_neg = vec3<f32>(self_tp.y);
-        var p_pos = vec3<f32>(self_tp.y);
-        var rec_acc = self_rec * 0.36;
-        var rec_w: f32 = 0.36;
-
-        // First pass over 6 neighbors: gather T (with upward buoyancy chimney bias!), P, V, M, tau, G
-        for (var i = 0u; i < 6u; i++) {
-            let nd = dirs6[i];
-            if (!step_in_window(ip, nd, win_min)) { continue; }
-            let nip = (ip + nd + vec3<i32>(160)) % 160;
-            let n_idx = u32(nip.x) + u32(nip.y) * 160u + u32(nip.z) * 25600u;
-            let n_sol_tex = textureLoad(solid_texture, nip, 0);
-            if (n_sol_tex.g > 0.0) {
-                let nf = field_in[n_idx];
-                let ntp = unpack_air_tp(nf);
-                let nvm = unpack_air_vm(nf);
-                let ntg = unpack_air_tg(nf);
-                // Upward convective buoyancy: pull hot air strongly from the voxel below (i == 2u, nd.y == -1)!
-                let tw = select(1.0, 2.5, i == 2u && ntp.x > 0.23);
-                sum_T += ntp.x * tw;
-                t_cnt += tw;
-                sum_P += ntp.y;
-                max_V = max(max_V, nvm.x * 0.80);
-                sum_M += nvm.y;
-                sum_tau += ntg.x;
-                sum_G += ntg.y;
-                air_cnt += 1.0;
-                if (i == 0u) { p_neg.x = ntp.y; }
-                if (i == 1u) { p_pos.x = ntp.y; }
-                if (i == 2u) {
-                    p_neg.y = ntp.y;
-                    // Vertical chimney updraft: hot plumes rise 4-5m straight up above Lava/Fire/Matches without flooding horizontally!
-                    updraft_T = max(updraft_T, (ntp.x - 0.20) * 0.84 + 0.20);
-                }
-                if (i == 3u) { p_pos.y = ntp.y; }
-                if (i == 4u) { p_neg.z = ntp.y; }
-                if (i == 5u) { p_pos.z = ntp.y; }
-                // Radiant heat from Lava (2) or Liquid Fire (7) in the neighbor below (even thin splashes > 0.01)!
-                if (i == 2u) {
-                    let nl_below = textureLoad(liquid_texture, nip, 0);
-                    if (nl_below.g > 0.01) {
-                        let nlid = round(abs(nl_below.r));
-                        if (nlid == 2.0 || nlid == 7.0) {
-                            updraft_T = max(updraft_T, 0.95);
-                        }
+        var air_done = false;
+        let self_at_rest = abs(self_f.x - 819.0) < 1.5 && self_f.y < 0.02 && abs(self_f.z - 2048.5) < 1.5 && self_f.w > -1.5 && self_f.w <= -0.5;
+        if (self_at_rest && raw_sol.g > 1.8 && raw_liq.g <= 0.01 && raw_gas.g <= 0.02 && abs(raw_vel.w) < 0.10 && u.match_info.x < 0.5 && !is_bh_within_u(world_p, u.bh_pos, 20.5, 9.5)) {
+            let media_d = textureLoad(media_texture, (lp * 2) / 5, 0);
+            if (media_d.b > 0.05 && media_d.g > 0.05 && distance(world_p, u.cam_pos.xyz) >= 2.3) {
+                var mancer_near = false;
+                for (var mk: u32 = 0u; mk < 4u; mk = mk + 1u) {
+                    let mp = u.mancer_pos[mk];
+                    if (mp.w > 0.05 && distance(world_p, mp.xyz) < max(5.5, abs(u.mancer_mat[mk].z) + 2.2)) {
+                        mancer_near = true;
+                        break;
                     }
                 }
-            } else if (n_sol_tex.r > 0.5) {
-                // Solid neighbor boundary condition (read from immutable solid_texture!)
-                let ns_id = u32(round(abs(n_sol_tex.r)));
-                if (ns_id == 8u) {
-                    sum_T += 0.06;
-                    t_cnt += 1.0;
-                } else if (n_sol_tex.b >= 2.5) {
-                    let ns_stain = u32(round(n_sol_tex.b)) - 2u;
-                    if (ns_stain == 5u) { rec_acc.x = max(rec_acc.x, 0.42); }
-                    if (ns_stain == 6u) { rec_acc.y = max(rec_acc.y, 0.48); }
-                } else if (n_sol_tex.b > 0.02 && n_sol_tex.b < 1.5) {
-                    sum_T += clamp(0.20 + n_sol_tex.b, 0.20, 1.0);
-                    t_cnt += 1.0;
-                } else if (n_sol_tex.b < -0.05) {
-                    max_V = max(max_V, clamp(-n_sol_tex.b * 0.88, 0.0, 1.0));
-                    if (ns_id == 5u) { sum_M += clamp(-n_sol_tex.b * 0.80, 0.0, 1.0); }
-                }
-                if (ns_id == 15u) {
-                    sum_tau += 0.35;
-                    sum_G += 0.35;
-                }
-            }
-        }
-
-        let avg_T = select(self_tp.x, sum_T / t_cnt, t_cnt > 0.5);
-        var next_T = max(updraft_T, mix(mix(self_tp.x, avg_T, 0.45), 0.20, 0.14));
-        // First-Law Adiabatic Work (-P div v): active mechanical compression (raw_vel.w > 0.42) heats trapped cylinders
-        // up to sparkless Diesel ignition (>0.78), while pinhole rarefaction (raw_vel.w < -0.22) Joule-Thomson chills!
-        let mech_p = select(raw_vel.w, 0.0, raw_vel.w >= 4.2);
-        let conf_air = clamp((5.2 - air_cnt) * 0.45, 0.0, 1.0);
-        let adiab_dT = max(0.0, mech_p - 0.42) * (0.15 + 0.20 * conf_air) - max(0.0, -mech_p - 0.22) * 0.18;
-        next_T = clamp(next_T + adiab_dT, 0.02, 1.0);
-
-        // Exact face-symmetric conservative pressure diffusion across open air neighbors (hermetic against solid pipe/tank walls!):
-        let at_win_edge = lp.x <= 2 || lp.x >= 157 || lp.y <= 2 || lp.y >= 157 || lp.z <= 2 || lp.z >= 157;
-        let diff_P = clamp(self_tp.y + 0.145 * (sum_P - air_cnt * self_tp.y), 0.0, 1.0);
-        // Confinement-aware retention: pipes/ducts/tanks (air_cnt <= 4) hold pressure ~25x longer than open 3D air, while window borders vent to 0!
-        let sky_vent = select(1.0, 0.82, world_p.y > 38.0 && air_cnt >= 5.5);
-        let p_retain = select(mix(0.992, 0.925, clamp((air_cnt - 3.5) * 0.40, 0.0, 1.0)) * sky_vent, 0.45, at_win_edge);
-        // Ideal-gas PV=nRT (reactive gas + confined dry-air Stirling expansion!) + hydraulic head:
-        let eff_mol = max(min(raw_gas.g, 1.25), 0.48 * conf_air);
-        let p_eos = clamp(
-            max(0.0, raw_gas.g - 1.00) * 0.88 +
-            eff_mol * max(0.0, next_T - 0.24) * 0.92 +
-            max(0.0, raw_liq.g - 1.02) * 1.35,
-            0.0, 0.94
-        );
-        var next_P = max(diff_P * p_retain, max(p_eos, clamp(raw_vel.w * 0.42, 0.0, 0.92)));
-        var next_V = max_V;
-        var next_M = mix(self_vm.y, sum_M / max(air_cnt, 1.0), 0.45) * 0.84;
-        var next_tau = mix(mix(self_tg.x, select(0.50, sum_tau / air_cnt, air_cnt > 0.5), 0.35), 0.50, 0.10);
-        var next_G = mix(mix(self_tg.y, select(0.50, sum_G / air_cnt, air_cnt > 0.5), 0.35), 0.50, 0.10);
-
-        // Wind velocity u_wind = -grad(P) + thermal buoyancy updraft + 3D kinetic velocity field!
-        let grad_P = (p_pos - p_neg) * 0.5;
-        let wind = -grad_P * 1.8 + vec3<f32>(0.0, (next_T - 0.20) * 0.65, 0.0) + raw_vel.xyz * 0.85;
-
-        // Second pass: upwind advection of the 4 Biochemical Receptors (.w)
-        for (var i = 0u; i < 6u; i++) {
-            let nd = dirs6[i];
-            if (!step_in_window(ip, nd, win_min)) { continue; }
-            let nip = (ip + nd + vec3<i32>(160)) % 160;
-            let n_idx = u32(nip.x) + u32(nip.y) * 160u + u32(nip.z) * 25600u;
-            let nf = field_in[n_idx];
-            if (nf.w <= -0.5) {
-                let n_rec = unpack_air_rec(nf);
-                let align = clamp(1.0 - dot(vec3<f32>(nd), wind) * 1.25, 0.20, 2.0);
-                let w_i = 0.11 * align;
-                rec_acc += n_rec * w_i;
-                rec_w += w_i;
-            }
-        }
-        var next_rec = (rec_acc / max(rec_w, 0.01)) * 0.95;
-
-        // Local Material & Fluid Field Injections (even thin Lava/Fire films > 0.01!)
-        if (liq_id_u > 0u && raw_liq.g > 0.01) {
-            if (liq_id_u == 2u) { next_T = max(next_T, 0.96); } // Lava
-            if (liq_id_u == 7u) { next_T = max(next_T, 0.90); } // Liquid Fire
-            if (liq_id_u == 15u) { next_T = min(next_T, 0.02); } // Liquid Nitrogen cryo-chilling
-            if (liq_id_u == 5u) { next_rec.x = max(next_rec.x, 0.95); } // Blood -> Prey/Blood Receptor (R)
-            if (liq_id_u == 6u) { next_rec.y = max(next_rec.y, 0.98); } // Ambrosia -> Siren/Pussy-Stank Receptor (G)
-            if (raw_liq.b > 0.05) {
-                next_V = max(next_V, raw_liq.b * 0.90);
-                next_M = max(next_M, raw_liq.b * 0.60);
-            }
-        }
-        if (gas_id_u > 0u && raw_gas.g > 0.02) {
-            if (gas_id_u == 1u) { // Steam
-                next_T = max(next_T, 0.45);
-                next_P = max(next_P, clamp(raw_gas.g * 0.28, 0.0, 0.55));
-            }
-            if (gas_id_u == 3u) { // Fire (extra intense T & P when burning Oil 4u, Diesel 9u, Kerosene 10u, Naphtha 11u, or Nitroglycerin 14u!)
-                let is_hc_pool = liq_id_u == 4u || (liq_id_u >= 9u && liq_id_u <= 11u) || liq_id_u == 14u;
-                next_T = max(next_T, select(0.92, 0.98, is_hc_pool));
-                next_P = max(next_P, select(0.22, 0.52, is_hc_pool));
-                next_rec.z = max(next_rec.z, 0.65); // Fire projects Fear (B)
-            }
-            if (gas_id_u == 4u) { // Smoke from fire carries warm rising updraft!
-                next_T = max(next_T, 0.48);
-                next_P = max(next_P, 0.14);
-            }
-            if (gas_id_u == 8u || gas_id_u == 2u || gas_id_u == 11u || gas_id_u == 12u) { // Spore Cloud / Toxic Gas / Chlorine / Radon -> Neuro-Spore/Hazard Receptor (A)
-                next_rec.w = max(next_rec.w, clamp(raw_gas.g * 1.15, 0.0, 1.0));
-            }
-            if (gas_id_u == 7u) { // Miasma -> Fear + Darklight resonance
-                next_rec.z = max(next_rec.z, 0.55);
-            }
-        }
-
-        // Thrown Lit [Z] Matches inject a rising candle-plume right above the burning match!
-        if (u.match_info.x > 0.5) {
-            for (var mi = 0u; mi < 8u; mi++) {
-                let m = u.matches[mi];
-                if (m.w > 0.01) {
-                    let md = world_p - m.xyz;
-                    if (md.y >= -0.4 && md.y <= 2.4) {
-                        let r_horiz = length(md.xz);
-                        if (r_horiz < 1.15) {
-                            let h_fall = (1.0 - r_horiz / 1.15) * clamp(1.0 - max(0.0, md.y) / 2.4, 0.25, 1.0);
-                            next_T = max(next_T, 0.42 + 0.50 * h_fall);
+                if (!mancer_near) {
+                    var nbrs_at_rest = true;
+                    for (var i = 0u; i < 6u; i++) {
+                        let nd = dirs6[i];
+                        if (!step_in_window(ip, nd, win_min)) { continue; }
+                        let nip = (ip + nd + vec3<i32>(160)) % 160;
+                        let nf = field_in[u32(nip.x) + u32(nip.y) * 160u + u32(nip.z) * 25600u];
+                        if (!(abs(nf.x - 819.0) < 1.5 && nf.y < 0.02 && abs(nf.z - 2048.5) < 1.5 && nf.w > -1.5 && nf.w <= -0.5)) {
+                            nbrs_at_rest = false;
+                            break;
                         }
+                    }
+                    if (nbrs_at_rest) {
+                        let rest_f = vec4<f32>(819.0, 0.0, 2048.4996, -1.0);
+                        if (any(abs(rest_f - self_f) > vec4<f32>(0.01))) {
+                            field_out[idx] = rest_f;
+                        }
+                        if (abs(sol.z) > 0.0005) {
+                            solid_buffer[idx] = vec4<f32>(sol.x, sol.y, 0.0, sol.w);
+                        }
+                        air_done = true;
                     }
                 }
             }
         }
 
-        // Player scent trail (subtle Prey scent around player so Hoppers can track around blind baffles!)
-        let d_player = distance(world_p, u.cam_pos.xyz);
-        if (d_player < 2.2) {
-            next_rec.x = max(next_rec.x, 0.72);
-        }
+        if (!air_done) {
+            let self_tp = unpack_air_tp(self_f);
+            let self_vm = unpack_air_vm(self_f);
+            let self_tg = unpack_air_tg(self_f);
+            let self_rec = unpack_air_rec(self_f);
 
-        // GPU Detonation Spike in Ambient Field (T = 1.0, P = 1.0, blinding GI flash!)
-        if (raw_vel.w >= 4.2) {
-            next_T = 1.0;
-            next_P = 1.0;
-            law_flare = max(law_flare, 1.35);
-        }
-        if (abs(u.bh_pos[0].w) > 0.02) {
-            for (var bka: u32 = 0u; bka < 4u; bka = bka + 1u) {
-                let bpa = u.bh_pos[bka];
-                let rsa = abs(bpa.w);
-                if (rsa > 0.02 && u.bh_col[bka].w < -5.0) {
-                    let dsa = distance(world_p, bpa.xyz);
-                    let r_rad = rsa * 20.0 + 8.5;
-                    if (dsa < r_rad) {
-                        let fa = clamp(1.0 - dsa / r_rad, 0.0, 1.0);
-                        next_T = max(next_T, 0.24 + 0.75 * fa * fa);
-                        next_P = max(next_P, 0.92 * fa);
-                    }
-                }
-            }
-        }
+            var sum_T: f32 = 0.0;
+            var t_cnt: f32 = 0.0;
+            var updraft_T: f32 = 0.20;
+            var sum_P: f32 = 0.0;
+            var max_V: f32 = self_vm.x * 0.72;
+            var sum_M: f32 = 0.0;
+            var sum_tau: f32 = 0.0;
+            var sum_G: f32 = 0.0;
+            var air_cnt: f32 = 0.0;
+            var rec_acc = self_rec * 0.36;
+            var rec_w: f32 = 0.36;
+            let wind_est = vec3<f32>(0.0, (self_tp.x - 0.20) * 0.65, 0.0) + raw_vel.xyz * 0.85;
 
-        // Predator Cloak / Mirage, Thermal Aura, Apex Ward & All 6 Lawmancer Field Laws!
-        var cloak_dn: f32 = 0.0;
-        for (var mk: u32 = 0u; mk < 4u; mk = mk + 1u) {
-            let mp = u.mancer_pos[mk];
-            if (mp.w > 0.05) {
-                let dm = distance(world_p, mp.xyz);
-                let mm = u.mancer_mat[mk];
-                let mmat = round(mm.x);
-                if (dm < 3.2) {
-                    next_rec.z = max(next_rec.z, clamp(1.0 - dm / 3.2, 0.0, 0.90));
-                }
-                if (mmat < 768.5) {
-                    if (dm < 3.2) {
-                        if (mmat == 258.0 || mmat == 263.0 || mmat == 515.0) {
-                            next_T = max(next_T, 0.42 + 0.52 * clamp(1.0 - dm / 2.8, 0.0, 1.0));
-                        }
-                        if (mmat == 9.0 || mmat == 14.0 || mmat == 15.0 || mmat == 16.0) {
-                            let core = -0.045 * exp(-(dm * dm) / 0.85);
-                            let ring = 0.032 * exp(-((dm - 1.55) * (dm - 1.55)) / 0.30);
-                            cloak_dn += core + ring;
-                        }
-                        if (mmat == 16.0 && dm < 2.6) {
-                            emit_darklight = true;
-                        }
-                    }
-                } else {
-                    // Lawmancer (769..774 Single Law, 780..815 Dual Law): Personal Shell + Wavefront + Gravi/Chrono Dome!
-                    let m_id = i32(mmat);
-                    var law0: i32 = -1;
-                    var law1: i32 = -1;
-                    if (m_id >= 769 && m_id <= 774) {
-                        law0 = m_id - 769;
-                    } else if (m_id >= 780 && m_id <= 815) {
-                        let pair = m_id - 780;
-                        law0 = pair / 6;
-                        law1 = pair % 6;
-                    }
-                    let w_r = abs(mm.z);
-                    let fall_p = clamp(1.0 - dm / 3.8, 0.0, 1.0);
-                    let shell_d = abs(dm - w_r);
-                    let fall_w = select(0.0, clamp(1.0 - shell_d / 1.95, 0.0, 1.0), w_r > 0.15 && shell_d < 1.95);
-                    let s_law = max(fall_p, fall_w);
-                    let dome_r = max(5.2, w_r + 1.4);
-                    let s_dome = select(0.0, clamp(1.2 - dm / dome_r, 0.45, 1.0), dm < dome_r);
-                    let pol = select(mm.w, sign(mm.z), fall_w > fall_p && w_r > 0.15);
-
-                    for (var li: i32 = 0; li < 2; li = li + 1) {
-                        let lw = select(law0, law1, li == 1);
-                        if (lw < 0) { continue; }
-                        if (lw == 0 && s_law > 0.01) {
-                            if (pol >= 0.0) { next_T = max(next_T, mix(next_T, 0.96, s_law)); }
-                            else { next_T = min(next_T, mix(next_T, 0.02, s_law)); }
-                        } else if (lw == 1 && s_law > 0.01) {
-                            if (pol >= 0.0) { next_P = max(next_P, 0.96 * s_law); }
-                            else { next_P = next_P * (1.0 - s_law); }
-                            cloak_dn += pol * 0.052 * s_law;
-                        } else if (lw == 2 && s_dome > 0.01) {
-                            if (pol >= 0.0) { next_G = max(next_G, mix(0.50, 0.96, s_dome)); }
-                            else { next_G = min(next_G, mix(0.50, 0.04, s_dome)); }
-                            cloak_dn += pol * 0.042 * max(s_law, s_dome * 0.5);
-                        } else if (lw == 3 && s_dome > 0.01) {
-                            if (pol >= 0.0) { next_tau = max(next_tau, mix(0.50, 0.96, s_dome)); }
-                            else { next_tau = min(next_tau, mix(0.50, 0.03, s_dome)); }
-                            cloak_dn -= 0.038 * max(s_law, s_dome * 0.5);
-                        } else if (lw == 4 && s_law > 0.01) {
-                            if (pol >= 0.0) { law_flare = max(law_flare, s_law); }
-                            else if (s_law > 0.22) { emit_darklight = true; }
-                        } else if (lw == 5 && s_law > 0.01) {
-                            if (pol >= 0.0) {
-                                next_V = max(next_V, 0.95 * s_law);
-                                next_M = max(next_M, 0.92 * s_law);
-                            } else {
-                                next_V = max(next_V, 0.55 * s_law);
-                                next_M = min(next_M, 0.05);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // High heat (> 350 C) rapidly denatures and incinerates biochemical pheromones & spores!
-        if (next_T > 0.52) {
-            next_rec *= 0.22;
-        }
-
-        air_voltage = next_V;
-        field_out[idx] = vec4<f32>(
-            pack_pair(next_T, next_P),
-            pack_pair(next_V, next_M),
-            pack_pair(next_tau, next_G),
-            -(1.0 + pack_quartet(next_rec))
-        );
-
-        // Compute Refractive Index Offset Delta_n in rising heat plumes (T > 0.62), blast shockwaves (P > 0.58), & hypersonic Mach wakes!
-        let t_excess = max(0.0, next_T - 0.62);
-        let p_excess = max(0.0, next_P - 0.58);
-        let plume_wave = 1.0 + 0.55 * sin(u.time * 10.5 - world_p.y * 2.8 + sin(world_p.x * 2.2 + world_p.z * 2.0 + u.time * 4.2) * 1.5);
-        let thermal_dn = -0.055 * t_excess * plume_wave;
-        let shock_dn = 0.045 * p_excess;
-        let mach_dn = clamp(raw_vel.w * 0.024, -0.040, 0.045);
-        var target_dn = clamp(thermal_dn + shock_dn + mach_dn + cloak_dn, -0.055, 0.055);
-        if (abs(target_dn) < 0.0025) { target_dn = 0.0; }
-        let prev_dn = select(0.0, raw_sol.b, raw_sol.g > 0.0 && abs(raw_sol.b) < 0.065);
-        let smooth_dn = mix(prev_dn, target_dn, 0.32);
-        let final_dn = select(smooth_dn, 0.0, abs(smooth_dn) < 0.002);
-        solid_buffer[idx] = vec4<f32>(sol.x, sol.y, final_dn, sol.w);
-    } else {
-        let my_sol_id_pre = clamp(u32(round(abs(sol.x))), 0u, 255u);
-        var max_neighbor_w = 0.0;
-        var max_adj_T: f32 = 0.20;
-        var min_adj_T: f32 = 1.00;
-        var has_adj_T: bool = false;
-        var max_adj_P: f32 = select(0.0, 1.0, raw_vel.w >= 4.2);
-        var max_shock_p: f32 = select(0.0, 4.5, raw_vel.w >= 4.2);
-        var max_adj_V: f32 = 0.0;
-        var touches_acid_liq: bool = false;
-        var touches_miasma: bool = false;
-        var adj_stain_liq: f32 = 0.0;
-        var has_air_face: bool = false;
-        if (raw_vel.w >= 4.2) { law_flare = max(law_flare, 1.35); }
-        if (liq_id_u > 0u && liq_id_u != 2u && raw_liq.g > 0.03) {
-            adj_stain_liq = f32(liq_id_u);
-        }
-        
-        // --- Step 1: Load Path Gradient (W) & Solid Boundary Field Probe ---
-        var my_w = 0.0;
-        for (var i = 0u; i < 6u; i++) {
-            let nd = dirs6[i];
-            if (!step_in_window(ip, nd, win_min)) { continue; }
-            let nip = (ip + nd + vec3<i32>(160)) % 160;
-            let n_idx = u32(nip.x) + u32(nip.y) * 160u + u32(nip.z) * 25600u;
-            let n_sol = get_solid(nip);
-            let n_vel = textureLoad(vel_texture, nip, 0);
-            max_shock_p = max(max_shock_p, n_vel.w);
-            if (n_vel.w >= 4.2) {
-                max_adj_P = max(max_adj_P, 1.0);
-                law_flare = max(law_flare, 0.95);
-            }
-            if (n_sol.y <= 0.0 && (n_sol.x > 0.0 || (nd.y == -1 && abs(n_sol.x) > 0.5))) { // Rigid solid neighbor or supporting grain directly below
-                let n_field = field_in[n_idx];
-                var decay = 1.0;
-                if (nd.y == -1) {
-                    decay = 0.0;
-                } else if (nd.y == 1) {
-                    decay = 2.5;
-                }
-                // If neighbor just turned from Air/Sand into Solid this frame (n_field.w <= 0.0), treat its support as 96.0!
-                let nw = select(96.0, n_field.w, n_field.w > 0.0);
-                let supported_w = max(0.0, nw - decay);
-                if (supported_w > max_neighbor_w) {
-                    max_neighbor_w = supported_w;
-                }
-                let n_sol_id = round(abs(n_sol.x));
-                if (n_sol_id == 8.0) {
-                    max_adj_T = max(max_adj_T, 0.06);
-                    min_adj_T = min(min_adj_T, 0.06);
-                    has_adj_T = true;
-                }
+            // Single fused pass over 6 neighbors: gather T, P, V, M, tau, G AND upwind Biochemical Receptors (.w)!
+            for (var i = 0u; i < 6u; i++) {
+                let nd = dirs6[i];
+                if (!step_in_window(ip, nd, win_min)) { continue; }
+                let nip = (ip + nd + vec3<i32>(160)) % 160;
+                let n_idx = u32(nip.x) + u32(nip.y) * 160u + u32(nip.z) * 25600u;
                 let n_sol_tex = textureLoad(solid_texture, nip, 0);
-                if (n_sol_tex.g <= 0.0) {
-                    if (n_sol_tex.b > 0.01 && n_sol_tex.b < 1.5) {
-                        let st = 0.20 + n_sol_tex.b * 0.92;
-                        max_adj_T = max(max_adj_T, st);
-                        min_adj_T = min(min_adj_T, st);
-                        has_adj_T = true;
-                    } else if (n_sol_tex.b < -0.02) {
-                        // Gold -> Gold power cable uses low -0.015 linear Ohmic drop (~65m reach) instead of 0.81x decay!
-                        let v_hop = select(-n_sol_tex.b * 0.90, max(0.0, -n_sol_tex.b - 0.015), my_sol_id_pre == 5u && n_sol_id == 5.0);
-                        max_adj_V = max(max_adj_V, v_hop);
-                    }
-                }
-            } else {
-                has_air_face = true;
-                let nf = field_in[n_idx];
-                if (nf.w <= -0.5) {
+                if (n_sol_tex.g > 0.0) {
+                    let nf = field_in[n_idx];
                     let ntp = unpack_air_tp(nf);
                     let nvm = unpack_air_vm(nf);
-                    max_adj_T = max(max_adj_T, ntp.x);
-                    min_adj_T = min(min_adj_T, ntp.x);
-                    has_adj_T = true;
-                    max_adj_P = max(max_adj_P, ntp.y);
-                    max_adj_V = max(max_adj_V, nvm.x);
-                }
-                let nl = textureLoad(liquid_texture, nip, 0);
-                if (nl.g > 0.04) {
-                    let nl_id = round(abs(nl.r));
-                    if (nl_id == 2.0 || nl_id == 7.0) {
-                        max_adj_T = max(max_adj_T, 0.96);
-                        min_adj_T = min(min_adj_T, 0.96);
-                        has_adj_T = true;
-                    } else {
-                        if (nl_id == 15.0) { min_adj_T = min(min_adj_T, 0.02); has_adj_T = true; }
-                        else if (nl_id == 1.0) { min_adj_T = min(min_adj_T, 0.16); has_adj_T = true; }
-                        if (nl_id >= 1.0 && nl_id <= 15.0) {
-                            if (adj_stain_liq < 0.5 || nl_id != 1.0) {
-                                adj_stain_liq = nl_id;
+                    let ntg = unpack_air_tg(nf);
+                    let tw = select(1.0, 2.5, i == 2u && ntp.x > 0.23);
+                    sum_T += ntp.x * tw;
+                    t_cnt += tw;
+                    sum_P += ntp.y;
+                    max_V = max(max_V, nvm.x * 0.80);
+                    sum_M += nvm.y;
+                    sum_tau += ntg.x;
+                    sum_G += ntg.y;
+                    air_cnt += 1.0;
+                    if (i == 2u) {
+                        updraft_T = max(updraft_T, (ntp.x - 0.20) * 0.84 + 0.20);
+                        let nl_below = textureLoad(liquid_texture, nip, 0);
+                        if (nl_below.g > 0.01) {
+                            let nlid = round(abs(nl_below.r));
+                            if (nlid == 2.0 || nlid == 7.0) {
+                                updraft_T = max(updraft_T, 0.95);
                             }
                         }
                     }
-                    if (nl_id == 3.0) { touches_acid_liq = true; }
-                    if (nl.b > 0.05) { max_adj_V = max(max_adj_V, nl.b); }
-                }
-                let ng = textureLoad(gas_texture, nip, 0);
-                if (ng.g > 0.05 && round(abs(ng.r)) == 7.0) {
-                    touches_miasma = true;
+                    if (nf.w <= -0.5) {
+                        let align = clamp(1.0 - dot(vec3<f32>(nd), wind_est) * 1.25, 0.20, 2.0);
+                        let w_i = 0.11 * align;
+                        if (nf.w < -1.5) {
+                            rec_acc += unpack_air_rec(nf) * w_i;
+                        }
+                        rec_w += w_i;
+                    }
+                } else if (n_sol_tex.r > 0.5) {
+                    // Solid neighbor boundary condition (read from immutable solid_texture!)
+                    let ns_id = u32(round(abs(n_sol_tex.r)));
+                    if (ns_id == 8u) {
+                        sum_T += 0.06;
+                        t_cnt += 1.0;
+                    } else if (n_sol_tex.b >= 2.5) {
+                        let ns_stain = u32(round(n_sol_tex.b)) - 2u;
+                        if (ns_stain == 5u) { rec_acc.x = max(rec_acc.x, 0.42); }
+                        if (ns_stain == 6u) { rec_acc.y = max(rec_acc.y, 0.48); }
+                    } else if (n_sol_tex.b > 0.02 && n_sol_tex.b < 1.5) {
+                        sum_T += clamp(0.20 + n_sol_tex.b, 0.20, 1.0);
+                        t_cnt += 1.0;
+                    } else if (n_sol_tex.b < -0.05) {
+                        max_V = max(max_V, clamp(-n_sol_tex.b * 0.88, 0.0, 1.0));
+                        if (ns_id == 5u) { sum_M += clamp(-n_sol_tex.b * 0.80, 0.0, 1.0); }
+                    }
+                    if (ns_id == 15u) {
+                        sum_tau += 0.35;
+                        sum_G += 0.35;
+                    }
                 }
             }
-        }
-        if (sol.x == 255.0 || abs(sol.x) == 18.0 || lp.y <= 8 || lp.x <= 8 || lp.x >= 151 || lp.z <= 8 || lp.z >= 151) {
-            my_w = 96.0; // Anchor at True Bedrock, Abyssal Seal & 8m outer streaming border of active 5x5x5 window
-        } else {
-            my_w = max_neighbor_w;
-        }
 
-        // --- Step 2: Accumulate Stress (X, Y, Z) + Overpressure / Sonic Boom Brittle Load ---
-        var compressive = 0.0;
-        var tensile = 0.0;
-        var shear = 0.0;
+            let avg_T = select(self_tp.x, sum_T / t_cnt, t_cnt > 0.5);
+            var next_T = max(updraft_T, mix(mix(self_tp.x, avg_T, 0.45), 0.20, 0.14));
+            let mech_p = select(raw_vel.w, 0.0, raw_vel.w >= 4.2);
+            let conf_air = clamp((5.2 - air_cnt) * 0.45, 0.0, 1.0);
+            let adiab_dT = max(0.0, mech_p - 0.42) * (0.15 + 0.20 * conf_air) - max(0.0, -mech_p - 0.22) * 0.18;
+            next_T = clamp(next_T + adiab_dT, 0.02, 1.0);
 
-        for (var i = 0u; i < 6u; i++) {
-            let nd = dirs6[i];
-            if (!step_in_window(ip, nd, win_min)) { continue; }
-            let nip = (ip + nd + vec3<i32>(160)) % 160;
-            let n_sol = get_solid(nip);
-            if (n_sol.y <= 0.0 && n_sol.x > 0.0) {
-                let n_idx = u32(nip.x) + u32(nip.y) * 160u + u32(nip.z) * 25600u;
-                let n_field = field_in[n_idx];
-                // ONLY accumulate structural stress from neighbors that already have valid solid stress state (n_field.w > 0.0)!
-                if (n_field.w > 0.0) {
-                    var decay = 1.0;
-                    if (nd.y == 1) { decay = 0.0; }
-                    
-                    if (abs(n_field.w - (my_w - decay)) < 0.1) {
-                        let n_mat_id = clamp(u32(round(n_sol.x)), 0u, 255u);
-                        let n_reg_idx = n_mat_id * 8u;
-                        let n_mass = bitcast<f32>(registry_data[n_reg_idx + 5u]);
-                        
-                        if (nd.y == 1) {
-                            compressive += n_field.x * 0.88 + n_mass;
-                        } else if (nd.y == -1) {
-                            tensile += n_field.y * 0.85 + n_mass;
-                        } else {
-                            shear += n_field.z * 0.30 + n_field.x * 0.06 + n_mass * 0.25;
+            let at_win_edge = lp.x <= 2 || lp.x >= 157 || lp.y <= 2 || lp.y >= 157 || lp.z <= 2 || lp.z >= 157;
+            let diff_P = clamp(self_tp.y + 0.145 * (sum_P - air_cnt * self_tp.y), 0.0, 1.0);
+            let sky_vent = select(1.0, 0.82, world_p.y > 38.0 && air_cnt >= 5.5);
+            let p_retain = select(mix(0.992, 0.925, clamp((air_cnt - 3.5) * 0.40, 0.0, 1.0)) * sky_vent, 0.45, at_win_edge);
+            let eff_mol = max(min(raw_gas.g, 1.25), 0.48 * conf_air);
+            let p_eos = clamp(
+                max(0.0, raw_gas.g - 1.00) * 0.88 +
+                eff_mol * max(0.0, next_T - 0.24) * 0.92 +
+                max(0.0, raw_liq.g - 1.02) * 1.35,
+                0.0, 0.94
+            );
+            var next_P = max(diff_P * p_retain, max(p_eos, clamp(raw_vel.w * 0.42, 0.0, 0.92)));
+            var next_V = max_V;
+            var next_M = mix(self_vm.y, sum_M / max(air_cnt, 1.0), 0.45) * 0.84;
+            var next_tau = mix(mix(self_tg.x, select(0.50, sum_tau / air_cnt, air_cnt > 0.5), 0.35), 0.50, 0.10);
+            var next_G = mix(mix(self_tg.y, select(0.50, sum_G / air_cnt, air_cnt > 0.5), 0.35), 0.50, 0.10);
+            var next_rec = (rec_acc / max(rec_w, 0.01)) * 0.95;
+
+            // Local Material & Fluid Field Injections (even thin Lava/Fire films > 0.01!)
+            if (liq_id_u > 0u && raw_liq.g > 0.01) {
+                if (liq_id_u == 2u) { next_T = max(next_T, 0.96); } // Lava
+                if (liq_id_u == 7u) { next_T = max(next_T, 0.90); } // Liquid Fire
+                if (liq_id_u == 15u) { next_T = min(next_T, 0.02); } // Liquid Nitrogen cryo-chilling
+                if (liq_id_u == 5u) { next_rec.x = max(next_rec.x, 0.95); } // Blood -> Prey/Blood Receptor (R)
+                if (liq_id_u == 6u) { next_rec.y = max(next_rec.y, 0.98); } // Ambrosia -> Siren Receptor (G)
+                if (raw_liq.b > 0.05) {
+                    next_V = max(next_V, raw_liq.b * 0.90);
+                    next_M = max(next_M, raw_liq.b * 0.60);
+                }
+            }
+            if (gas_id_u > 0u && raw_gas.g > 0.02) {
+                if (gas_id_u == 1u) { // Steam
+                    next_T = max(next_T, 0.45);
+                    next_P = max(next_P, clamp(raw_gas.g * 0.28, 0.0, 0.55));
+                }
+                if (gas_id_u == 3u) { // Fire
+                    let is_hc_pool = liq_id_u == 4u || (liq_id_u >= 9u && liq_id_u <= 11u) || liq_id_u == 14u;
+                    next_T = max(next_T, select(0.92, 0.98, is_hc_pool));
+                    next_P = max(next_P, select(0.22, 0.52, is_hc_pool));
+                    next_rec.z = max(next_rec.z, 0.65);
+                }
+                if (gas_id_u == 4u) { // Smoke
+                    next_T = max(next_T, 0.48);
+                    next_P = max(next_P, 0.14);
+                }
+                if (gas_id_u == 8u || gas_id_u == 2u || gas_id_u == 11u || gas_id_u == 12u) {
+                    next_rec.w = max(next_rec.w, clamp(raw_gas.g * 1.15, 0.0, 1.0));
+                }
+                if (gas_id_u == 7u) {
+                    next_rec.z = max(next_rec.z, 0.55);
+                }
+            }
+
+            if (u.match_info.x > 0.5) {
+                for (var mi = 0u; mi < 8u; mi++) {
+                    let m = u.matches[mi];
+                    if (m.w > 0.01) {
+                        let md = world_p - m.xyz;
+                        if (md.y >= -0.4 && md.y <= 2.4) {
+                            let r_horiz = length(md.xz);
+                            if (r_horiz < 1.15) {
+                                let h_fall = (1.0 - r_horiz / 1.15) * clamp(1.0 - max(0.0, md.y) / 2.4, 0.25, 1.0);
+                                next_T = max(next_T, 0.42 + 0.50 * h_fall);
+                            }
                         }
                     }
                 }
             }
-        }
 
-        // --- Step 3: Break Condition & Solid Field Transmutations ---
-        var broken = false;
-        if (my_w <= 0.0 && sol.x != 255.0 && abs(sol.x) != 18.0) {
-            broken = true;
-        }
+            let d_player = distance(world_p, u.cam_pos.xyz);
+            if (d_player < 2.2) {
+                next_rec.x = max(next_rec.x, 0.72);
+            }
 
-        let my_mat_id = clamp(u32(round(sol.x)), 0u, 255u);
-        let my_reg_idx = my_mat_id * 8u;
-        let toughness = bitcast<f32>(registry_data[my_reg_idx + 6u]);
-        let my_tags = registry_data[my_reg_idx + 7u];
-        let is_brittle = (my_tags & TAG_BRITTLE) != 0u;
-        // Sonic booms (Mach Railgun wakes > 2.05) & blast waves shatter TAG_BRITTLE (Ice, Glass, Crystal, Amethyst),
-        // while ordinary Bellows wind & thermal plumes never fracture solid cave walls or hillsides!
-        if (is_brittle) {
-            shear += max(0.0, max_shock_p - 2.05) * 320.0 + max(0.0, max_adj_P - 0.78) * 650.0;
-        } else if (max_shock_p >= 4.2) {
-            shear += 240.0;
-        }
-        let cleav_f = select(0.55, clamp((sol.w - 10.0) / 5.90, 0.0, 1.0), sol.w > 10.01);
-        let struct_t = max(toughness, 2.5) * select(1.0, mix(0.52, 1.28, cleav_f), sol.w > 10.01);
-        
-        let limit_c = struct_t * 120.0; 
-        let limit_t = struct_t * 50.0;
-        let limit_s = struct_t * 60.0;
-        
-        if (sol.x != 255.0 && abs(sol.x) != 18.0) {
+            if (raw_vel.w >= 4.2) {
+                next_T = 1.0;
+                next_P = 1.0;
+                law_flare = max(law_flare, 1.35);
+            }
             if (abs(u.bh_pos[0].w) > 0.02) {
-                let spall_hash = fract(sin(dot(vec3<f32>(ip), vec3<f32>(12.9898, 78.233, 37.719)) + floor(u.time * 60.0) * 1.618) * 43758.5453);
-                for (var bk: u32 = 0u; bk < 4u; bk = bk + 1u) {
-                    let bp = u.bh_pos[bk];
-                    let rs_f = abs(bp.w);
-                    if (rs_f > 0.02) {
-                        let is_star_f = u.bh_col[bk].w < -5.0;
-                        let df_b = distance(world_p, bp.xyz);
-                        let r_roche = select(rs_f * 28.0 + 12.5, rs_f * 30.0 + 13.5, is_star_f);
-                        if (df_b < r_roche) {
-                            let wave_t = select(
-                                0.85 + 0.15 * sin(df_b * 1.15 - u.time * 8.2),
-                                0.82 + 0.18 * sin(df_b * 1.35 - u.time * 12.5),
-                                is_star_f
-                            );
-                            let tidal_drive = smoothstep(r_roche, rs_f * 5.0 + 2.6, df_b) * wave_t;
-                            shear = max(shear, limit_s * tidal_drive * 0.96);
-                            tensile = max(tensile, limit_t * tidal_drive * 0.94);
-                            if (is_star_f) {
-                                compressive = max(compressive, limit_c * tidal_drive * 0.95);
+                for (var bka: u32 = 0u; bka < 4u; bka = bka + 1u) {
+                    let bpa = u.bh_pos[bka];
+                    let rsa = abs(bpa.w);
+                    if (rsa > 0.02 && u.bh_col[bka].w < -5.0) {
+                        let dsa = distance(world_p, bpa.xyz);
+                        let r_rad = rsa * 20.0 + 8.5;
+                        if (dsa < r_rad) {
+                            let fa = clamp(1.0 - dsa / r_rad, 0.0, 1.0);
+                            next_T = max(next_T, 0.24 + 0.75 * fa * fa);
+                            next_P = max(next_P, 0.92 * fa);
+                        }
+                    }
+                }
+            }
+
+            var cloak_dn: f32 = 0.0;
+            for (var mk: u32 = 0u; mk < 4u; mk = mk + 1u) {
+                let mp = u.mancer_pos[mk];
+                if (mp.w > 0.05) {
+                    let dm = distance(world_p, mp.xyz);
+                    let mm = u.mancer_mat[mk];
+                    let mmat = round(mm.x);
+                    if (dm < 3.2) {
+                        next_rec.z = max(next_rec.z, clamp(1.0 - dm / 3.2, 0.0, 0.90));
+                    }
+                    if (mmat < 768.5) {
+                        if (dm < 3.2) {
+                            if (mmat == 258.0 || mmat == 263.0 || mmat == 515.0) {
+                                next_T = max(next_T, 0.42 + 0.52 * clamp(1.0 - dm / 2.8, 0.0, 1.0));
                             }
-                            // Cleavage-guided GPU surface shattering inside the Roche / Solar-Overpressure Peel Zone:
-                            let r_peel = select(rs_f * 13.5 + 5.4, rs_f * 15.5 + 6.5, is_star_f);
-                            if (has_air_face && sol.x > 0.5 && df_b < r_peel) {
-                                let peel_f = smoothstep(r_peel, rs_f * 2.2 + 1.0, df_b) * select(1.0, 1.75, bp.w < 0.0);
-                                let weak_k = clamp(1.55 / sqrt(max(struct_t, 1.4)), 0.16, 1.35) * select(1.0, 1.45, is_brittle);
-                                let peel_rate = select(0.18, 0.24, is_star_f);
-                                if (spall_hash < peel_f * weak_k * peel_rate) {
-                                    shear = limit_s * 1.35;
+                            if (mmat == 9.0 || mmat == 14.0 || mmat == 15.0 || mmat == 16.0) {
+                                let core = -0.045 * exp(-(dm * dm) / 0.85);
+                                let ring = 0.032 * exp(-((dm - 1.55) * (dm - 1.55)) / 0.30);
+                                cloak_dn += core + ring;
+                            }
+                            if (mmat == 16.0 && dm < 2.6) {
+                                emit_darklight = true;
+                            }
+                        }
+                    } else {
+                        let m_id = i32(mmat);
+                        var law0: i32 = -1;
+                        var law1: i32 = -1;
+                        if (m_id >= 769 && m_id <= 774) {
+                            law0 = m_id - 769;
+                        } else if (m_id >= 780 && m_id <= 815) {
+                            let pair = m_id - 780;
+                            law0 = pair / 6;
+                            law1 = pair % 6;
+                        }
+                        let w_r = abs(mm.z);
+                        let fall_p = clamp(1.0 - dm / 3.8, 0.0, 1.0);
+                        let shell_d = abs(dm - w_r);
+                        let fall_w = select(0.0, clamp(1.0 - shell_d / 1.95, 0.0, 1.0), w_r > 0.15 && shell_d < 1.95);
+                        let s_law = max(fall_p, fall_w);
+                        let dome_r = max(5.2, w_r + 1.4);
+                        let s_dome = select(0.0, clamp(1.2 - dm / dome_r, 0.45, 1.0), dm < dome_r);
+                        let pol = select(mm.w, sign(mm.z), fall_w > fall_p && w_r > 0.15);
+
+                        for (var li: i32 = 0; li < 2; li = li + 1) {
+                            let lw = select(law0, law1, li == 1);
+                            if (lw < 0) { continue; }
+                            if (lw == 0 && s_law > 0.01) {
+                                if (pol >= 0.0) { next_T = max(next_T, mix(next_T, 0.96, s_law)); }
+                                else { next_T = min(next_T, mix(next_T, 0.02, s_law)); }
+                            } else if (lw == 1 && s_law > 0.01) {
+                                if (pol >= 0.0) { next_P = max(next_P, 0.96 * s_law); }
+                                else { next_P = next_P * (1.0 - s_law); }
+                                cloak_dn += pol * 0.052 * s_law;
+                            } else if (lw == 2 && s_dome > 0.01) {
+                                if (pol >= 0.0) { next_G = max(next_G, mix(0.50, 0.96, s_dome)); }
+                                else { next_G = min(next_G, mix(0.50, 0.04, s_dome)); }
+                                cloak_dn += pol * 0.042 * max(s_law, s_dome * 0.5);
+                            } else if (lw == 3 && s_dome > 0.01) {
+                                if (pol >= 0.0) { next_tau = max(next_tau, mix(0.50, 0.96, s_dome)); }
+                                else { next_tau = min(next_tau, mix(0.50, 0.03, s_dome)); }
+                                cloak_dn -= 0.038 * max(s_law, s_dome * 0.5);
+                            } else if (lw == 4 && s_law > 0.01) {
+                                if (pol >= 0.0) { law_flare = max(law_flare, s_law); }
+                                else if (s_law > 0.22) { emit_darklight = true; }
+                            } else if (lw == 5 && s_law > 0.01) {
+                                if (pol >= 0.0) {
+                                    next_V = max(next_V, 0.95 * s_law);
+                                    next_M = max(next_M, 0.92 * s_law);
+                                } else {
+                                    next_V = max(next_V, 0.55 * s_law);
+                                    next_M = min(next_M, 0.05);
                                 }
                             }
                         }
                     }
                 }
             }
-            if (compressive > limit_c || tensile > limit_t || shear > limit_s) {
+
+            if (next_T > 0.52) {
+                next_rec *= 0.22;
+            }
+
+            air_voltage = next_V;
+            let out_f_air = vec4<f32>(
+                pack_pair(next_T, next_P),
+                pack_pair(next_V, next_M),
+                pack_pair(next_tau, next_G),
+                -(1.0 + pack_quartet(next_rec))
+            );
+            if (any(abs(out_f_air - self_f) > vec4<f32>(0.01))) {
+                field_out[idx] = out_f_air;
+            }
+
+            let t_excess = max(0.0, next_T - 0.62);
+            let p_excess = max(0.0, next_P - 0.58);
+            let plume_wave = 1.0 + 0.55 * sin(u.time * 10.5 - world_p.y * 2.8 + sin(world_p.x * 2.2 + world_p.z * 2.0 + u.time * 4.2) * 1.5);
+            let thermal_dn = -0.055 * t_excess * plume_wave;
+            let shock_dn = 0.045 * p_excess;
+            let mach_dn = clamp(raw_vel.w * 0.024, -0.040, 0.045);
+            var target_dn = clamp(thermal_dn + shock_dn + mach_dn + cloak_dn, -0.055, 0.055);
+            if (abs(target_dn) < 0.0025) { target_dn = 0.0; }
+            let prev_dn = select(0.0, raw_sol.b, raw_sol.g > 0.0 && abs(raw_sol.b) < 0.065);
+            let smooth_dn = mix(prev_dn, target_dn, 0.32);
+            let final_dn = select(smooth_dn, 0.0, abs(smooth_dn) < 0.002);
+            if (abs(final_dn - sol.z) > 0.0005) {
+                solid_buffer[idx] = vec4<f32>(sol.x, sol.y, final_dn, sol.w);
+            }
+        }
+    } else {
+        let is_anchor_mat = (sol.x == 255.0) || (abs(sol.x) == 18.0);
+        if (is_anchor_mat && raw_sol.g <= -1.45 && raw_vel.w < 4.2) {
+            let rest_anchor = vec4<f32>(0.0, 0.0, 0.0, 96.0);
+            if (any(abs(rest_anchor - self_f) > vec4<f32>(0.01))) {
+                field_out[idx] = rest_anchor;
+            }
+        } else {
+            let my_sol_id_pre = clamp(u32(round(abs(sol.x))), 0u, 255u);
+            let is_anchor_loc = is_anchor_mat || lp.y <= 8 || lp.x <= 8 || lp.x >= 151 || lp.z <= 8 || lp.z >= 151;
+            let guess_w = select(self_f.w, 96.0, is_anchor_loc);
+            let deep_inert_rock = (raw_sol.g <= -1.65) && (abs(raw_sol.b) < 0.01) &&
+                                  (my_sol_id_pre != 5u) && (my_sol_id_pre != 7u) && (my_sol_id_pre != 12u) &&
+                                  (my_sol_id_pre != 14u) && (my_sol_id_pre != 15u);
+
+            var max_neighbor_w = 0.0;
+            var max_adj_T: f32 = 0.20;
+            var min_adj_T: f32 = 1.00;
+            var has_adj_T: bool = false;
+            var max_adj_P: f32 = select(0.0, 1.0, raw_vel.w >= 4.2);
+            var max_shock_p: f32 = select(0.0, 4.5, raw_vel.w >= 4.2);
+            var max_adj_V: f32 = 0.0;
+            var touches_acid_liq: bool = false;
+            var touches_miasma: bool = false;
+            var adj_stain_liq: f32 = 0.0;
+            var has_air_face: bool = false;
+            if (raw_vel.w >= 4.2) { law_flare = max(law_flare, 1.35); }
+            if (liq_id_u > 0u && liq_id_u != 2u && raw_liq.g > 0.03) {
+                adj_stain_liq = f32(liq_id_u);
+            }
+
+            // --- Fused Step 1 + Predicted Step 2 (reads solid_buffer & field_in ONCE per neighbor on 99.99% of frames!) ---
+            var compressive = 0.0;
+            var tensile = 0.0;
+            var shear = 0.0;
+
+            for (var i = 0u; i < 6u; i++) {
+                let nd = dirs6[i];
+                if (!step_in_window(ip, nd, win_min)) { continue; }
+                let nip = (ip + nd + vec3<i32>(160)) % 160;
+                let n_idx = u32(nip.x) + u32(nip.y) * 160u + u32(nip.z) * 25600u;
+                let n_sol = get_solid(nip);
+                if (!deep_inert_rock) {
+                    let n_vel = textureLoad(vel_texture, nip, 0);
+                    max_shock_p = max(max_shock_p, n_vel.w);
+                    if (n_vel.w >= 4.2) {
+                        max_adj_P = max(max_adj_P, 1.0);
+                        law_flare = max(law_flare, 0.95);
+                    }
+                }
+                if (n_sol.y <= 0.0 && (n_sol.x > 0.0 || (nd.y == -1 && abs(n_sol.x) > 0.5))) {
+                    let n_field = field_in[n_idx];
+                    var decay = 1.0;
+                    if (nd.y == -1) {
+                        decay = 0.0;
+                    } else if (nd.y == 1) {
+                        decay = 2.5;
+                    }
+                    let nw = select(96.0, n_field.w, n_field.w > 0.0);
+                    let supported_w = max(0.0, nw - decay);
+                    if (supported_w > max_neighbor_w) {
+                        max_neighbor_w = supported_w;
+                    }
+                    if (guess_w > 0.0 && n_sol.x > 0.0 && n_field.w > 0.0) {
+                        let decay_s = select(1.0, 0.0, nd.y == 1);
+                        if (abs(n_field.w - (guess_w - decay_s)) < 0.1) {
+                            let n_mat_id = clamp(u32(round(n_sol.x)), 0u, 255u);
+                            let n_mass = bitcast<f32>(registry_data[n_mat_id * 8u + 5u]);
+                            if (nd.y == 1) {
+                                compressive += n_field.x * 0.88 + n_mass;
+                            } else if (nd.y == -1) {
+                                tensile += n_field.y * 0.85 + n_mass;
+                            } else {
+                                shear += n_field.z * 0.30 + n_field.x * 0.06 + n_mass * 0.25;
+                            }
+                        }
+                    }
+                    if (!deep_inert_rock) {
+                        let n_sol_id = round(abs(n_sol.x));
+                        if (n_sol_id == 8.0) {
+                            max_adj_T = max(max_adj_T, 0.06);
+                            min_adj_T = min(min_adj_T, 0.06);
+                            has_adj_T = true;
+                        }
+                        let n_sol_tex = textureLoad(solid_texture, nip, 0);
+                        if (n_sol_tex.g <= 0.0) {
+                            if (n_sol_tex.b > 0.01 && n_sol_tex.b < 1.5) {
+                                let st = 0.20 + n_sol_tex.b * 0.92;
+                                max_adj_T = max(max_adj_T, st);
+                                min_adj_T = min(min_adj_T, st);
+                                has_adj_T = true;
+                            } else if (n_sol_tex.b < -0.02) {
+                                let v_hop = select(-n_sol_tex.b * 0.90, max(0.0, -n_sol_tex.b - 0.015), my_sol_id_pre == 5u && n_sol_id == 5.0);
+                                max_adj_V = max(max_adj_V, v_hop);
+                            }
+                        }
+                    }
+                } else {
+                    has_air_face = true;
+                    let nf = field_in[n_idx];
+                    if (nf.w <= -0.5) {
+                        let ntp = unpack_air_tp(nf);
+                        let nvm = unpack_air_vm(nf);
+                        max_adj_T = max(max_adj_T, ntp.x);
+                        min_adj_T = min(min_adj_T, ntp.x);
+                        has_adj_T = true;
+                        max_adj_P = max(max_adj_P, ntp.y);
+                        max_adj_V = max(max_adj_V, nvm.x);
+                    }
+                    let nl = textureLoad(liquid_texture, nip, 0);
+                    if (nl.g > 0.04) {
+                        let nl_id = round(abs(nl.r));
+                        if (nl_id == 2.0 || nl_id == 7.0) {
+                            max_adj_T = max(max_adj_T, 0.96);
+                            min_adj_T = min(min_adj_T, 0.96);
+                            has_adj_T = true;
+                        } else {
+                            if (nl_id == 15.0) { min_adj_T = min(min_adj_T, 0.02); has_adj_T = true; }
+                            else if (nl_id == 1.0) { min_adj_T = min(min_adj_T, 0.16); has_adj_T = true; }
+                            if (nl_id >= 1.0 && nl_id <= 15.0) {
+                                if (adj_stain_liq < 0.5 || nl_id != 1.0) {
+                                    adj_stain_liq = nl_id;
+                                }
+                            }
+                        }
+                        if (nl_id == 3.0) { touches_acid_liq = true; }
+                        if (nl.b > 0.05) { max_adj_V = max(max_adj_V, nl.b); }
+                    }
+                    let ng = textureLoad(gas_texture, nip, 0);
+                    if (ng.g > 0.05 && round(abs(ng.r)) == 7.0) {
+                        touches_miasma = true;
+                    }
+                }
+            }
+
+            let my_w = select(max_neighbor_w, 96.0, is_anchor_loc);
+
+            // Exact Fallback Step 2 ONLY when support topology my_w just changed this frame (< 0.01% of voxels)!
+            if (guess_w <= 0.0 || abs(my_w - guess_w) > 0.05) {
+                compressive = 0.0;
+                tensile = 0.0;
+                shear = 0.0;
+                for (var i = 0u; i < 6u; i++) {
+                    let nd = dirs6[i];
+                    if (!step_in_window(ip, nd, win_min)) { continue; }
+                    let nip = (ip + nd + vec3<i32>(160)) % 160;
+                    let n_sol = get_solid(nip);
+                    if (n_sol.y <= 0.0 && n_sol.x > 0.0) {
+                        let n_idx = u32(nip.x) + u32(nip.y) * 160u + u32(nip.z) * 25600u;
+                        let n_field = field_in[n_idx];
+                        if (n_field.w > 0.0) {
+                            let decay_s = select(1.0, 0.0, nd.y == 1);
+                            if (abs(n_field.w - (my_w - decay_s)) < 0.1) {
+                                let n_mat_id = clamp(u32(round(n_sol.x)), 0u, 255u);
+                                let n_mass = bitcast<f32>(registry_data[n_mat_id * 8u + 5u]);
+                                if (nd.y == 1) {
+                                    compressive += n_field.x * 0.88 + n_mass;
+                                } else if (nd.y == -1) {
+                                    tensile += n_field.y * 0.85 + n_mass;
+                                } else {
+                                    shear += n_field.z * 0.30 + n_field.x * 0.06 + n_mass * 0.25;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // --- Step 3: Break Condition & Solid Field Transmutations ---
+            var broken = false;
+            if (my_w <= 0.0 && !is_anchor_mat) {
                 broken = true;
             }
+
+            let my_mat_id = clamp(u32(round(sol.x)), 0u, 255u);
+            let my_reg_idx = my_mat_id * 8u;
+            let toughness = bitcast<f32>(registry_data[my_reg_idx + 6u]);
+            let my_tags = registry_data[my_reg_idx + 7u];
+            let is_brittle = (my_tags & TAG_BRITTLE) != 0u;
+            if (is_brittle) {
+                shear += max(0.0, max_shock_p - 2.05) * 320.0 + max(0.0, max_adj_P - 0.78) * 650.0;
+            } else if (max_shock_p >= 4.2) {
+                shear += 240.0;
+            }
+            let cleav_f = select(0.55, clamp((sol.w - 10.0) / 5.90, 0.0, 1.0), sol.w > 10.01);
+            let struct_t = max(toughness, 2.5) * select(1.0, mix(0.52, 1.28, cleav_f), sol.w > 10.01);
+
+            let limit_c = struct_t * 120.0;
+            let limit_t = struct_t * 50.0;
+            let limit_s = struct_t * 60.0;
+
+            if (!is_anchor_mat) {
+                if (abs(u.bh_pos[0].w) > 0.02) {
+                    let spall_hash = fract(sin(dot(vec3<f32>(ip), vec3<f32>(12.9898, 78.233, 37.719)) + floor(u.time * 60.0) * 1.618) * 43758.5453);
+                    for (var bk: u32 = 0u; bk < 4u; bk = bk + 1u) {
+                        let bp = u.bh_pos[bk];
+                        let rs_f = abs(bp.w);
+                        if (rs_f > 0.02) {
+                            let is_star_f = u.bh_col[bk].w < -5.0;
+                            let df_b = distance(world_p, bp.xyz);
+                            let r_roche = select(rs_f * 28.0 + 12.5, rs_f * 30.0 + 13.5, is_star_f);
+                            if (df_b < r_roche) {
+                                let wave_t = select(
+                                    0.85 + 0.15 * sin(df_b * 1.15 - u.time * 8.2),
+                                    0.82 + 0.18 * sin(df_b * 1.35 - u.time * 12.5),
+                                    is_star_f
+                                );
+                                let tidal_drive = smoothstep(r_roche, rs_f * 5.0 + 2.6, df_b) * wave_t;
+                                shear = max(shear, limit_s * tidal_drive * 0.96);
+                                tensile = max(tensile, limit_t * tidal_drive * 0.94);
+                                if (is_star_f) {
+                                    compressive = max(compressive, limit_c * tidal_drive * 0.95);
+                                }
+                                let r_peel = select(rs_f * 13.5 + 5.4, rs_f * 15.5 + 6.5, is_star_f);
+                                if (has_air_face && sol.x > 0.5 && df_b < r_peel) {
+                                    let peel_f = smoothstep(r_peel, rs_f * 2.2 + 1.0, df_b) * select(1.0, 1.75, bp.w < 0.0);
+                                    let weak_k = clamp(1.55 / sqrt(max(struct_t, 1.4)), 0.16, 1.35) * select(1.0, 1.45, is_brittle);
+                                    let peel_rate = select(0.18, 0.24, is_star_f);
+                                    if (spall_hash < peel_f * weak_k * peel_rate) {
+                                        shear = limit_s * 1.35;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (compressive > limit_c || tensile > limit_t || shear > limit_s) {
+                    broken = true;
+                }
+                if (broken) {
+                    solid_stress = 1.0;
+                } else {
+                    let rc = compressive / max(limit_c, 1.0);
+                    let rt = tensile / max(limit_t, 1.0);
+                    let rs = shear / max(limit_s, 1.0);
+                    var load_ratio = max(rc, max(rt, rs));
+                    let span = max(0.0, 96.0 - my_w);
+                    if (span > 0.5 && load_ratio > 0.035) {
+                        load_ratio = max(load_ratio, clamp(load_ratio * (1.0 + span * 0.16) + span * 0.022, 0.0, 0.98));
+                    }
+                    solid_stress = clamp(load_ratio, 0.0, 1.0);
+                }
+            }
+
+            var next_sol_id = sol.x;
+            var next_sol_z: f32 = select(raw_sol.b * 0.88, raw_sol.b, raw_sol.b >= 2.5);
+            if ((my_tags & TAG_STAINABLE) != 0u) {
+                if (adj_stain_liq > 0.5) {
+                    next_sol_z = 2.0 + adj_stain_liq;
+                } else if (next_sol_z >= 2.5) {
+                    if ((round(next_sol_z) == 3.0 && max_adj_T > 0.44) || max_adj_T > 0.62) {
+                        next_sol_z = 0.0;
+                    }
+                }
+            }
+            if (my_mat_id == 5u) {
+                if (touches_acid_liq) {
+                    next_sol_z = -0.92;
+                    air_voltage = 0.92;
+                } else if (max_adj_V > 0.03) {
+                    next_sol_z = -clamp(max_adj_V, 0.0, 1.0);
+                    air_voltage = -next_sol_z;
+                } else if (max_adj_T > 0.28) {
+                    next_sol_z = clamp((max_adj_T - 0.20) * 0.92, 0.0, 0.80);
+                }
+            } else if (my_mat_id == 14u || my_mat_id == 15u) {
+                let piezo_v = select(0.0, clamp((solid_stress - 0.55) * 1.85, 0.0, 1.0), solid_stress > 0.58);
+                let seebeck_dT = max(0.0, max_adj_T - select(0.20, min_adj_T, has_adj_T));
+                let teg_v = select(0.0, clamp((seebeck_dT - 0.34) * 1.72, 0.0, 1.0), has_adj_T && seebeck_dT > 0.36);
+                let crystal_v = max(piezo_v, teg_v);
+                if (crystal_v > 0.02) {
+                    next_sol_z = -crystal_v;
+                    air_voltage = crystal_v;
+                }
+            }
+
+            if (my_mat_id == 16u && touches_miasma) {
+                emit_darklight = true;
+            }
+
+            if ((my_mat_id == 7u || my_mat_id == 12u) && max_adj_T > 0.72) {
+                broken = true;
+                next_sol_z = 0.80;
+            }
+            if (my_mat_id == 6u && max_adj_V > 0.65) {
+                next_sol_id = 9.0;
+                broken = false;
+            }
+            if (my_mat_id == 4u && solid_stress > 0.72 && max_adj_T > 0.70) {
+                next_sol_id = 14.0;
+                broken = false;
+            }
+
             if (broken) {
-                solid_stress = 1.0;
+                solid_buffer[idx] = vec4<f32>(-abs(next_sol_id), -0.5, 0.0, 0.0);
+                if (any(abs(self_f) > vec4<f32>(0.0001))) {
+                    field_out[idx] = vec4<f32>(0.0);
+                }
             } else {
-                let rc = compressive / max(limit_c, 1.0);
-                let rt = tensile / max(limit_t, 1.0);
-                let rs = shear / max(limit_s, 1.0);
-                var load_ratio = max(rc, max(rt, rs));
-                let span = max(0.0, 96.0 - my_w);
-                if (span > 0.5 && load_ratio > 0.035) {
-                    load_ratio = max(load_ratio, clamp(load_ratio * (1.0 + span * 0.16) + span * 0.022, 0.0, 0.98));
+                if (next_sol_id != sol.x || abs(next_sol_z - sol.z) > 0.0005) {
+                    solid_buffer[idx] = vec4<f32>(next_sol_id, sol.y, next_sol_z, sol.w);
                 }
-                solid_stress = clamp(load_ratio, 0.0, 1.0);
-            }
-        }
-
-        // Solid Thermal, Piezoelectric/Galvanic, & Surface Stain State in solid_buffer[idx].z
-        var next_sol_id = sol.x;
-        var next_sol_z: f32 = select(raw_sol.b * 0.88, raw_sol.b, raw_sol.b >= 2.5);
-        if ((my_tags & TAG_STAINABLE) != 0u) {
-            if (adj_stain_liq > 0.5) {
-                next_sol_z = 2.0 + adj_stain_liq;
-            } else if (next_sol_z >= 2.5) {
-                // High heat dries out wet rock (3.0) or burns off surface stains!
-                if ((round(next_sol_z) == 3.0 && max_adj_T > 0.44) || max_adj_T > 0.62) {
-                    next_sol_z = 0.0;
+                let out_f_sol = vec4<f32>(compressive, tensile, shear, my_w);
+                if (any(abs(out_f_sol - self_f) > vec4<f32>(0.001))) {
+                    field_out[idx] = out_f_sol;
                 }
             }
-        }
-        if (my_mat_id == 5u) {
-            // 24k Gold Vein: low-loss ~65m electric power cable (-z) AND Fourier heat conductor (+z)
-            if (touches_acid_liq) {
-                next_sol_z = -0.92; // Galvanic Gold+Acid cave battery electrode!
-                air_voltage = 0.92;
-            } else if (max_adj_V > 0.03) {
-                next_sol_z = -clamp(max_adj_V, 0.0, 1.0);
-                air_voltage = -next_sol_z;
-            } else if (max_adj_T > 0.28) {
-                next_sol_z = clamp((max_adj_T - 0.20) * 0.92, 0.0, 0.80);
-            }
-        } else if (my_mat_id == 14u || my_mat_id == 15u) {
-            // Crystal (14) / Amethyst (15): Piezoelectric under load (>0.58) AND Seebeck TEG under Hot-vs-Cold delta_T (>0.36)!
-            let piezo_v = select(0.0, clamp((solid_stress - 0.55) * 1.85, 0.0, 1.0), solid_stress > 0.58);
-            let seebeck_dT = max(0.0, max_adj_T - select(0.20, min_adj_T, has_adj_T));
-            let teg_v = select(0.0, clamp((seebeck_dT - 0.34) * 1.72, 0.0, 1.0), has_adj_T && seebeck_dT > 0.36);
-            let crystal_v = max(piezo_v, teg_v);
-            if (crystal_v > 0.02) {
-                next_sol_z = -crystal_v;
-                air_voltage = crystal_v;
-            }
-        }
-
-        // Obsidian (16) + Miasma (519) emits Negative GI Darklight!
-        if (my_mat_id == 16u && touches_miasma) {
-            emit_darklight = true;
-        }
-
-        // Emergent Solid Transmutations:
-        // 1. Sealed-Chamber Fourier Flashpoint Auto-Ignition on Gunpowder (7) & C4 (12)
-        if ((my_mat_id == 7u || my_mat_id == 12u) && max_adj_T > 0.72) {
-            broken = true;
-            next_sol_z = 0.80;
-        }
-        // 2. Fulgurite Glass Fusion: Lightning / High Voltage fuses Sand (6) into Glass (9)!
-        if (my_mat_id == 6u && max_adj_V > 0.65) {
-            next_sol_id = 9.0;
-            broken = false;
-        }
-        // 3. High-Pressure Autoclave Synthesis: Stressed + Superheated Coal (4) crystallizes into Crystal (14)!
-        if (my_mat_id == 4u && solid_stress > 0.72 && max_adj_T > 0.70) {
-            next_sol_id = 14.0;
-            broken = false;
-        }
-
-        if (broken) {
-            solid_buffer[idx] = vec4<f32>(-abs(next_sol_id), -0.5, 0.0, 0.0);
-            field_out[idx] = vec4<f32>(0.0);
-        } else {
-            solid_buffer[idx] = vec4<f32>(next_sol_id, sol.y, next_sol_z, sol.w);
-            field_out[idx] = vec4<f32>(compressive, tensile, shear, my_w);
         }
     }
 
-    // --- Step 4: Direct 1m Radiant Source Bake (for 3D Radiance Cascades) + Smoothed Structural Stress (.a) ---
+    // --- Step 4: Near 1m Cellular Flood GI (6 Faces + 2 Rotating Diagonals, 1-Bounce Albedo, Darklight) + Stress (.a) ---
     let prev_entry = light_buffer[idx];
+    let sol_id_abs = round(abs(raw_sol.r));
+
+    // Fast Exit inside Deep Non-Luminescent Rock (<-1.45m -> ~2.1M voxels skip 6x light_buffer reads & 32-spell loops!)
+    if (raw_sol.g <= -1.45 && sol_id_abs > 0.5 && air_voltage <= 0.12 && law_flare <= 0.05 && !emit_darklight && !is_bh_within_u(world_p, u.bh_pos, 4.2, 3.5)) {
+        let s_tags_d = registry_data[clamp(u32(sol_id_abs), 0u, 255u) * 8u + 7u];
+        if ((s_tags_d & TAG_LUMINESCENT) == 0u) {
+            let next_stress_d = mix(prev_entry.a, solid_stress, 0.20);
+            let out_ld = vec4<f32>(0.0, 0.0, 0.0, next_stress_d);
+            if (any(abs(out_ld - prev_entry) > vec4<f32>(0.0005))) {
+                light_buffer[idx] = out_ld;
+            }
+            return;
+        }
+    }
+
+    // Fast Exit in Unlit Open Sky / Dark Cavern Air (>1.85m from rock -> ~1.5M voxels skip 8x Z-strided light_buffer GDDR5 reads via 1 L2 macro_gi tap!)
+    let prev_pk = max(abs(prev_entry.r), max(abs(prev_entry.g), abs(prev_entry.b)));
+    if (raw_sol.g > 1.85 && prev_pk < 0.001 && raw_liq.g <= 0.05 && raw_gas.g <= 0.05 && air_voltage <= 0.12 && law_flare <= 0.05 && !emit_darklight && !is_bh_within_u(world_p, u.bh_pos, 4.2, 3.5)) {
+        let m40 = ip / 4;
+        let mac_v = macro_gi[u32(m40.x) + u32(m40.y) * 40u + u32(m40.z) * 1600u];
+        if (max(abs(mac_v.r), max(abs(mac_v.g), abs(mac_v.b))) < 0.002) {
+            var dyn_emit = (u.match_info.y > 0.02 && u.flask_action.z > 0.5 && distance(world_p, u.cam_pos.xyz) < 3.0);
+            if (!dyn_emit && u.match_info.x > 0.5) {
+                for (var mi = 0u; mi < 8u; mi++) {
+                    let m = u.matches[mi];
+                    if (m.w > 0.01 && distance(world_p, m.xyz) < 2.5) { dyn_emit = true; break; }
+                }
+            }
+            if (!dyn_emit && u.critter_action.w > 0.5) {
+                var gmask = u32(round(u.critter_action.w));
+                while (gmask != 0u) {
+                    let ak = firstTrailingBit(gmask);
+                    gmask = gmask & (gmask - 1u);
+                    let cl = u.critter_lights[ak];
+                    if (abs(cl.w) > 0.5 && distance(world_p, cl.xyz) < 2.6) { dyn_emit = true; break; }
+                }
+            }
+            if (!dyn_emit && u.pad3 > 0.5) {
+                let scnt = min(u32(round(u.pad3)), 32u);
+                for (var si: u32 = 0u; si < scnt; si = si + 1u) {
+                    let sl = u.spell_lights[si];
+                    if (sl.w > 0.05 && distance(world_p, sl.xyz) <= clamp(sl.w, 1.2, 3.6) + 0.4) { dyn_emit = true; break; }
+                }
+            }
+            if (!dyn_emit) {
+                if (abs(prev_entry.a) > 0.0005) {
+                    light_buffer[idx] = vec4<f32>(0.0);
+                }
+                return;
+            }
+        }
+    }
+
+    let current_light = prev_entry.rgb;
     let prev_stress = prev_entry.a;
-    var direct_pos = vec3<f32>(0.0);
-    var direct_neg = vec3<f32>(0.0);
+    var next_pos_light = max(vec3<f32>(0.0), current_light * 0.88 - vec3<f32>(0.008));
+    var next_neg_light = min(vec3<f32>(0.0), current_light * 0.88 + vec3<f32>(0.008));
     var max_adj_solid_stress: f32 = 0.0;
 
-    // Dilate solid stress 1 voxel outward into adjacent surface-skin air so SDF zero-crossings don't dilute to 0
-    if (sol.y > 0.0 && raw_sol.g < 1.8) {
-        for (var i = 0u; i < 6u; i++) {
-            let nd = dirs6[i];
-            if (!step_in_window(ip, nd, win_min)) { continue; }
-            let np = (ip + nd + vec3<i32>(160)) % 160;
+    // 1. 6-Face Neighbor Flood (* 0.895 - 0.008 -> ~22m smooth near reach) + 1-voxel surface stress dilation
+    for (var i = 0u; i < 6u; i++) {
+        let nd = dirs6[i];
+        if (!step_in_window(ip, nd, win_min)) { continue; }
+        let np = (ip + nd + vec3<i32>(160)) % 160;
+        let n_idx = u32(np.x) + u32(np.y) * 160u + u32(np.z) * 25600u;
+        let neighbor_entry = light_buffer[n_idx];
+        let n_light = neighbor_entry.rgb;
+
+        next_pos_light = max(next_pos_light, max(vec3<f32>(0.0), n_light * 0.895 - vec3<f32>(0.008)));
+        next_neg_light = min(next_neg_light, min(vec3<f32>(0.0), n_light * 0.895 + vec3<f32>(0.008)));
+
+        if (sol.y > 0.0 && raw_sol.g < 1.8) {
             let n_sol_tex = textureLoad(solid_texture, np, 0);
             if (n_sol_tex.g <= 0.0 && abs(n_sol_tex.r) > 0.5) {
-                let n_idx = u32(np.x) + u32(np.y) * 160u + u32(np.z) * 25600u;
-                max_adj_solid_stress = max(max_adj_solid_stress, light_buffer[n_idx].a);
+                max_adj_solid_stress = max(max_adj_solid_stress, neighbor_entry.a);
             }
         }
     }
 
-    // Registry-driven TAG_LUMINESCENT emission across exposed cave solids, liquids, and gases (supports negative Darklight!)
-    let sol_id_abs = round(abs(raw_sol.r));
+    // 2. 2 Rotating Opposite Body-Diagonal Neighbors in Open Air (raw_sol.g > 0.75 skips all solid rock & prevents 1m corner leaks!)
+    if (raw_sol.g > 0.75) {
+        let diag_axes = array<vec3<i32>, 4>(
+            vec3<i32>(1, 1, 1),
+            vec3<i32>(1, 1, -1),
+            vec3<i32>(1, -1, 1),
+            vec3<i32>(-1, 1, 1)
+        );
+        let d_ax = diag_axes[u32(floor(u.time * 60.0)) & 3u];
+        for (var ds: i32 = -1; ds <= 1; ds = ds + 2) {
+            let dd = d_ax * ds;
+            if (!step_in_window(ip, dd, win_min)) { continue; }
+            let np_d = (ip + dd + vec3<i32>(160)) % 160;
+            let n_idx_d = u32(np_d.x) + u32(np_d.y) * 160u + u32(np_d.z) * 25600u;
+            let nl_d = light_buffer[n_idx_d].rgb;
+            next_pos_light = max(next_pos_light, max(vec3<f32>(0.0), nl_d * 0.825 - vec3<f32>(0.014)));
+            next_neg_light = min(next_neg_light, min(vec3<f32>(0.0), nl_d * 0.825 + vec3<f32>(0.014)));
+        }
+    }
+
+    // 3. Smoke / Murky-Fluid Optical Extinction on Propagated Light
+    var media_trans: f32 = 1.0;
+    if (gas_id_u > 0u && raw_gas.g > 0.06) {
+        let g_sig = select(0.10, 0.28, gas_id_u == 1u || gas_id_u == 4u);
+        media_trans = media_trans * clamp(1.0 - raw_gas.g * g_sig, 0.62, 1.0);
+    }
+    if ((liq_id_u == 2u || liq_id_u == 6u || liq_id_u == 12u) && raw_liq.g > 0.08) {
+        media_trans = media_trans * clamp(1.0 - raw_liq.g * 0.22, 0.72, 1.0);
+    }
+    next_pos_light = next_pos_light * media_trans;
+
+    // 4. Registry-driven TAG_LUMINESCENT emission + 1-Bounce Cave Albedo Color Bleeding + Sunlit Cave-Mouth Bounce
+    var is_lum_solid = false;
     if (raw_sol.g <= 0.0 && raw_sol.g > -1.6 && sol_id_abs > 0.5) {
         let s_base = clamp(u32(sol_id_abs), 0u, 255u) * 8u;
         let s_tags = registry_data[s_base + 7u];
+        let s_col = vec3<f32>(
+            bitcast<f32>(registry_data[s_base + 1u]),
+            bitcast<f32>(registry_data[s_base + 2u]),
+            bitcast<f32>(registry_data[s_base + 3u])
+        );
         if ((s_tags & TAG_LUMINESCENT) != 0u) {
-            let s_col = vec3<f32>(
-                bitcast<f32>(registry_data[s_base + 1u]),
-                bitcast<f32>(registry_data[s_base + 2u]),
-                bitcast<f32>(registry_data[s_base + 3u])
-            );
+            is_lum_solid = true;
             let s_str = bitcast<f32>(registry_data[s_base + 4u]);
             if (s_str >= 0.0) {
-                direct_pos = max(direct_pos, s_col * s_str);
+                next_pos_light = max(next_pos_light, s_col * s_str);
             } else {
-                direct_neg = min(direct_neg, s_col * s_str);
+                next_neg_light = min(next_neg_light, s_col * s_str);
+            }
+        } else if (raw_sol.g > -0.85) {
+            let s_alb = clamp(s_col, vec3<f32>(0.05), vec3<f32>(0.94));
+            next_pos_light = next_pos_light * mix(vec3<f32>(0.56), s_alb, 0.70);
+            let sun_up = clamp(u.sun_dir.y * 3.5, 0.0, 1.0);
+            if (sun_up > 0.04 && world_p.y > -14.0) {
+                let sun_d = normalize(u.sun_dir.xyz + vec3<f32>(0.0001));
+                let q_sun = vec3<f32>(lp) + sun_d * 10.0;
+                if (all(q_sun >= vec3<f32>(1.0)) && all(q_sun <= vec3<f32>(158.0))) {
+                    let ip_s = (win_min + vec3<i32>(q_sun)) % vec3<i32>(160);
+                    if (textureLoad(solid_texture, ip_s, 0).g > 5.5) {
+                        next_pos_light = max(next_pos_light, s_alb * vec3<f32>(1.0, 0.94, 0.82) * (sun_up * 0.46));
+                    }
+                }
             }
         }
     }
@@ -3420,9 +3759,9 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             let l_str = bitcast<f32>(registry_data[l_base + 4u]);
             let l_fill = clamp(raw_liq.g * 1.35, 0.25, 1.0);
             if (l_str >= 0.0) {
-                direct_pos = max(direct_pos, l_col * (l_str * l_fill));
+                next_pos_light = max(next_pos_light, l_col * (l_str * l_fill));
             } else {
-                direct_neg = min(direct_neg, l_col * (l_str * l_fill));
+                next_neg_light = min(next_neg_light, l_col * (l_str * l_fill));
             }
         }
     }
@@ -3439,31 +3778,30 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             let g_str = bitcast<f32>(registry_data[g_base + 4u]);
             let g_fill = clamp(raw_gas.g * 1.45, 0.20, 1.0);
             if (g_str >= 0.0) {
-                direct_pos = max(direct_pos, g_col * (g_str * g_fill));
+                next_pos_light = max(next_pos_light, g_col * (g_str * g_fill));
             } else {
-                direct_neg = min(direct_neg, g_col * (g_str * g_fill));
+                next_neg_light = min(next_neg_light, g_col * (g_str * g_fill));
             }
         }
     }
 
-    // Cave Lightning, Piezoelectric Discharge & Electrified Puddle Cyan-Violet Glow!
     let elec_glow = max(air_voltage, select(0.0, raw_liq.b, liq_id_u > 0u && raw_liq.g > 0.05));
     if (elec_glow > 0.12) {
+        is_lum_solid = true;
         let arc_flicker = 0.82 + 0.28 * sin(u.time * 37.0 + f32(idx % 97u));
-        direct_pos = max(direct_pos, vec3<f32>(0.38, 0.88, 2.75) * (elec_glow * arc_flicker));
+        next_pos_light = max(next_pos_light, vec3<f32>(0.38, 0.88, 2.75) * (elec_glow * arc_flicker));
     }
 
-    // Photomancer Solar Flare & Blinding Detonation GI Flash!
     if (law_flare > 0.05) {
-        direct_pos = max(direct_pos, vec3<f32>(3.4, 2.65, 1.55) * law_flare);
+        is_lum_solid = true;
+        next_pos_light = max(next_pos_light, vec3<f32>(3.4, 2.65, 1.55) * law_flare);
     }
 
-    // Negative GI (Darklight) sink emission!
     if (emit_darklight) {
-        direct_neg = min(direct_neg, vec3<f32>(-1.85, -1.65, -1.35));
+        is_lum_solid = true;
+        next_neg_light = min(next_neg_light, vec3<f32>(-1.85, -1.65, -1.35));
     }
 
-    // Held Luminescent Vessel (Crystal Sack, Lava/Ambrosia Flask, or Bottled Fire Bellows) acts as a live hand-lantern!
     if (u.match_info.y > 0.02 && u.flask_action.z > 0.5) {
         let f_mat = clamp(u32(round(u.flask_action.z)), 0u, 1023u);
         let f_base = f_mat * 8u;
@@ -3480,15 +3818,14 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 let f_str = bitcast<f32>(registry_data[f_base + 4u]);
                 let h_fall = clamp(1.0 - d_hand * 0.42, 0.25, 1.0);
                 if (f_str >= 0.0) {
-                    direct_pos = max(direct_pos, f_col * (f_str * (0.55 + 0.75 * u.match_info.y) * h_fall));
+                    next_pos_light = max(next_pos_light, f_col * (f_str * (0.55 + 0.75 * u.match_info.y) * h_fall));
                 } else {
-                    direct_neg = min(direct_neg, f_col * (f_str * (0.55 + 0.75 * u.match_info.y) * h_fall));
+                    next_neg_light = min(next_neg_light, f_col * (f_str * (0.55 + 0.75 * u.match_info.y) * h_fall));
                 }
             }
         }
     }
 
-    // Thrown Lit Matches act as warm flickering mobile cave torches as they bounce down shafts!
     if (u.match_info.x > 0.5) {
         for (var mi = 0u; mi < 8u; mi++) {
             let m = u.matches[mi];
@@ -3497,13 +3834,12 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 if (d_m < 1.95) {
                     let flicker = 0.88 + 0.14 * sin(u.time * 23.0 + f32(mi) * 2.1);
                     let fall = clamp(1.0 - d_m * 0.40, 0.28, 1.0);
-                    direct_pos = max(direct_pos, vec3<f32>(1.0, 0.56, 0.16) * (3.15 * clamp(m.w + 0.25, 0.35, 1.0) * flicker * fall));
+                    next_pos_light = max(next_pos_light, vec3<f32>(1.0, 0.56, 0.16) * (3.15 * clamp(m.w + 0.25, 0.35, 1.0) * flicker * fall));
                 }
             }
         }
     }
 
-    // Bioluminescent & Burning Ditto-Amoebas act as crawling 3D Global Illumination cave-lanterns!
     var glow_mask = u32(round(u.critter_action.w));
     while (glow_mask != 0u) {
         let ak = firstTrailingBit(glow_mask);
@@ -3516,15 +3852,14 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 let pulse = 0.90 + 0.10 * sin(u.time * 4.8 + f32(ak) * 1.7);
                 let fall = clamp(1.0 - d_c * 0.38, 0.25, 1.0);
                 if (cl.w >= 0.0) {
-                    direct_pos = max(direct_pos, cc.rgb * (1.25 * pulse * fall));
+                    next_pos_light = max(next_pos_light, cc.rgb * (1.25 * pulse * fall));
                 } else {
-                    direct_neg = min(direct_neg, -cc.rgb * (1.25 * pulse * fall));
+                    next_neg_light = min(next_neg_light, -cc.rgb * (1.25 * pulse * fall));
                 }
             }
         }
     }
 
-    // Spell Projectiles & Mancer Orbs
     let spell_cnt = min(u32(round(u.pad3)), 32u);
     for (var si: u32 = 0u; si < spell_cnt; si = si + 1u) {
         let sl = u.spell_lights[si];
@@ -3535,12 +3870,11 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             if (d_s <= krad) {
                 let fall = clamp(1.0 - d_s / (krad + 0.65), 0.20, 1.0);
                 let pulse = 0.92 + 0.08 * sin(u.time * 7.5 + f32(si) * 1.9);
-                direct_pos = max(direct_pos, sc.rgb * (1.20 * pulse * fall));
+                next_pos_light = max(next_pos_light, sc.rgb * (1.20 * pulse * fall));
             }
         }
     }
 
-    // Active Black Hole Accretion Disk & Supernova Shockwave Illumination!
     if (abs(u.bh_pos[0].w) > 0.02) {
         for (var bk: u32 = 0u; bk < 4u; bk = bk + 1u) {
             let bp = u.bh_pos[bk];
@@ -3549,16 +3883,22 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 let d_bh = length(world_p - bp.xyz);
                 let bc = u.bh_col[bk];
                 if (bc.w >= 0.0 && d_bh < rs_b * 3.8 + 2.5) {
-                    // Bright relativistic photon-ring / supernova shell around horizon, Darklight sink inside core!
                     if (d_bh < rs_b * 1.15 && bp.w > 0.0) {
-                        direct_neg = min(direct_neg, vec3<f32>(-2.2, -2.0, -1.8));
+                        is_lum_solid = true;
+                        next_neg_light = min(next_neg_light, vec3<f32>(-2.2, -2.0, -1.8));
                     } else {
+                        is_lum_solid = true;
                         let ring_w = clamp(1.0 - abs(d_bh - rs_b * 2.0) / max(rs_b * 2.2 + 1.5, 1.0), 0.0, 1.0);
-                        direct_pos = max(direct_pos, bc.rgb * (ring_w * 3.2));
+                        next_pos_light = max(next_pos_light, bc.rgb * (ring_w * 3.2));
                     }
                 }
             }
         }
+    }
+
+    var next_light = next_pos_light + next_neg_light;
+    if (!is_lum_solid && raw_sol.g <= -0.55 && sol_id_abs > 0.5) {
+        next_light = next_light * 0.03;
     }
 
     var next_stress: f32 = 0.0;
@@ -3568,11 +3908,10 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         next_stress = max_adj_solid_stress;
     }
 
-    let direct_emit = clamp(direct_pos + direct_neg, vec3<f32>(-8.0), vec3<f32>(16.0));
-    light_emit_half[idx] = vec2<u32>(
-        pack2x16float(direct_emit.xy),
-        pack2x16float(vec2<f32>(direct_emit.z, next_stress))
-    );
+    let out_l = vec4<f32>(clamp(next_light, vec3<f32>(-8.0), vec3<f32>(16.0)), next_stress);
+    if (any(abs(out_l - prev_entry) > vec4<f32>(0.0005))) {
+        light_buffer[idx] = out_l;
+    }
 }
 
 "))
@@ -3732,14 +4071,28 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let lp = (ip - win_min + vec3<i32>(160)) % 160;
 
     if (lp.x <= 1 || lp.x >= 158 || lp.y <= 1 || lp.y >= 158 || lp.z <= 1 || lp.z >= 158) {
-        vel_out[idx] = vec4<f32>(0.0);
+        let bv = textureLoad(vel_texture, ip, 0);
+        if (any(abs(bv) > vec4<f32>(0.0001))) {
+            vel_out[idx] = vec4<f32>(0.0);
+        }
         return;
     }
 
     let raw_sol = textureLoad(solid_texture, ip, 0);
+    let self_v  = textureLoad(vel_texture, ip, 0);
+    if (raw_sol.g * 0.5 < 0.008) {
+        let s_early = round(abs(raw_sol.r));
+        let can_det_sol = s_early > 2.5 && s_early != 6.0 && s_early != 18.0 && s_early != 255.0;
+        if (!can_det_sol) {
+            if (any(abs(self_v) > vec4<f32>(0.0001))) {
+                vel_out[idx] = vec4<f32>(0.0);
+            }
+            return;
+        }
+    }
+
     let raw_liq = textureLoad(liquid_texture, ip, 0);
     let raw_gas = textureLoad(gas_texture, ip, 0);
-    let self_v  = textureLoad(vel_texture, ip, 0);
     let world_p = get_world_pos(ip, u.cam_pos.xyz) + vec3<f32>(0.5);
 
     // 0. Unified GPU Chemical, Thermobaric Dust & Sympathetic Shockwave Detonation Detector!
@@ -3751,7 +4104,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
         if (raw_sol.g <= 0.0) {
             let s_abs = round(abs(raw_sol.r));
-            if (s_abs > 0.5 && s_abs != 1.0 && s_abs != 6.0 && s_abs != 255.0) {
+            if (s_abs > 0.5 && s_abs != 1.0 && s_abs != 2.0 && s_abs != 6.0 && s_abs != 18.0 && s_abs != 255.0) {
                 if ((get_mat_tags(s_abs, 0u) & TAG_EXPLOSIVE) != 0u) {
                     if (s_abs == 7.0) {
                         // Airborne Gunpowder (-7.0) triggers a high-brisance THERMOBARIC DUST EXPLOSION!
@@ -3841,7 +4194,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                     }
                     if (!is_sodium) {
                         let ng = textureLoad(gas_texture, nip, 0);
-                        if (ng.g > 0.12 && (get_mat_tags(abs(ng.r), 512u) & TAG_IGNITER) != 0u) { ignited = true; break; }
+                        if (ng.g > 0.12 && (get_mat_tags(abs(ng.r), 512u) & TAG_IGNITER) != 0u) { ignited = true; }
                         let ns = textureLoad(solid_texture, nip, 0);
                         if (ns.g <= 0.0 && abs(ns.r) > 1.5 && (get_mat_tags(abs(ns.r), 0u) & TAG_IGNITER) != 0u) { ignited = true; break; }
                     }
@@ -3859,7 +4212,9 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     }
 
     if (raw_sol.g * 0.5 < 0.008) {
-        vel_out[idx] = vec4<f32>(0.0);
+        if (any(abs(self_v) > vec4<f32>(0.0001))) {
+            vel_out[idx] = vec4<f32>(0.0);
+        }
         return;
     }
 
@@ -3868,12 +4223,16 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let self_tp = unpack_air_tp_v(self_f);
     let self_tg = unpack_air_tg_v(self_f);
     let time_scale = clamp(self_tg.x * 2.0, 0.05, 1.85);
+    let in_breeze_zone = (world_p.y > 20.0) && (raw_sol.g < 8.5 || raw_gas.g > 0.01 || distance(world_p, u.cam_pos.xyz) < 34.0);
 
-    // 1. Semi-Lagrangian backtrace in local window coordinates [1.5 .. 158.5], scaled by Chronomancer tau!
+    // 1. Semi-Lagrangian backtrace (skip 16-tap trilinear lookup when adv_base.xyz is calm!)
     let p_local = vec3<f32>(lp) + vec3<f32>(0.5);
     let adv_base = select(self_v, vec4<f32>(self_v.xyz, 3.6), self_v.w >= 4.3);
-    let back_lp = clamp(p_local - adv_base.xyz * (0.65 * time_scale), vec3<f32>(1.5), vec3<f32>(158.5));
-    var adv = sample_vel_trilinear(back_lp, win_min);
+    var adv = adv_base;
+    if (dot(adv_base.xyz, adv_base.xyz) > 0.000016) {
+        let back_lp = clamp(p_local - adv_base.xyz * (0.65 * time_scale), vec3<f32>(1.5), vec3<f32>(158.5));
+        adv = sample_vel_trilinear(back_lp, win_min);
+    }
     adv.w = min(adv.w, 3.6);
 
     // 2. 6-neighbor divergence & dynamic + ambient pressure-gradient projection (with blast pulse pass-through)
@@ -3884,12 +4243,18 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let ip_zm = (win_min + lp + vec3<i32>( 0, 0,-1)) % 160;
     let ip_zp = (win_min + lp + vec3<i32>( 0, 0, 1)) % 160;
 
-    let s_xm = is_solid_ip(ip_xm);
-    let s_xp = is_solid_ip(ip_xp);
-    let s_ym = is_solid_ip(ip_ym);
-    let s_yp = is_solid_ip(ip_yp);
-    let s_zm = is_solid_ip(ip_zm);
-    let s_zp = is_solid_ip(ip_zp);
+    let far_air = raw_sol.g > 2.35;
+    var s_xm = false; var s_xp = false;
+    var s_ym = false; var s_yp = false;
+    var s_zm = false; var s_zp = false;
+    if (!far_air) {
+        s_xm = is_solid_ip(ip_xm);
+        s_xp = is_solid_ip(ip_xp);
+        s_ym = is_solid_ip(ip_ym);
+        s_yp = is_solid_ip(ip_yp);
+        s_zm = is_solid_ip(ip_zm);
+        s_zp = is_solid_ip(ip_zp);
+    }
 
     let r_xm = textureLoad(vel_texture, ip_xm, 0);
     let r_xp = textureLoad(vel_texture, ip_xp, 0);
@@ -3898,6 +4263,36 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let r_zm = textureLoad(vel_texture, ip_zm, 0);
     let r_zp = textureLoad(vel_texture, ip_zp, 0);
 
+    // Calm-Air Equilibrium Exit (both subterranean caverns & high-altitude empty sky outside breeze zone!)
+    let bh_calm_v = !is_bh_within_u(world_p, u.bh_pos, 28.5, 12.5);
+    if (!in_breeze_zone && far_air && dot(abs(self_v), vec4<f32>(1.0)) < 0.0005 &&
+        abs(self_tp.x - 0.20) <= 0.06 && self_tp.y < 0.003 && abs(self_tg.y - 0.50) <= 0.14 &&
+        raw_gas.g <= 0.05 && raw_liq.g <= 0.04 && u.pad1 < 0.5 && bh_calm_v) {
+        let v_nbr_sum = dot(abs(r_xm) + abs(r_xp) + abs(r_ym) + abs(r_yp) + abs(r_zm) + abs(r_zp), vec4<f32>(1.0));
+        if (v_nbr_sum < 0.0005) {
+            var baro_active = false;
+            for (var mk: u32 = 0u; mk < 4u; mk = mk + 1u) {
+                if (u.mancer_pos[mk].w > 0.05 && abs(u.mancer_mat[mk].z) > 0.15) { baro_active = true; break; }
+            }
+            if (!baro_active) {
+                if (world_p.y > 24.0) {
+                    return;
+                }
+                let p_nbr_max = max(
+                    max(fract(max(0.0, field_in[u32(ip_xm.x) + u32(ip_xm.y) * 160u + u32(ip_xm.z) * 25600u].x)),
+                        fract(max(0.0, field_in[u32(ip_xp.x) + u32(ip_xp.y) * 160u + u32(ip_xp.z) * 25600u].x))),
+                    max(max(fract(max(0.0, field_in[u32(ip_ym.x) + u32(ip_ym.y) * 160u + u32(ip_ym.z) * 25600u].x)),
+                            fract(max(0.0, field_in[u32(ip_yp.x) + u32(ip_yp.y) * 160u + u32(ip_yp.z) * 25600u].x))),
+                        max(fract(max(0.0, field_in[u32(ip_zm.x) + u32(ip_zm.y) * 160u + u32(ip_zm.z) * 25600u].x)),
+                            fract(max(0.0, field_in[u32(ip_zp.x) + u32(ip_zp.y) * 160u + u32(ip_zp.z) * 25600u].x))))
+                );
+                if (p_nbr_max < 0.003) {
+                    return;
+                }
+            }
+        }
+    }
+
     let v_xm = select(r_xm, vec4<f32>(0.0, 0.0, 0.0, select(adv.w, r_xm.w, r_xm.w >= 4.3)), s_xm);
     let v_xp = select(r_xp, vec4<f32>(0.0, 0.0, 0.0, select(adv.w, r_xp.w, r_xp.w >= 4.3)), s_xp);
     let v_ym = select(r_ym, vec4<f32>(0.0, 0.0, 0.0, select(adv.w, r_ym.w, r_ym.w >= 4.3)), s_ym);
@@ -3905,13 +4300,16 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let v_zm = select(r_zm, vec4<f32>(0.0, 0.0, 0.0, select(adv.w, r_zm.w, r_zm.w >= 4.3)), s_zm);
     let v_zp = select(r_zp, vec4<f32>(0.0, 0.0, 0.0, select(adv.w, r_zp.w, r_zp.w >= 4.3)), s_zp);
 
-    let f_xm = select(unpack_air_tp_v(field_in[u32(ip_xm.x) + u32(ip_xm.y) * 160u + u32(ip_xm.z) * 25600u]).y, self_tp.y, s_xm);
-    let f_xp = select(unpack_air_tp_v(field_in[u32(ip_xp.x) + u32(ip_xp.y) * 160u + u32(ip_xp.z) * 25600u]).y, self_tp.y, s_xp);
-    let f_ym = select(unpack_air_tp_v(field_in[u32(ip_ym.x) + u32(ip_ym.y) * 160u + u32(ip_ym.z) * 25600u]).y, self_tp.y, s_ym);
-    let f_yp = select(unpack_air_tp_v(field_in[u32(ip_yp.x) + u32(ip_yp.y) * 160u + u32(ip_yp.z) * 25600u]).y, self_tp.y, s_yp);
-    let f_zm = select(unpack_air_tp_v(field_in[u32(ip_zm.x) + u32(ip_zm.y) * 160u + u32(ip_zm.z) * 25600u]).y, self_tp.y, s_zm);
-    let f_zp = select(unpack_air_tp_v(field_in[u32(ip_zp.x) + u32(ip_zp.y) * 160u + u32(ip_zp.z) * 25600u]).y, self_tp.y, s_zp);
-    let grad_field_P = vec3<f32>(f_xp - f_xm, f_yp - f_ym, f_zp - f_zm) * 0.5;
+    var grad_field_P = vec3<f32>(0.0);
+    if (!(far_air && abs(self_tp.x - 0.20) <= 0.04 && self_tp.y < 0.002 && u.pad1 < 0.5 && bh_calm_v)) {
+        let f_xm = select(unpack_air_tp_v(field_in[u32(ip_xm.x) + u32(ip_xm.y) * 160u + u32(ip_xm.z) * 25600u]).y, self_tp.y, s_xm);
+        let f_xp = select(unpack_air_tp_v(field_in[u32(ip_xp.x) + u32(ip_xp.y) * 160u + u32(ip_xp.z) * 25600u]).y, self_tp.y, s_xp);
+        let f_ym = select(unpack_air_tp_v(field_in[u32(ip_ym.x) + u32(ip_ym.y) * 160u + u32(ip_ym.z) * 25600u]).y, self_tp.y, s_ym);
+        let f_yp = select(unpack_air_tp_v(field_in[u32(ip_yp.x) + u32(ip_yp.y) * 160u + u32(ip_yp.z) * 25600u]).y, self_tp.y, s_yp);
+        let f_zm = select(unpack_air_tp_v(field_in[u32(ip_zm.x) + u32(ip_zm.y) * 160u + u32(ip_zm.z) * 25600u]).y, self_tp.y, s_zm);
+        let f_zp = select(unpack_air_tp_v(field_in[u32(ip_zp.x) + u32(ip_zp.y) * 160u + u32(ip_zp.z) * 25600u]).y, self_tp.y, s_zp);
+        grad_field_P = vec3<f32>(f_xp - f_xm, f_yp - f_ym, f_zp - f_zm) * 0.5;
+    }
 
     let div_v = ((v_xp.x - v_xm.x) + (v_yp.y - v_ym.y) + (v_zp.z - v_zm.z)) * 0.5;
     let avg_p = (min(v_xm.w, 3.8) + min(v_xp.w, 3.8) + min(v_ym.w, 3.8) + min(v_yp.w, 3.8) + min(v_zm.w, 3.8) + min(v_zp.w, 3.8)) / 6.0;
@@ -4103,7 +4501,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             let plume_amp = clamp(max((self_tp.x - 0.22) * 1.8, max(raw_gas.g * 0.85, (adv_spd - 0.75) * 0.45)), 0.0, 1.35);
             next_v += sample_curl_64(world_p * 1.45 - vec3<f32>(0.0, u.time * 1.80, 0.0)) * (0.24 * plume_amp * time_scale);
         }
-        if (world_p.y > 20.0 && raw_liq.g < 0.05) {
+        if (in_breeze_zone && raw_liq.g < 0.05) {
             let breeze_env = clamp((world_p.y - 20.0) / 16.0, 0.0, 1.0) * mix(0.35, 1.0, smoothstep(0.8, 3.5, raw_sol.g * 0.5));
             next_v += sample_curl_64(world_p * 0.55 + vec3<f32>(u.time * 0.65, 0.0, u.time * 0.38)) * (0.14 * breeze_env * time_scale);
         }
@@ -4169,7 +4567,10 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     next_p = clamp(next_p, -3.8, 3.8);
     if (abs(next_p) < 0.003) { next_p = 0.0; }
 
-    vel_out[idx] = vec4<f32>(next_v, next_p);
+    let out_vel = vec4<f32>(next_v, next_p);
+    if (any(abs(out_vel - self_v) > vec4<f32>(0.0005))) {
+        vel_out[idx] = out_vel;
+    }
 }
 "))
 
@@ -4628,9 +5029,9 @@ fn main(
 
 (def edt-media-seed-wgsl
   (String.append edt-common-wgsl "
-@group(0) @binding(0) var<storage, read>       solid_in:       array<vec4<f32>>;
-@group(0) @binding(1) var<storage, read>       liquid_in:      array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read>       gas_in:         array<vec4<f32>>;
+@group(0) @binding(0) var solid_texture:       texture_3d<f32>;
+@group(0) @binding(1) var liquid_texture:      texture_3d<f32>;
+@group(0) @binding(2) var gas_texture:         texture_3d<f32>;
 @group(0) @binding(3) var<storage, read_write> media_seed_out: array<vec2<f32>>;
 @group(0) @binding(4) var<uniform>             u:              Uniforms;
 
@@ -4639,42 +5040,57 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let b_idx = global_id.x;
     if (b_idx >= 262144u) { return; }
 
+    let dummy_ms = u.time + textureLoad(solid_texture, vec3<i32>(0), 0).x +
+                   textureLoad(liquid_texture, vec3<i32>(0), 0).x +
+                   textureLoad(gas_texture, vec3<i32>(0), 0).x;
+    if (dummy_ms < -999999.0) {
+        media_seed_out[b_idx] = vec2<f32>(0.0);
+        return;
+    }
+
     let bx = i32(b_idx % 64u);
     let by = i32((b_idx / 64u) % 64u);
     let bz = i32(b_idx / 4096u);
     let wm = get_win_min_u(u.cam_dir, u.cam_right, u.cam_up);
 
-    let ux0 = (bx * 160) / 64;
-    let ux1 = min(160, ((bx + 1) * 160 + 63) / 64);
-    let uy0 = (by * 160) / 64;
-    let uy1 = min(160, ((by + 1) * 160 + 63) / 64);
-    let uz0 = (bz * 160) / 64;
-    let uz1 = min(160, ((bz + 1) * 160 + 63) / 64);
+    let ux0 = (bx * 5 + 1) / 2;
+    let ux1 = ((bx + 1) * 5 + 1) / 2;
+    let uy0 = (by * 5 + 1) / 2;
+    let uy1 = ((by + 1) * 5 + 1) / 2;
+    let uz0 = (bz * 5 + 1) / 2;
+    let uz1 = ((bz + 1) * 5 + 1) / 2;
+
+    // 1-Tap Buried-Rock Brick Skip: if brick center SDF < -2.0m (> sqrt(3)*1.0m), entire 2.5m brick is solid rock!
+    let ip_c = (wm + vec3<i32>((ux0 + ux1) / 2, (uy0 + uy1) / 2, (uz0 + uz1) / 2)) % vec3<i32>(160);
+    if (textureLoad(solid_texture, ip_c, 0).g < -2.0) {
+        media_seed_out[b_idx] = vec2<f32>(EDT_INF, EDT_INF);
+        return;
+    }
 
     var has_ls = false;
     var has_gas = false;
 
     for (var uz = uz0; uz < uz1; uz = uz + 1) {
         if (has_ls && has_gas) { break; }
-        let wz = u32((wm.z + uz) % 160) * 25600u;
+        let wz = (wm.z + uz) % 160;
         for (var uy = uy0; uy < uy1; uy = uy + 1) {
             if (has_ls && has_gas) { break; }
-            let wyz = wz + u32((wm.y + uy) % 160) * 160u;
+            let wy = (wm.y + uy) % 160;
             for (var ux = ux0; ux < ux1; ux = ux + 1) {
-                let idx = wyz + u32((wm.x + ux) % 160);
+                let ip = vec3<i32>((wm.x + ux) % 160, wy, wz);
                 if (!has_ls) {
-                    let lv = liquid_in[idx];
-                    if (lv.y > 0.015) {
+                    let lv = textureLoad(liquid_texture, ip, 0);
+                    if (lv.g > 0.015) {
                         has_ls = true;
                     } else {
-                        let sv = solid_in[idx];
-                        if (sv.y > 0.0 && abs(sv.z) > 0.0020 && abs(sv.z) < 0.068 && abs(sv.x) < 0.01) {
+                        let sv = textureLoad(solid_texture, ip, 0);
+                        if (sv.g > 0.0 && abs(sv.b) > 0.0020 && abs(sv.b) < 0.068 && abs(sv.r) < 0.01) {
                             has_ls = true;
                         }
                     }
                 }
                 if (!has_gas) {
-                    if (gas_in[idx].y > 0.025) {
+                    if (textureLoad(gas_texture, ip, 0).g > 0.025) {
                         has_gas = true;
                     }
                 }
@@ -5077,11 +5493,13 @@ fn main(
 "))
 
 ;; =============================================================================
-;; Milestone C: 3D Octahedral Radiance Cascades (C2 10^3 -> C1 20^3 -> C0 40^3)
-;;              + Bilateral SDF Resolve (160^3) + World-Locked L1 SH Flux (64^3)
+;; Two-Scale Cellular Flood Cave GI (Polaris wave64 / L2-Resident):
+;;   - Near Scale (160^3, 1m): isotropic 6-face + 2-diagonal flood inside field-sim (0 extra dispatches)
+;;   - Macro Scale (40^3, 4m = 8x8x8 per 32m chunk, 1,000 workgroups, 1.0 MB in RX 580 2 MB L2):
+;;     2 flood steps/frame (~75m cavern reach at ~480 m/s) + bilateral SDF 160^3 f16 composite!
 ;; =============================================================================
 
-(def rc-common-wgsl
+(def macro-gi-common-wgsl
   (String.append wgsl-uniforms-struct "
 fn is_slot_unstreamed_u(ip: vec3<i32>, sp: vec4<f32>, wm: vec4<f32>) -> bool {
     if (sp.y < 0.5) { return false; }
@@ -5100,540 +5518,196 @@ fn is_slot_unstreamed_u(ip: vec3<i32>, sp: vec4<f32>, wm: vec4<f32>) -> bool {
     return ((u32(round(wf)) >> b_idx) & 1u) != 0u;
 }
 
-fn positive_mod_rc(n: i32, m: i32) -> i32 {
+fn positive_mod_mgi(n: i32, m: i32) -> i32 {
     let r = n % m;
     if (r < 0) { return r + m; }
     return r;
 }
 
-fn get_win_min_rc(u_cd: vec4<f32>, u_cr: vec4<f32>, u_cu: vec4<f32>) -> vec3<i32> {
+fn get_win_min_mgi(u_cd: vec4<f32>, u_cr: vec4<f32>, u_cu: vec4<f32>) -> vec3<i32> {
     let cx = i32(round(u_cd.w)) - 2;
     let cy = i32(round(u_cr.w)) - 2;
     let cz = i32(round(u_cu.w)) - 2;
     return vec3<i32>(
-        positive_mod_rc(cx, 5) * 32,
-        positive_mod_rc(cy, 5) * 32,
-        positive_mod_rc(cz, 5) * 32
+        positive_mod_mgi(cx, 5) * 32,
+        positive_mod_mgi(cy, 5) * 32,
+        positive_mod_mgi(cz, 5) * 32
     );
-}
-
-fn oct_decode_rc(uv01: vec2<f32>) -> vec3<f32> {
-    let f = uv01 * 2.0 - vec2<f32>(1.0);
-    var n = vec3<f32>(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
-    let t = max(-n.z, 0.0);
-    n.x = n.x + select(t, -t, n.x >= 0.0);
-    n.y = n.y + select(t, -t, n.y >= 0.0);
-    return normalize(n);
-}
-
-fn unpack_rgba16_rc(v: vec2<u32>) -> vec4<f32> {
-    let a = unpack2x16float(v.x);
-    let b = unpack2x16float(v.y);
-    return vec4<f32>(a.x, a.y, b.x, b.y);
-}
-
-fn pack_rgba16_rc(v: vec4<f32>) -> vec2<u32> {
-    let cv = clamp(v, vec4<f32>(-32.0), vec4<f32>(64.0));
-    return vec2<u32>(pack2x16float(cv.xy), pack2x16float(cv.zw));
 }
 "))
 
-;; Pass RC-1: Bake 80^3 (2.0m brick) Signed Emitter + 1-Bounce Albedo + Extinction Volume
-;; Writes rgba16f (vec2<u32>, 8 B/cell = 4.10 MB, 2x less SSBO BW & L2 pressure!) into emit_buf[0 .. 511999]
-;; Dispatch: 8,000 workgroups (@workgroup_size(64) = 512,000 bricks)
-(def rc-emit-80-wgsl
-  (String.append &rc-common-wgsl "
-@group(0) @binding(0) var<storage, read>       light_emit_half: array<vec2<u32>>;
-@group(0) @binding(1) var<storage, read>       prev_light_buf:  array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read_write> emit_buf:        array<vec2<u32>>;
-@group(0) @binding(3) var<uniform>             u:               Uniforms;
-@group(0) @binding(4) var<storage, read>       registry_data:   array<u32>;
-@group(0) @binding(5) var solid_texture:       texture_3d<f32>;
-@group(0) @binding(6) var liquid_texture:      texture_3d<f32>;
-@group(0) @binding(7) var gas_texture:         texture_3d<f32>;
+;; Pass MGI-1: 40^3 (4m Chunk-Aligned Toroidal) Macro Cellular Flood Step
+;; Dispatch: 1,000 workgroups (@workgroup_size(64) = 64,000 cells, 1.0 MB buffer fits in RX 580 L2!)
+;; Element [64000] stores vec4(cx, cy, cz, 1.0) to auto-zero newly wrapped 32m slabs on boundary shifts!
+(def macro-gi-step-wgsl
+  (String.append &macro-gi-common-wgsl "
+@group(0) @binding(0) var<storage, read>       macro_in:      array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> macro_out:     array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read>       light_buf:     array<vec4<f32>>;
+@group(0) @binding(3) var<uniform>             u:             Uniforms;
+@group(0) @binding(4) var solid_texture:       texture_3d<f32>;
+@group(0) @binding(5) var gas_texture:         texture_3d<f32>;
+
+fn chunk_in_prev_win(q: vec3<i32>, prev_c: vec4<f32>) -> bool {
+    if (prev_c.w < 0.5) { return false; }
+    let pc = vec3<i32>(i32(round(prev_c.x)), i32(round(prev_c.y)), i32(round(prev_c.z)));
+    return abs(q.x - pc.x) <= 2 && abs(q.y - pc.y) <= 2 && abs(q.z - pc.z) <= 2;
+}
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let idx80 = global_id.x;
-    if (idx80 >= 512000u) { return; }
+    let m_idx = global_id.x;
+    if (m_idx >= 64000u) { return; }
 
-    let bx = i32(idx80 % 80u);
-    let by = i32((idx80 / 80u) % 80u);
-    let bz = i32(idx80 / 6400u);
-    let wm = get_win_min_rc(u.cam_dir, u.cam_right, u.cam_up);
-    let win_world_y = (round(u.cam_right.w) - 2.0) * 32.0 + f32(by * 2 + 1);
-    let sun_d = normalize(u.sun_dir.xyz + vec3<f32>(0.0, 0.0001, 0.0));
-    let sun_up = clamp(u.sun_dir.y * 3.2, 0.0, 1.0);
+    let cx = i32(round(u.cam_dir.w));
+    let cy = i32(round(u.cam_right.w));
+    let cz = i32(round(u.cam_up.w));
+    if (m_idx == 0u) {
+        macro_out[64000u] = vec4<f32>(f32(cx), f32(cy), f32(cz), 1.0);
+    }
 
+    let mx = i32(m_idx % 40u);
+    let my = i32((m_idx / 40u) % 40u);
+    let mz = i32(m_idx / 1600u);
+    let ip40 = vec3<i32>(mx, my, mz);
+    let ip_base = ip40 * 4;
+
+    if (is_slot_unstreamed_u(ip_base, u.solid_params, u.win_mask)) {
+        macro_out[m_idx] = vec4<f32>(0.0, 0.0, 0.0, -4.0);
+        return;
+    }
+
+    let prev_c = macro_in[64000u];
+    let wm160 = get_win_min_mgi(u.cam_dir, u.cam_right, u.cam_up);
+    let wm40 = wm160 >> vec3<u32>(2u);
+    let lp40 = (ip40 - wm40 + vec3<i32>(40)) % vec3<i32>(40);
+    let off_c = vec3<i32>(cx - 2, cy - 2, cz - 2);
+    let my_q = off_c + (lp40 >> vec3<u32>(3u));
+
+    // 1. Stratified 2x2x2 Parity-Alternating Pool of 1m light_buf + Exact 3D Solid EDT Openness
+    let p_off = i32(u32(floor(u.time * 60.0)) & 1u);
     var sum_pos = vec3<f32>(0.0);
     var peak_pos = vec3<f32>(0.0);
     var sum_neg = vec3<f32>(0.0);
     var peak_neg = vec3<f32>(0.0);
-    var bounce_sum = vec3<f32>(0.0);
-    var bounce_cnt: f32 = 0.0;
-    var media_ext: f32 = 0.0;
+    var max_sdf: f32 = -16.0;
+    var air_taps: f32 = 0.0;
+    var gas_sum: f32 = 0.0;
 
     for (var dz: i32 = 0; dz < 2; dz = dz + 1) {
-        let uz = bz * 2 + dz;
-        let wz = (wm.z + uz) % 160;
+        let vz = ip_base.z + dz * 2 + p_off;
         for (var dy: i32 = 0; dy < 2; dy = dy + 1) {
-            let uy = by * 2 + dy;
-            let wy = (wm.y + uy) % 160;
+            let vy = ip_base.y + dy * 2 + p_off;
             for (var dx: i32 = 0; dx < 2; dx = dx + 1) {
-                let ux = bx * 2 + dx;
-                let wx = (wm.x + ux) % 160;
-                let ip = vec3<i32>(wx, wy, wz);
-                if (is_slot_unstreamed_u(ip, u.solid_params, u.win_mask)) {
-                    continue;
+                let vx = ip_base.x + dx * 2 + p_off;
+                let vip = vec3<i32>(vx, vy, vz);
+                let v_idx = u32(vx) + u32(vy) * 160u + u32(vz) * 25600u;
+                let lv = light_buf[v_idx].rgb;
+                let lp_v = max(vec3<f32>(0.0), lv);
+                let ln_v = min(vec3<f32>(0.0), lv);
+                sum_pos = sum_pos + lp_v;
+                peak_pos = max(peak_pos, lp_v);
+                sum_neg = sum_neg + ln_v;
+                peak_neg = min(peak_neg, ln_v);
+
+                let sd = textureLoad(solid_texture, vip, 0).g;
+                max_sdf = max(max_sdf, sd);
+                if (sd > -0.15) {
+                    air_taps = air_taps + 1.0;
                 }
-                let v_idx = u32(wx) + u32(wy) * 160u + u32(wz) * 25600u;
-                let de = unpack_rgba16_rc(light_emit_half[v_idx]).rgb;
-                let ep = max(vec3<f32>(0.0), de);
-                let en = min(vec3<f32>(0.0), de);
-                sum_pos = sum_pos + ep;
-                peak_pos = max(peak_pos, ep);
-                sum_neg = sum_neg + en;
-                peak_neg = min(peak_neg, en);
-
-                let sol_t = textureLoad(solid_texture, ip, 0);
-                let liq_t = textureLoad(liquid_texture, ip, 0);
-                let gas_t = textureLoad(gas_texture, ip, 0);
-
-                // Media optical extinction (smoke, dense gas, murky liquid)
-                if (gas_t.r > 0.5 && gas_t.g > 0.04) {
-                    let gid = u32(round(gas_t.r));
-                    let g_sigma = select(0.16, 0.52, gid == 1u || gid == 4u);
-                    media_ext = media_ext + gas_t.g * g_sigma;
-                }
-                if (liq_t.r > 0.5 && liq_t.g > 0.05) {
-                    let lid = u32(round(liq_t.r));
-                    let l_sigma = select(0.14, 0.45, lid == 2u || lid == 6u || lid == 12u);
-                    media_ext = media_ext + liq_t.g * l_sigma;
-                }
-
-                // 1-Bounce Cave Albedo Color Bleeding + Sunlit Cave-Mouth Indirect Bounce
-                let sid_abs = round(abs(sol_t.r));
-                if (sid_abs > 0.5 && sol_t.g <= 0.35 && sol_t.g > -1.35 && max(ep.r, max(ep.g, ep.b)) < 0.05 && min(en.r, min(en.g, en.b)) > -0.05) {
-                    let s_base = clamp(u32(sid_abs), 0u, 255u) * 8u;
-                    let alb = clamp(vec3<f32>(
-                        bitcast<f32>(registry_data[s_base + 1u]),
-                        bitcast<f32>(registry_data[s_base + 2u]),
-                        bitcast<f32>(registry_data[s_base + 3u])
-                    ), vec3<f32>(0.04), vec3<f32>(0.92));
-                    let prev_l = clamp(prev_light_buf[v_idx].rgb, vec3<f32>(-1.2), vec3<f32>(3.0));
-                    bounce_sum = bounce_sum + alb * prev_l * 0.25;
-                    bounce_cnt = bounce_cnt + 1.0;
-
-                    // Indirect bounce off sunlit cliff/shaft lips into cave mouths
-                    if (sun_up > 0.04 && win_world_y > -4.0 && dx == 0 && dy == 0 && dz == 0) {
-                        let q_sun = vec3<f32>(f32(ux), f32(uy), f32(uz)) + sun_d * 10.0;
-                        if (all(q_sun >= vec3<f32>(1.0)) && all(q_sun <= vec3<f32>(158.0))) {
-                            let ip_s = (wm + vec3<i32>(q_sun)) % vec3<i32>(160);
-                            if (textureLoad(solid_texture, ip_s, 0).g > 5.5) {
-                                bounce_sum = bounce_sum + alb * vec3<f32>(1.0, 0.94, 0.82) * (sun_up * 0.22);
-                            }
-                        }
-                    }
+                let gt = textureLoad(gas_texture, vip, 0);
+                if (gt.r > 0.5 && gt.g > 0.05) {
+                    gas_sum = gas_sum + gt.g;
                 }
             }
         }
     }
 
-    let pos_e = mix(sum_pos * 0.125, peak_pos, 0.64);
-    let neg_e = mix(sum_neg * 0.125, peak_neg, 0.64);
-    let ind_e = bounce_sum / max(bounce_cnt, 1.0);
-    let out_rgb = clamp(pos_e + neg_e + ind_e, vec3<f32>(-8.0), vec3<f32>(16.0));
-    emit_buf[idx80] = pack_rgba16_rc(vec4<f32>(out_rgb, clamp(media_ext * 0.125, 0.0, 3.5)));
-}
-"))
-
-;; Pass RC-1b: Pool 80^3 (2m) -> 20^3 (8m) Mip Volume at emit_buf[512000 .. 519999] (rgba16f vec2<u32>)
-;; Dispatch: 125 workgroups (@workgroup_size(64) = 8,000 bricks)
-(def rc-mip-20-wgsl "
-@group(0) @binding(0) var<storage, read_write> emit_buf: array<vec2<u32>>;
-
-fn unpack_rgba16_mip(v: vec2<u32>) -> vec4<f32> {
-    let a = unpack2x16float(v.x);
-    let b = unpack2x16float(v.y);
-    return vec4<f32>(a.x, a.y, b.x, b.y);
-}
-
-fn pack_rgba16_mip(v: vec4<f32>) -> vec2<u32> {
-    let cv = clamp(v, vec4<f32>(-32.0), vec4<f32>(64.0));
-    return vec2<u32>(pack2x16float(cv.xy), pack2x16float(cv.zw));
-}
-
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let idx20 = global_id.x;
-    if (idx20 >= 8000u) { return; }
-
-    let mx = (idx20 % 20u) * 4u;
-    let my = ((idx20 / 20u) % 20u) * 4u;
-    let mz = (idx20 / 400u) * 4u;
-
-    var sum_rgb = vec3<f32>(0.0);
-    var peak_p = vec3<f32>(0.0);
-    var peak_n = vec3<f32>(0.0);
-    var sum_ext: f32 = 0.0;
-
-    for (var dz: u32 = 0u; dz < 4u; dz = dz + 1u) {
-        let z_off = (mz + dz) * 6400u;
-        for (var dy: u32 = 0u; dy < 4u; dy = dy + 1u) {
-            let yz_off = z_off + (my + dy) * 80u + mx;
-            for (var dx: u32 = 0u; dx < 4u; dx = dx + 1u) {
-                let v = unpack_rgba16_mip(emit_buf[yz_off + dx]);
-                sum_rgb = sum_rgb + v.rgb;
-                peak_p = max(peak_p, max(vec3<f32>(0.0), v.rgb));
-                peak_n = min(peak_n, min(vec3<f32>(0.0), v.rgb));
-                sum_ext = sum_ext + v.w;
-            }
-        }
-    }
-
-    let avg_rgb = sum_rgb * (1.0 / 64.0);
-    let mip_rgb = avg_rgb * 1.25 + (peak_p + peak_n) * 0.065;
-    emit_buf[512000u + idx20] = pack_rgba16_mip(vec4<f32>(mip_rgb, sum_ext * (1.0 / 64.0)));
-}
-")
-
-(def rc-trace-helpers-wgsl
-  (String.append &rc-common-wgsl "
-@group(0) @binding(0) var<storage, read> emit_buf: array<vec2<u32>>;
-@group(0) @binding(1) var<uniform>       u:        Uniforms;
-@group(0) @binding(2) var solid_texture: texture_3d<f32>;
-@group(0) @binding(3) var voxel_sampler: sampler;
-
-fn sample_emit80_rc(q_win: vec3<f32>) -> vec4<f32> {
-    let gc = clamp(q_win * 0.5 - vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(79.0));
-    let i0 = min(vec3<u32>(floor(gc)), vec3<u32>(78u));
-    let f = clamp(gc - vec3<f32>(i0), vec3<f32>(0.0), vec3<f32>(1.0));
-    let base = i0.x + i0.y * 80u + i0.z * 6400u;
-    let c000 = unpack_rgba16_rc(emit_buf[base]);
-    let c100 = unpack_rgba16_rc(emit_buf[base + 1u]);
-    let c010 = unpack_rgba16_rc(emit_buf[base + 80u]);
-    let c110 = unpack_rgba16_rc(emit_buf[base + 81u]);
-    let c001 = unpack_rgba16_rc(emit_buf[base + 6400u]);
-    let c101 = unpack_rgba16_rc(emit_buf[base + 6401u]);
-    let c011 = unpack_rgba16_rc(emit_buf[base + 6480u]);
-    let c111 = unpack_rgba16_rc(emit_buf[base + 6481u]);
-    let c00 = mix(c000, c100, f.x);
-    let c10 = mix(c010, c110, f.x);
-    let c01 = mix(c001, c101, f.x);
-    let c11 = mix(c011, c111, f.x);
-    return mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
-}
-
-fn sample_emit20_rc(q_win: vec3<f32>) -> vec4<f32> {
-    let gc = clamp(q_win * 0.125 - vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(19.0));
-    let i0 = min(vec3<u32>(floor(gc)), vec3<u32>(18u));
-    let f = clamp(gc - vec3<f32>(i0), vec3<f32>(0.0), vec3<f32>(1.0));
-    let base = 512000u + i0.x + i0.y * 20u + i0.z * 400u;
-    let c000 = unpack_rgba16_rc(emit_buf[base]);
-    let c100 = unpack_rgba16_rc(emit_buf[base + 1u]);
-    let c010 = unpack_rgba16_rc(emit_buf[base + 20u]);
-    let c110 = unpack_rgba16_rc(emit_buf[base + 21u]);
-    let c001 = unpack_rgba16_rc(emit_buf[base + 400u]);
-    let c101 = unpack_rgba16_rc(emit_buf[base + 401u]);
-    let c011 = unpack_rgba16_rc(emit_buf[base + 420u]);
-    let c111 = unpack_rgba16_rc(emit_buf[base + 421u]);
-    let c00 = mix(c000, c100, f.x);
-    let c10 = mix(c010, c110, f.x);
-    let c01 = mix(c001, c101, f.x);
-    let c11 = mix(c011, c111, f.x);
-    return mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
-}
-
-fn sample_solid_edt_win(q_win: vec3<f32>, wm_f: vec3<f32>) -> f32 {
-    let w_p = fract((wm_f + q_win) * (1.0 / 160.0)) * 160.0;
-    let ip = vec3<i32>(clamp(w_p, vec3<f32>(0.0), vec3<f32>(159.0)));
-    if (is_slot_unstreamed_u(ip, u.solid_params, u.win_mask)) {
-        return 32.0;
-    }
-    let uvw = clamp(w_p * (1.0 / 160.0), vec3<f32>(0.003125), vec3<f32>(0.996875));
-    return textureSampleLevel(solid_texture, voxel_sampler, uvw, 0.0).g;
-}
-"))
-
-;; Pass RC-2: Cascade C2 (10^3 probes x 16x16 = 256 octahedral dirs = 256,000 intervals)
-;; Interval [19.2m, 96.0m] -> writes f16x4(L_rgb, beta) into voxel-half-buffer (2.05 MB)
-;; Dispatch: 4,000 workgroups (@workgroup_size(64))
-(def rc-cascade-2-wgsl
-  (String.append &rc-trace-helpers-wgsl "
-@group(0) @binding(4) var<storage, read_write> c2_out: array<vec2<u32>>;
-
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let gid = global_id.x;
-    if (gid >= 256000u) { return; }
-
-    let d_idx = gid % 256u;
-    let p_idx = gid / 256u;
-    let px = p_idx % 10u;
-    let py = (p_idx / 10u) % 10u;
-    let pz = p_idx / 100u;
-
-    let p_win = vec3<f32>(f32(px) * 16.0 + 8.0, f32(py) * 16.0 + 8.0, f32(pz) * 16.0 + 8.0);
-    let wm_f = vec3<f32>(get_win_min_rc(u.cam_dir, u.cam_right, u.cam_up));
-    let p_sdf = sample_solid_edt_win(p_win, wm_f);
-    if (p_sdf < -15.0) {
-        c2_out[gid] = vec2<u32>(0u, 0u);
+    // Solid rock barrier: completely sealed 4x4x4 rock blocks stop macro GI cold!
+    if (max_sdf <= -0.45) {
+        macro_out[m_idx] = vec4<f32>(0.0, 0.0, 0.0, max_sdf);
         return;
     }
 
-    let du = d_idx % 16u;
-    let dv = d_idx / 16u;
-    let dir = oct_decode_rc(vec2<f32>(f32(du) + 0.5, f32(dv) + 0.5) * (1.0 / 16.0));
+    let open = clamp((max_sdf + 0.45) * 0.48, 0.0, 1.0) * clamp(air_taps * 0.25 + 0.25, 0.0, 1.0);
+    let smoke_trans = clamp(1.0 - gas_sum * 0.035, 0.65, 1.0);
 
-    var L_acc = vec3<f32>(0.0);
-    var beta: f32 = 1.0;
-    var t: f32 = 19.2;
-    let t_end: f32 = 96.0;
+    let seed_pos = mix(sum_pos * 0.125, peak_pos, 0.52) * 0.62;
+    let seed_neg = mix(sum_neg * 0.125, peak_neg, 0.52) * 0.62;
 
-    for (var s: u32 = 0u; s < 10u; s = s + 1u) {
-        if (t >= t_end || beta < 0.015) { break; }
-        let q_win = p_win + dir * t;
-        if (any(q_win < vec3<f32>(1.0)) || any(q_win > vec3<f32>(159.0))) {
-            break;
-        }
-        let d_s = sample_solid_edt_win(q_win, wm_f);
-        let dt = min(t_end - t, clamp(max(d_s * 0.88, 1.8), 1.8, 14.0));
-        let em = sample_emit20_rc(q_win);
-        // Emission BEFORE rock occlusion so distant crystal/lava walls register cleanly!
-        let w_emit = clamp(dt * 0.16, 0.18, 1.35);
-        L_acc = L_acc + em.rgb * (beta * w_emit);
-        let tau_rock = smoothstep(-0.55, 0.35, d_s);
-        beta = beta * tau_rock * exp(-em.w * dt * 0.35);
-        t = t + dt;
+    var next_pos = seed_pos;
+    var next_neg = seed_neg;
+
+    if (chunk_in_prev_win(my_q, prev_c)) {
+        let self_prev = macro_in[m_idx].rgb;
+        next_pos = max(next_pos, max(vec3<f32>(0.0), self_prev * 0.90 - vec3<f32>(0.003)));
+        next_neg = min(next_neg, min(vec3<f32>(0.0), self_prev * 0.90 + vec3<f32>(0.003)));
     }
 
-    c2_out[gid] = pack_rgba16_rc(vec4<f32>(L_acc, beta));
+    // 2. 6-Face 4m Neighbor Flood (* 0.918 - 0.0035 -> ~72m cavern reach!)
+    let dirs6 = array<vec3<i32>, 6>(
+        vec3<i32>(1, 0, 0), vec3<i32>(-1, 0, 0),
+        vec3<i32>(0, 1, 0), vec3<i32>(0, -1, 0),
+        vec3<i32>(0, 0, 1), vec3<i32>(0, 0, -1)
+    );
+    for (var i: u32 = 0u; i < 6u; i = i + 1u) {
+        let nd = dirs6[i];
+        let nlp = lp40 + nd;
+        if (any(nlp < vec3<i32>(0)) || any(nlp >= vec3<i32>(40))) { continue; }
+        let nq = off_c + (nlp >> vec3<u32>(3u));
+        if (!chunk_in_prev_win(nq, prev_c)) { continue; }
+        let nip40 = (ip40 + nd + vec3<i32>(40)) % vec3<i32>(40);
+        if (is_slot_unstreamed_u(nip40 * 4, u.solid_params, u.win_mask)) { continue; }
+        let n_idx = u32(nip40.x) + u32(nip40.y) * 40u + u32(nip40.z) * 1600u;
+        let nv = macro_in[n_idx];
+        if (nv.w <= -0.45) { continue; }
+        let n_open = clamp((nv.w + 0.45) * 0.55, 0.0, 1.0);
+        let atten = 0.918 * open * n_open * smoke_trans;
+        next_pos = max(next_pos, max(vec3<f32>(0.0), nv.rgb * atten - vec3<f32>(0.0035)));
+        next_neg = min(next_neg, min(vec3<f32>(0.0), nv.rgb * atten + vec3<f32>(0.0035)));
+    }
+
+    // 3. 2 Rotating Body-Diagonal 4m Neighbors (eliminates octahedral boxiness in big caverns!)
+    if (max_sdf > 1.2) {
+        let diag_axes = array<vec3<i32>, 4>(
+            vec3<i32>(1, 1, 1),
+            vec3<i32>(1, 1, -1),
+            vec3<i32>(1, -1, 1),
+            vec3<i32>(-1, 1, 1)
+        );
+        let d_ax = diag_axes[(u32(floor(u.time * 60.0)) + 1u) & 3u];
+        for (var ds: i32 = -1; ds <= 1; ds = ds + 2) {
+            let dd = d_ax * ds;
+            let nlp = lp40 + dd;
+            if (any(nlp < vec3<i32>(0)) || any(nlp >= vec3<i32>(40))) { continue; }
+            let nq = off_c + (nlp >> vec3<u32>(3u));
+            if (!chunk_in_prev_win(nq, prev_c)) { continue; }
+            let nip40 = (ip40 + dd + vec3<i32>(40)) % vec3<i32>(40);
+            if (is_slot_unstreamed_u(nip40 * 4, u.solid_params, u.win_mask)) { continue; }
+            let n_idx = u32(nip40.x) + u32(nip40.y) * 40u + u32(nip40.z) * 1600u;
+            let nv = macro_in[n_idx];
+            if (nv.w <= 0.25) { continue; }
+            let atten_d = 0.858 * open * smoke_trans;
+            next_pos = max(next_pos, max(vec3<f32>(0.0), nv.rgb * atten_d - vec3<f32>(0.006)));
+            next_neg = min(next_neg, min(vec3<f32>(0.0), nv.rgb * atten_d + vec3<f32>(0.006)));
+        }
+    }
+
+    let out_rgb = clamp(next_pos + next_neg, vec3<f32>(-8.0), vec3<f32>(16.0));
+    macro_out[m_idx] = vec4<f32>(out_rgb, max_sdf);
 }
 "))
 
-;; Pass RC-3: Cascade C1 (20^3 probes x 8x8 = 64 octahedral dirs = 512,000 intervals)
-;; Interval [4.8m, 19.2m] + 2x2 angular x 8-probe trilinear merge of C2 -> liquid-half-buffer (4.10 MB)
-;; Dispatch: 8,000 workgroups (@workgroup_size(64))
-(def rc-cascade-1-wgsl
-  (String.append &rc-trace-helpers-wgsl "
-@group(0) @binding(4) var<storage, read>       c2_in:  array<vec2<u32>>;
-@group(0) @binding(5) var<storage, read_write> c1_out: array<vec2<u32>>;
-
-fn fetch_c2_cone(p2: vec3<u32>, du1: u32, dv1: u32) -> vec3<f32> {
-    let p_base = (p2.x + p2.y * 10u + p2.z * 100u) * 256u;
-    let u0 = du1 * 2u;
-    let v0 = dv1 * 2u;
-    let r00 = unpack_rgba16_rc(c2_in[p_base + u0 + v0 * 16u]).rgb;
-    let r10 = unpack_rgba16_rc(c2_in[p_base + (u0 + 1u) + v0 * 16u]).rgb;
-    let r01 = unpack_rgba16_rc(c2_in[p_base + u0 + (v0 + 1u) * 16u]).rgb;
-    let r11 = unpack_rgba16_rc(c2_in[p_base + (u0 + 1u) + (v0 + 1u) * 16u]).rgb;
-    return (r00 + r10 + r01 + r11) * 0.25;
-}
-
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let gid = global_id.x;
-    if (gid >= 512000u) { return; }
-
-    let d_idx = gid % 64u;
-    let p_idx = gid / 64u;
-    let px = p_idx % 20u;
-    let py = (p_idx / 20u) % 20u;
-    let pz = p_idx / 400u;
-
-    let p_win = vec3<f32>(f32(px) * 8.0 + 4.0, f32(py) * 8.0 + 4.0, f32(pz) * 8.0 + 4.0);
-    let wm_f = vec3<f32>(get_win_min_rc(u.cam_dir, u.cam_right, u.cam_up));
-    let p_sdf = sample_solid_edt_win(p_win, wm_f);
-    if (p_sdf < -8.2) {
-        c1_out[gid] = vec2<u32>(0u, 0u);
-        return;
-    }
-
-    let du = d_idx % 8u;
-    let dv = d_idx / 8u;
-    let dir = oct_decode_rc(vec2<f32>(f32(du) + 0.5, f32(dv) + 0.5) * (1.0 / 8.0));
-
-    var L_acc = vec3<f32>(0.0);
-    var beta: f32 = 1.0;
-    var t: f32 = 4.8;
-    let t_end: f32 = 19.2;
-
-    for (var s: u32 = 0u; s < 9u; s = s + 1u) {
-        if (t >= t_end || beta < 0.015) { break; }
-        let q_win = p_win + dir * t;
-        if (any(q_win < vec3<f32>(1.0)) || any(q_win > vec3<f32>(159.0))) {
-            beta = 0.0;
-            break;
-        }
-        let d_s = sample_solid_edt_win(q_win, wm_f);
-        let dt = min(t_end - t, clamp(max(d_s * 0.86, 1.25), 1.25, 3.6));
-        let em80 = sample_emit80_rc(q_win);
-        let em20 = sample_emit20_rc(q_win);
-        let mip_t = clamp((t - 6.0) * (1.0 / 12.0), 0.0, 1.0);
-        let em = mix(em80, em20, mip_t * 0.65);
-        let w_emit = clamp(dt * 0.34, 0.22, 1.15);
-        L_acc = L_acc + em.rgb * (beta * w_emit);
-        let tau_rock = smoothstep(-0.48, 0.28, d_s);
-        beta = beta * tau_rock * exp(-em.w * dt * 0.45);
-        t = t + dt;
-    }
-
-    // Merge far C2 cascade when ray segment stays open!
-    if (beta > 0.015) {
-        let gc2 = clamp((p_win - vec3<f32>(8.0)) * (1.0 / 16.0), vec3<f32>(0.0), vec3<f32>(9.0));
-        let i0 = min(vec3<u32>(floor(gc2)), vec3<u32>(8u));
-        let f = clamp(gc2 - vec3<f32>(i0), vec3<f32>(0.0), vec3<f32>(1.0));
-        let f000 = fetch_c2_cone(i0 + vec3<u32>(0u, 0u, 0u), du, dv);
-        let f100 = fetch_c2_cone(i0 + vec3<u32>(1u, 0u, 0u), du, dv);
-        let f010 = fetch_c2_cone(i0 + vec3<u32>(0u, 1u, 0u), du, dv);
-        let f110 = fetch_c2_cone(i0 + vec3<u32>(1u, 1u, 0u), du, dv);
-        let f001 = fetch_c2_cone(i0 + vec3<u32>(0u, 0u, 1u), du, dv);
-        let f101 = fetch_c2_cone(i0 + vec3<u32>(1u, 0u, 1u), du, dv);
-        let f011 = fetch_c2_cone(i0 + vec3<u32>(0u, 1u, 1u), du, dv);
-        let f111 = fetch_c2_cone(i0 + vec3<u32>(1u, 1u, 1u), du, dv);
-        let c00 = mix(f000, f100, f.x);
-        let c10 = mix(f010, f110, f.x);
-        let c01 = mix(f001, f101, f.x);
-        let c11 = mix(f011, f111, f.x);
-        let L_far = mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
-        L_acc = L_acc + beta * L_far;
-    }
-
-    c1_out[gid] = pack_rgba16_rc(vec4<f32>(L_acc, beta));
-}
-"))
-
-;; Pass RC-4: Cascade C0 (40^3 probes x 4x4 = 16 octahedral dirs = 1,024,000 intervals)
-;; Interval [0.75m, 4.8m] + C1 merge -> reduces 16 dirs in 1.5 KB LDS to 2 x vec4<f32> per probe:
-;;   c0_sh_out[p_idx * 2 + 0] = vec4(L0.rgb, probe_sdf)
-;;   c0_sh_out[p_idx * 2 + 1] = vec4(L1.xyz, aniso)
-;; Dispatch: 16,000 workgroups (@workgroup_size(16, 4, 1) = 4 probes/wg, 2.05 MB output in voxel-half-buffer)
-(def rc-cascade-0-wgsl
-  (String.append &rc-trace-helpers-wgsl "
-@group(0) @binding(4) var<storage, read>       c1_in:     array<vec2<u32>>;
-@group(0) @binding(5) var<storage, read_write> c0_sh_out: array<vec4<f32>>;
-
-var<workgroup> sh_L0: array<vec3<f32>, 64>;
-var<workgroup> sh_L1: array<vec3<f32>, 64>;
-var<workgroup> sh_ab: array<f32, 64>;
-
-fn fetch_c1_cone(p1: vec3<u32>, du0: u32, dv0: u32) -> vec3<f32> {
-    let p_base = (p1.x + p1.y * 20u + p1.z * 400u) * 64u;
-    let u0 = du0 * 2u;
-    let v0 = dv0 * 2u;
-    let r00 = unpack_rgba16_rc(c1_in[p_base + u0 + v0 * 8u]).rgb;
-    let r10 = unpack_rgba16_rc(c1_in[p_base + (u0 + 1u) + v0 * 8u]).rgb;
-    let r01 = unpack_rgba16_rc(c1_in[p_base + u0 + (v0 + 1u) * 8u]).rgb;
-    let r11 = unpack_rgba16_rc(c1_in[p_base + (u0 + 1u) + (v0 + 1u) * 8u]).rgb;
-    return (r00 + r10 + r01 + r11) * 0.25;
-}
-
-@compute @workgroup_size(16, 4, 1)
-fn main(
-    @builtin(workgroup_id)        wg_id:    vec3<u32>,
-    @builtin(local_invocation_id) local_id: vec3<u32>
-) {
-    let p_idx = wg_id.x * 4u + local_id.y;
-    let d_idx = local_id.x;
-    let flat_l = local_id.y * 16u + d_idx;
-
-    let px = p_idx % 40u;
-    let py = (p_idx / 40u) % 40u;
-    let pz = p_idx / 1600u;
-
-    let p_win = vec3<f32>(f32(px) * 4.0 + 2.0, f32(py) * 4.0 + 2.0, f32(pz) * 4.0 + 2.0);
-    let wm_f = vec3<f32>(get_win_min_rc(u.cam_dir, u.cam_right, u.cam_up));
-    let p_sdf = sample_solid_edt_win(p_win, wm_f);
-
-    let du = d_idx % 4u;
-    let dv = d_idx / 4u;
-    let dir = oct_decode_rc(vec2<f32>(f32(du) + 0.5, f32(dv) + 0.5) * 0.25);
-
-    var L_ray = vec3<f32>(0.0);
-    if (p_sdf >= -0.95 && p_idx < 64000u) {
-        // Slightly lift near-wall probes along ray so grazing wall probes gather room light cleanly
-        var beta: f32 = 1.0;
-        var t: f32 = 0.75;
-        let t_end: f32 = 4.80;
-
-        for (var s: u32 = 0u; s < 5u; s = s + 1u) {
-            if (t >= t_end || beta < 0.015) { break; }
-            let q_win = p_win + dir * t;
-            if (any(q_win < vec3<f32>(0.75)) || any(q_win > vec3<f32>(159.25))) {
-                beta = 0.0;
-                break;
-            }
-            let d_s = sample_solid_edt_win(q_win, wm_f);
-            let dt = min(t_end - t, clamp(max(d_s * 0.80, 0.85), 0.85, 1.35));
-            let em = sample_emit80_rc(q_win);
-            let w_emit = clamp(dt * 0.52, 0.30, 0.85);
-            L_ray = L_ray + em.rgb * (beta * w_emit);
-            let tau_rock = smoothstep(-0.42, 0.24, d_s);
-            beta = beta * tau_rock * exp(-em.w * dt * 0.55);
-            t = t + dt;
-        }
-
-        if (beta > 0.015) {
-            let gc1 = clamp((p_win - vec3<f32>(4.0)) * (1.0 / 8.0), vec3<f32>(0.0), vec3<f32>(19.0));
-            let i0 = min(vec3<u32>(floor(gc1)), vec3<u32>(18u));
-            let f = clamp(gc1 - vec3<f32>(i0), vec3<f32>(0.0), vec3<f32>(1.0));
-            let f000 = fetch_c1_cone(i0 + vec3<u32>(0u, 0u, 0u), du, dv);
-            let f100 = fetch_c1_cone(i0 + vec3<u32>(1u, 0u, 0u), du, dv);
-            let f010 = fetch_c1_cone(i0 + vec3<u32>(0u, 1u, 0u), du, dv);
-            let f110 = fetch_c1_cone(i0 + vec3<u32>(1u, 1u, 0u), du, dv);
-            let f001 = fetch_c1_cone(i0 + vec3<u32>(0u, 0u, 1u), du, dv);
-            let f101 = fetch_c1_cone(i0 + vec3<u32>(1u, 0u, 1u), du, dv);
-            let f011 = fetch_c1_cone(i0 + vec3<u32>(0u, 1u, 1u), du, dv);
-            let f111 = fetch_c1_cone(i0 + vec3<u32>(1u, 1u, 1u), du, dv);
-            let c00 = mix(f000, f100, f.x);
-            let c10 = mix(f010, f110, f.x);
-            let c01 = mix(f001, f101, f.x);
-            let c11 = mix(f011, f111, f.x);
-            let L_far = mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
-            L_ray = L_ray + beta * L_far;
-        }
-    }
-
-    let lum_pos = dot(max(vec3<f32>(0.0), L_ray), vec3<f32>(0.299, 0.587, 0.114));
-    let lum_neg = dot(max(vec3<f32>(0.0), -L_ray), vec3<f32>(0.299, 0.587, 0.114));
-    sh_L0[flat_l] = L_ray;
-    sh_L1[flat_l] = dir * (lum_pos - lum_neg);
-    sh_ab[flat_l] = lum_pos + lum_neg;
-    workgroupBarrier();
-
-    if (d_idx < 4u) {
-        let b = local_id.y * 16u + d_idx;
-        sh_L0[b] = sh_L0[b] + sh_L0[b + 4u] + sh_L0[b + 8u] + sh_L0[b + 12u];
-        sh_L1[b] = sh_L1[b] + sh_L1[b + 4u] + sh_L1[b + 8u] + sh_L1[b + 12u];
-        sh_ab[b] = sh_ab[b] + sh_ab[b + 4u] + sh_ab[b + 8u] + sh_ab[b + 12u];
-    }
-    workgroupBarrier();
-
-    if (d_idx == 0u && p_idx < 64000u) {
-        let b0 = local_id.y * 16u;
-        let sum_L0 = (sh_L0[b0] + sh_L0[b0 + 1u] + sh_L0[b0 + 2u] + sh_L0[b0 + 3u]) * (2.65 / 16.0);
-        let sum_L1 = (sh_L1[b0] + sh_L1[b0 + 1u] + sh_L1[b0 + 2u] + sh_L1[b0 + 3u]) * (2.65 / 16.0);
-        let sum_ab = (sh_ab[b0] + sh_ab[b0 + 1u] + sh_ab[b0 + 2u] + sh_ab[b0 + 3u]) * (2.65 / 16.0);
-        let aniso = clamp(length(sum_L1) / max(sum_ab, 0.002), 0.0, 1.0);
-        c0_sh_out[p_idx * 2u]      = vec4<f32>(sum_L0, p_sdf);
-        c0_sh_out[p_idx * 2u + 1u] = vec4<f32>(sum_L1, aniso);
-    }
-}
-"))
-
-;; Pass RC-5: Full-Res 160^3 SDF-Bilateral Cascade Resolve + 1m Contact Gather + f16 Pack
-;; Reads light_emit_half (`light-half-buffer`, read-only!), C0 (`voxel-half-buffer`), emit_80 (`gas-half-buffer`),
-;; updates light_buffer[idx] (`light-gpu-buffer`) AND writes packed f16x4 into light_tex_half (`liquid-half-buffer`)!
-;; Dispatch: 64,000 workgroups (@workgroup_size(64) = 4,096,000 voxels)
-(def rc-resolve-160-wgsl
-  (String.append &rc-common-wgsl "
-@group(0) @binding(0) var<storage, read>       light_emit_half: array<vec2<u32>>;
-@group(0) @binding(1) var<storage, read>       c0_sh_in:        array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read>       emit_buf:        array<vec2<u32>>;
-@group(0) @binding(3) var<storage, read_write> light_buffer:    array<vec4<f32>>;
-@group(0) @binding(4) var<storage, read_write> light_tex_half:  array<vec2<u32>>;
-@group(0) @binding(5) var<uniform>             u:               Uniforms;
-@group(0) @binding(6) var solid_texture:       texture_3d<f32>;
+;; Pass MGI-2: Full-Res 160^3 Bilateral Near + Macro GI Composite & rgba16f Pack
+;; Deep solid rock (>1.15m interior) early-exits immediately with 0 macro fetches!
+;; Dispatch: 64,000 workgroups (@workgroup_size(64) = 4,096,000 voxels, 100% X-coalesced!)
+(def pack-light-macro-wgsl
+  (String.append &macro-gi-common-wgsl "
+@group(0) @binding(0) var<storage, read>       light_buf:      array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read>       macro_gi:       array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> light_half_out: array<vec2<u32>>;
+@group(0) @binding(3) var<uniform>             u:              Uniforms;
+@group(0) @binding(4) var solid_texture:       texture_3d<f32>;
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
@@ -5646,196 +5720,62 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let ip = vec3<i32>(x, y, z);
 
     if (is_slot_unstreamed_u(ip, u.solid_params, u.win_mask)) {
-        light_buffer[idx] = vec4<f32>(0.0);
-        light_tex_half[idx] = vec2<u32>(0u, 0u);
+        light_half_out[idx] = vec2<u32>(0u, 0u);
         return;
     }
 
-    let self_pack = unpack_rgba16_rc(light_emit_half[idx]);
-    let self_emit = self_pack.rgb;
-    let next_stress = self_pack.w;
+    let near_v = light_buf[idx];
+    let sol_sdf = textureLoad(solid_texture, ip, 0).g;
+    let near_peak = max(abs(near_v.r), max(abs(near_v.g), abs(near_v.b)));
 
-    let sol_t = textureLoad(solid_texture, ip, 0);
-    let d_sol = sol_t.g;
-    let sid_abs = round(abs(sol_t.r));
-    let is_self_lum = max(abs(self_emit.r), max(abs(self_emit.g), abs(self_emit.b))) > 0.02;
-
-    // Deep non-emissive interior rock skips cascade gather cleanly
-    if (!is_self_lum && d_sol <= -1.25 && sid_abs > 0.5) {
-        let out_rock = vec4<f32>(0.0, 0.0, 0.0, next_stress);
-        light_buffer[idx] = out_rock;
-        light_tex_half[idx] = pack_rgba16_rc(out_rock);
+    // Fast early-exit inside deep non-luminescent cave rock (~60% of volume -> 0 macro taps!)
+    if (sol_sdf <= -1.15 && near_peak < 0.01) {
+        let p2 = pack2x16float(vec2<f32>(0.0, near_v.w));
+        light_half_out[idx] = vec2<u32>(0u, p2);
         return;
     }
 
-    let wm = get_win_min_rc(u.cam_dir, u.cam_right, u.cam_up);
-    let lp = (ip - wm + vec3<i32>(160)) % vec3<i32>(160);
-    let p_win = vec3<f32>(lp) + vec3<f32>(0.5);
+    let wm160 = get_win_min_mgi(u.cam_dir, u.cam_right, u.cam_up);
+    let wm40 = wm160 >> vec3<u32>(2u);
+    let lp160 = (ip - wm160 + vec3<i32>(160)) % vec3<i32>(160);
+    let mf = clamp((vec3<f32>(lp160) + vec3<f32>(0.5)) * 0.25 - vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(39.0));
+    let m0 = min(vec3<i32>(floor(mf)), vec3<i32>(38));
+    let f = clamp(mf - vec3<f32>(m0), vec3<f32>(0.0), vec3<f32>(1.0));
 
-    // 1. Exact 1.0m Self + 6-Neighbor Micro-Contact Kernel (preserves crisp sub-2m torch/crystal lip glow)
-    var local_pos = max(vec3<f32>(0.0), self_emit);
-    var local_neg = min(vec3<f32>(0.0), self_emit);
-    var grad_sdf = vec3<f32>(0.0);
-
-    let dirs6 = array<vec3<i32>, 6>(
-        vec3<i32>(1, 0, 0), vec3<i32>(-1, 0, 0),
-        vec3<i32>(0, 1, 0), vec3<i32>(0, -1, 0),
-        vec3<i32>(0, 0, 1), vec3<i32>(0, 0, -1)
-    );
-    for (var k: u32 = 0u; k < 6u; k = k + 1u) {
-        let nd = dirs6[k];
-        let nlp = lp + nd;
-        if (any(nlp < vec3<i32>(0)) || any(nlp >= vec3<i32>(160))) { continue; }
-        let nip = (ip + nd + vec3<i32>(160)) % vec3<i32>(160);
-        if (is_slot_unstreamed_u(nip, u.solid_params, u.win_mask)) { continue; }
-        let n_sol_g = textureLoad(solid_texture, nip, 0).g;
-        grad_sdf = grad_sdf + vec3<f32>(nd) * (n_sol_g - d_sol);
-        let n_idx = u32(nip.x) + u32(nip.y) * 160u + u32(nip.z) * 25600u;
-        let ne = unpack_rgba16_rc(light_emit_half[n_idx]).rgb;
-        local_pos = max(local_pos, max(vec3<f32>(0.0), ne) * 0.68);
-        local_neg = min(local_neg, min(vec3<f32>(0.0), ne) * 0.68);
-    }
-
-    // 2. SDF-Normal-Biased Bilateral Trilinear Interpolation of 40^3 C0 Cascade (zero 1m wall leaks!)
-    let glen = length(grad_sdf);
-    let n_out = select(vec3<f32>(0.0), grad_sdf / max(glen, 0.001), glen > 0.02);
-    let sample_win = clamp(p_win + n_out * clamp(1.15 - d_sol, 0.0, 1.45), vec3<f32>(2.0), vec3<f32>(158.0));
-    let gc0 = clamp((sample_win - vec3<f32>(2.0)) * 0.25, vec3<f32>(0.0), vec3<f32>(39.0));
-    let i0 = min(vec3<u32>(floor(gc0)), vec3<u32>(38u));
-    let f = clamp(gc0 - vec3<f32>(i0), vec3<f32>(0.0), vec3<f32>(1.0));
-
-    var rc_sum = vec3<f32>(0.0);
+    var mac_sum = vec3<f32>(0.0);
     var w_sum: f32 = 0.0;
-    for (var cz: u32 = 0u; cz < 2u; cz = cz + 1u) {
-        let wz = select(1.0 - f.z, f.z, cz == 1u);
-        for (var cy: u32 = 0u; cy < 2u; cy = cy + 1u) {
-            let wy = select(1.0 - f.y, f.y, cy == 1u);
-            for (var cx: u32 = 0u; cx < 2u; cx = cx + 1u) {
-                let wx = select(1.0 - f.x, f.x, cx == 1u);
-                let p_c0 = (i0.x + cx) + (i0.y + cy) * 40u + (i0.z + cz) * 1600u;
-                let sh0 = c0_sh_in[p_c0 * 2u];
-                let w_sdf = smoothstep(-0.85, 0.35, sh0.w);
+    for (var cz: i32 = 0; cz < 2; cz = cz + 1) {
+        let wz = select(1.0 - f.z, f.z, cz == 1);
+        let mz = (wm40.z + m0.z + cz) % 40;
+        for (var cy: i32 = 0; cy < 2; cy = cy + 1) {
+            let wy = select(1.0 - f.y, f.y, cy == 1);
+            let my = (wm40.y + m0.y + cy) % 40;
+            for (var cx: i32 = 0; cx < 2; cx = cx + 1) {
+                let wx = select(1.0 - f.x, f.x, cx == 1);
+                let mx = (wm40.x + m0.x + cx) % 40;
+                let mc = macro_gi[u32(mx) + u32(my) * 40u + u32(mz) * 1600u];
+                let w_sdf = smoothstep(-0.65, 0.45, mc.w);
                 let wt = wx * wy * wz * (0.002 + w_sdf);
-                rc_sum = rc_sum + sh0.rgb * wt;
+                mac_sum = mac_sum + mc.rgb * wt;
                 w_sum = w_sum + wt;
             }
         }
     }
 
-    var rc_rgb = rc_sum / max(w_sum, 0.0001);
-    // Pocket-cave fallback when all 8 4m C0 corners lie deep inside solid rock
-    if (w_sum < 0.02) {
-        let eb_idx = clamp(u32(sample_win.x * 0.5), 0u, 79u)
-                   + clamp(u32(sample_win.y * 0.5), 0u, 79u) * 80u
-                   + clamp(u32(sample_win.z * 0.5), 0u, 79u) * 6400u;
-        rc_rgb = mix(unpack_rgba16_rc(emit_buf[eb_idx]).rgb * 0.65, rc_rgb, clamp(w_sum * 50.0, 0.0, 1.0));
-    }
+    let mac_rgb = select(vec3<f32>(0.0), mac_sum / w_sum, w_sum > 0.015);
+    let wall_gate = smoothstep(-0.42, 0.95, sol_sdf);
+    let mac_pos = max(vec3<f32>(0.0), mac_rgb) * wall_gate;
+    let mac_neg = min(vec3<f32>(0.0), mac_rgb) * wall_gate;
 
-    let rc_pos = max(vec3<f32>(0.0), rc_rgb);
-    let rc_neg = min(vec3<f32>(0.0), rc_rgb);
-    var target_light = max(local_pos, rc_pos + local_pos * 0.32) + min(local_neg, rc_neg + local_neg * 0.32);
-    if (!is_self_lum && d_sol <= -0.55 && sid_abs > 0.5) {
-        target_light = target_light * 0.12;
-    }
+    let near_pos = max(vec3<f32>(0.0), near_v.rgb);
+    let near_neg = min(vec3<f32>(0.0), near_v.rgb);
+    let out_pos = max(near_pos, mac_pos) + min(near_pos, mac_pos) * 0.22;
+    let out_neg = min(near_neg, mac_neg);
+    let out_rgb = clamp(out_pos + out_neg, vec3<f32>(-8.0), vec3<f32>(16.0));
 
-    // Adaptive world-locked temporal EMA: buttery smooth on calm flicker, rapid response on blasts/flashes!
-    let prev_rgb = light_buffer[idx].rgb;
-    let delta_l = length(target_light - prev_rgb);
-    let alpha_t = clamp(0.32 + delta_l * 0.38, 0.32, 0.92);
-    let resolved_rgb = clamp(mix(prev_rgb, target_light, alpha_t), vec3<f32>(-8.0), vec3<f32>(16.0));
-
-    let out_val = vec4<f32>(resolved_rgb, next_stress);
-    light_buffer[idx] = out_val;
-    light_tex_half[idx] = pack_rgba16_rc(out_val);
-}
-"))
-
-;; Pass RC-6: World-Locked 64^3 (2.5m pitch = 160m / 64 exact!) L1 Spherical Harmonics Flux Pack
-;; Combines bilateral C0 L1 flux + local <2.5m emit_80 gradient so cave stalactites, wet stone,
-;; crystals, gold, monoliths, liquid meniscuses & pool caustics catch true 3D directional light!
-;; Dispatch: 4,096 workgroups (@workgroup_size(64) = 262,144 texels, 512 B/row WebGPU aligned!)
-(def rc-pack-sh1-64-wgsl
-  (String.append &rc-common-wgsl "
-@group(0) @binding(0) var<storage, read>       c0_sh_in:     array<vec4<f32>>;
-@group(0) @binding(1) var<storage, read>       emit_buf:     array<vec2<u32>>;
-@group(0) @binding(2) var<storage, read_write> sh1_state:    array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read_write> sh1_half_out: array<vec2<u32>>;
-@group(0) @binding(4) var<uniform>             u:            Uniforms;
-
-fn emit80_signed_lum(p_win: vec3<f32>) -> f32 {
-    let bi = clamp(vec3<i32>(floor(p_win * 0.5)), vec3<i32>(0), vec3<i32>(79));
-    let v = unpack_rgba16_rc(emit_buf[u32(bi.x) + u32(bi.y) * 80u + u32(bi.z) * 6400u]).rgb;
-    let lp = dot(max(vec3<f32>(0.0), v), vec3<f32>(0.299, 0.587, 0.114));
-    let ln = dot(max(vec3<f32>(0.0), -v), vec3<f32>(0.299, 0.587, 0.114));
-    return lp - ln;
-}
-
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let b_idx = global_id.x;
-    if (b_idx >= 262144u) { return; }
-
-    // b = (bx, by, bz) in [0..63]^3 is world-toroidal: wrapped_p = (b + 0.5) * 2.5 in [0..160)^3!
-    let bx = f32(b_idx % 64u);
-    let by = f32((b_idx / 64u) % 64u);
-    let bz = f32(b_idx / 4096u);
-    let wrapped_p = vec3<f32>(bx + 0.5, by + 0.5, bz + 0.5) * 2.5;
-    let ip_approx = vec3<i32>(clamp(wrapped_p, vec3<f32>(0.0), vec3<f32>(159.0)));
-    if (is_slot_unstreamed_u(ip_approx, u.solid_params, u.win_mask)) {
-        sh1_state[b_idx] = vec4<f32>(0.0);
-        sh1_half_out[b_idx] = vec2<u32>(0u, 0u);
-        return;
-    }
-
-    let wm_f = vec3<f32>(get_win_min_rc(u.cam_dir, u.cam_right, u.cam_up));
-    let p_win = fract((wrapped_p - wm_f + vec3<f32>(160.0)) * (1.0 / 160.0)) * 160.0;
-
-    let gc0 = clamp((p_win - vec3<f32>(2.0)) * 0.25, vec3<f32>(0.0), vec3<f32>(39.0));
-    let i0 = min(vec3<u32>(floor(gc0)), vec3<u32>(38u));
-    let f = clamp(gc0 - vec3<f32>(i0), vec3<f32>(0.0), vec3<f32>(1.0));
-
-    var l1_sum = vec3<f32>(0.0);
-    var aniso_sum: f32 = 0.0;
-    var w_sum: f32 = 0.0;
-    for (var cz: u32 = 0u; cz < 2u; cz = cz + 1u) {
-        let wz = select(1.0 - f.z, f.z, cz == 1u);
-        for (var cy: u32 = 0u; cy < 2u; cy = cy + 1u) {
-            let wy = select(1.0 - f.y, f.y, cy == 1u);
-            for (var cx: u32 = 0u; cx < 2u; cx = cx + 1u) {
-                let wx = select(1.0 - f.x, f.x, cx == 1u);
-                let p_c0 = (i0.x + cx) + (i0.y + cy) * 40u + (i0.z + cz) * 1600u;
-                let sh0 = c0_sh_in[p_c0 * 2u];
-                let sh1 = c0_sh_in[p_c0 * 2u + 1u];
-                let w_sdf = smoothstep(-0.85, 0.35, sh0.w);
-                let wt = wx * wy * wz * (0.005 + w_sdf);
-                l1_sum = l1_sum + sh1.xyz * wt;
-                aniso_sum = aniso_sum + sh1.w * wt;
-                w_sum = w_sum + wt;
-            }
-        }
-    }
-
-    var l1_vec = l1_sum / max(w_sum, 0.0001);
-    var aniso = aniso_sum / max(w_sum, 0.0001);
-
-    // Add local 2.0m emitter gradient so close torches/matches/crystals (< 3m) give crisp directional glints!
-    if (all(p_win > vec3<f32>(2.6)) && all(p_win < vec3<f32>(157.4))) {
-        let gx = emit80_signed_lum(p_win + vec3<f32>(2.2, 0.0, 0.0)) - emit80_signed_lum(p_win - vec3<f32>(2.2, 0.0, 0.0));
-        let gy = emit80_signed_lum(p_win + vec3<f32>(0.0, 2.2, 0.0)) - emit80_signed_lum(p_win - vec3<f32>(0.0, 2.2, 0.0));
-        let gz = emit80_signed_lum(p_win + vec3<f32>(0.0, 0.0, 2.2)) - emit80_signed_lum(p_win - vec3<f32>(0.0, 0.0, 2.2));
-        let loc_g = vec3<f32>(gx, gy, gz) * 0.55;
-        l1_vec = l1_vec + loc_g;
-        aniso = clamp(max(aniso, length(loc_g) * 0.65), 0.0, 1.0);
-    }
-
-    let target_sh1 = vec4<f32>(l1_vec, clamp(aniso, 0.0, 1.0));
-    let prev_sh1 = sh1_state[b_idx];
-    let d_sh1 = length(target_sh1.xyz - prev_sh1.xyz);
-    let a_sh1 = clamp(0.30 + d_sh1 * 0.40, 0.30, 0.90);
-    let next_sh1 = mix(prev_sh1, target_sh1, a_sh1);
-
-    sh1_state[b_idx] = next_sh1;
-    sh1_half_out[b_idx] = pack_rgba16_rc(next_sh1);
+    let p1 = pack2x16float(out_rgb.xy);
+    let p2 = pack2x16float(vec2<f32>(out_rgb.z, near_v.w));
+    light_half_out[idx] = vec2<u32>(p1, p2);
 }
 "))
 

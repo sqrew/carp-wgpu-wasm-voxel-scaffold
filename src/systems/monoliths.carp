@@ -29,6 +29,8 @@
    static float    s_mono_q_rho[2600];
    static float    s_mono_dt[32768];
    static float    s_mono_halo_dt[64000]; /* up to 40^3 */
+   static int32_t  s_mono_crumb_cnt = 0;
+   static float    s_mono_crumbs[48]; /* up to 16 crumbs x (wx, wy, wz) */
 
    static inline int mono_floor_div32(int v) {
        return (v >= 0) ? (v >> 5) : -(((-v - 1) >> 5) + 1);
@@ -151,6 +153,64 @@
        }
    }
 
+   /* Bounded sub-box 2-pass Chamfer DT inside a 32x32x32 brick (7x-25x faster than full 32^3 sweeps!) */
+   static void mono_run_chamfer_dt_box32(float* dt, int x0, int x1, int y0, int y1, int z0, int z1) {
+       for (int z = z0; z <= z1; ++z) {
+           for (int y = y0; y <= y1; ++y) {
+               for (int x = x0; x <= x1; ++x) {
+                   int idx = (z << 10) + (y << 5) + x;
+                   float best = dt[idx];
+                   for (int dz = -1; dz <= 0; ++dz) {
+                       int zz = z + dz;
+                       if (zz < z0) continue;
+                       for (int dy = -1; dy <= 1; ++dy) {
+                           if (dz == 0 && dy > 0) continue;
+                           int yy = y + dy;
+                           if (yy < y0 || yy > y1) continue;
+                           for (int dx = -1; dx <= 1; ++dx) {
+                               if (dz == 0 && dy == 0 && dx >= 0) continue;
+                               int xx = x + dx;
+                               if (xx < x0 || xx > x1) continue;
+                               int manh = abs(dx) + abs(dy) + abs(dz);
+                               float w = (manh == 1) ? 1.0f : ((manh == 2) ? 1.41421356f : 1.7320508f);
+                               float cand = dt[(zz << 10) + (yy << 5) + xx] + w;
+                               if (cand < best) best = cand;
+                           }
+                       }
+                   }
+                   dt[idx] = best;
+               }
+           }
+       }
+       for (int z = z1; z >= z0; --z) {
+           for (int y = y1; y >= y0; --y) {
+               for (int x = x1; x >= x0; --x) {
+                   int idx = (z << 10) + (y << 5) + x;
+                   float best = dt[idx];
+                   for (int dz = 0; dz <= 1; ++dz) {
+                       int zz = z + dz;
+                       if (zz > z1) continue;
+                       for (int dy = -1; dy <= 1; ++dy) {
+                           if (dz == 0 && dy < 0) continue;
+                           int yy = y + dy;
+                           if (yy < y0 || yy > y1) continue;
+                           for (int dx = -1; dx <= 1; ++dx) {
+                               if (dz == 0 && dy == 0 && dx <= 0) continue;
+                               int xx = x + dx;
+                               if (xx < x0 || xx > x1) continue;
+                               int manh = abs(dx) + abs(dy) + abs(dz);
+                               float w = (manh == 1) ? 1.0f : ((manh == 2) ? 1.41421356f : 1.7320508f);
+                               float cand = dt[(zz << 10) + (yy << 5) + xx] + w;
+                               if (cand < best) best = cand;
+                           }
+                       }
+                   }
+                   dt[idx] = best;
+               }
+           }
+       }
+   }
+
    static void mono_erase_component_and_relax_halo(int count, int min_gx, int max_gx, int min_gy, int max_gy, int min_gz, int max_gz) {
        /* 1. Erase all voxels belonging to the detached island in CPU chunks */
        for (int i = 0; i < count; ++i) {
@@ -174,9 +234,9 @@
            }
        }
 
-       /* 2. Recompute clean positive Euclidean air SDF across island + 3-voxel halo via bounded 3D Chamfer DT */
-       int pad_dt = 6;
-       int pad_wr = 3;
+       /* 2. Recompute clean positive Euclidean air SDF across island + 2-voxel near-surface halo (GPU EDT heals deep air!) */
+       int pad_dt = 3;
+       int pad_wr = 2;
        int h0x = min_gx - pad_dt, h1x = max_gx + pad_dt;
        int h0y = min_gy - pad_dt, h1y = max_gy + pad_dt;
        int h0z = min_gz - pad_dt, h1z = max_gz + pad_dt;
@@ -250,6 +310,18 @@
            s_mono_slot_patch[i] = -1;
        }
        s_mono_patch_used = 0;
+       s_mono_crumb_cnt = 0;
+   }")
+
+(deftemplate monolith-crumb-count-c (Fn [] Int)
+  "int $NAME(void)"
+  "$DECL { return (int)s_mono_crumb_cnt; }")
+
+(deftemplate monolith-crumb-coord-c (Fn [Int Int] Float)
+  "float $NAME(int idx, int axis)"
+  "$DECL {
+       if (idx < 0 || idx >= s_mono_crumb_cnt || axis < 0 || axis > 2) return 0.0f;
+       return s_mono_crumbs[idx * 3 + axis];
    }")
 
 (deftemplate monolith-set-chunk-slot-c (Fn [Int Int Int Int (Ptr Float)] ())
@@ -281,7 +353,8 @@
            memset(s_mono_vis, 0, sizeof(s_mono_vis));
            s_mono_stamp = 1;
        }
-       uint32_t base_stamp = ++s_mono_stamp;
+       uint32_t anch_stamp = ++s_mono_stamp;
+       uint32_t base_stamp = anch_stamp;
 
        int ox = (int)floorf(hx) - 31;
        int oy = (int)floorf(hy) - 31;
@@ -343,6 +416,7 @@
                    int min_gy = sy, max_gy = sy;
                    int min_gz = sz, max_gz = sz;
                    int anchored = 0;
+                   int hit_anch = 0;
                    int cohesive_cnt = (!mono_is_granular_id(mid0)) ? 1 : 0;
 
                    while (head < tail) {
@@ -367,6 +441,11 @@
                            }
                            int nvidx = (nvz << 12) + (nvy << 6) + nvx;
                            if (s_mono_vis[nvidx] == comp_stamp) continue;
+                           if (k < 6 && s_mono_vis[nvidx] == anch_stamp) {
+                               anchored = 1;
+                               hit_anch = 1;
+                               break;
+                           }
 
                            int nslot = 0, noff = 0;
                            float* nvp = mono_voxel_ptr(nx, ny, nz, &nslot, &noff);
@@ -388,8 +467,11 @@
                            if (mono_is_granular_id(nmid) && fabsf(nsdf + 0.5f) < 0.03f) continue;
 
                            if (s_mono_vis[nvidx] >= base_stamp) {
-                               /* Connected into an already-evaluated anchored wall component from this carve! */
                                anchored = 1;
+                               if (s_mono_vis[nvidx] == anch_stamp) {
+                                   hit_anch = 1;
+                                   break;
+                               }
                                continue;
                            }
 
@@ -414,17 +496,44 @@
                                tail++;
                            }
                        }
-                       if (anchored && tail >= 640) {
+                       if (hit_anch || (anchored && tail >= 192)) {
                            break;
                        }
                    }
 
-                   if (anchored) continue;
+                   if (anchored) {
+                       for (int qi = 0; qi < tail; ++qi) {
+                           int qvx = s_mono_q[qi * 3 + 0] - ox;
+                           int qvy = s_mono_q[qi * 3 + 1] - oy;
+                           int qvz = s_mono_q[qi * 3 + 2] - oz;
+                           s_mono_vis[(qvz << 12) + (qvy << 6) + qvx] = anch_stamp;
+                       }
+                       continue;
+                   }
                    if (cohesive_cnt == 0) continue;
 
-                   /* Tiny 1..3 voxel floating crumbs: erase cleanly so zero crumbs hover in midair! */
+                   /* Tiny 1..3 voxel floating crumbs: erase in CPU memory & queue lightweight GPU sphere action (zero 524KB staging patches or Chamfer DTs!) */
                    if (tail <= 3) {
-                       mono_erase_component_and_relax_halo(tail, min_gx, max_gx, min_gy, max_gy, min_gz, max_gz);
+                       for (int ci = 0; ci < tail; ++ci) {
+                           int cgx = s_mono_q[ci * 3 + 0];
+                           int cgy = s_mono_q[ci * 3 + 1];
+                           int cgz = s_mono_q[ci * 3 + 2];
+                           int cslot = 0, coff = 0;
+                           float* cvp = mono_voxel_ptr(cgx, cgy, cgz, &cslot, &coff);
+                           if (cvp) {
+                               cvp[0] = 0.0f;
+                               cvp[1] = 1.45f;
+                               cvp[2] = 0.0f;
+                               cvp[3] = 0.0f;
+                           }
+                       }
+                       if (s_mono_crumb_cnt < 16) {
+                           int c3 = s_mono_crumb_cnt * 3;
+                           s_mono_crumbs[c3 + 0] = 0.5f * (float)(min_gx + max_gx) + 0.5f;
+                           s_mono_crumbs[c3 + 1] = 0.5f * (float)(min_gy + max_gy) + 0.5f;
+                           s_mono_crumbs[c3 + 2] = 0.5f * (float)(min_gz + max_gz) + 0.5f;
+                           s_mono_crumb_cnt++;
+                       }
                        continue;
                    }
 
@@ -491,31 +600,52 @@
                    double com_wy = sum_wy / sum_m;
                    double com_wz = sum_wz / sum_m;
 
-                   /* Propagate exact Euclidean positive SDF across all air texels in the 32^3 brick */
-                   mono_run_chamfer_dt(s_mono_dt, 32, 32, 32);
-                   for (int bi = 0; bi < 32768; ++bi) {
-                       int bo = bi << 2;
-                       if (brick_out[bo] < 0.5f) {
-                           float ad = s_mono_dt[bi];
-                           if (ad < 0.08f) ad = 0.08f;
-                           if (ad > 16.0f) ad = 16.0f;
-                           brick_out[bo + 1] = ad;
-                           s_mono_dt[bi] = 0.0f;
-                       } else {
-                           s_mono_dt[bi] = 16.0f;
+                   int bmin_x = (min_gx - orig_x), bmax_x = (max_gx - orig_x);
+                   int bmin_y = (min_gy - orig_y), bmax_y = (max_gy - orig_y);
+                   int bmin_z = (min_gz - orig_z), bmax_z = (max_gz - orig_z);
+                   int ax0 = (bmin_x - 5 > 0) ? (bmin_x - 5) : 0, ax1 = (bmax_x + 5 < 31) ? (bmax_x + 5) : 31;
+                   int ay0 = (bmin_y - 5 > 0) ? (bmin_y - 5) : 0, ay1 = (bmax_y + 5 < 31) ? (bmax_y + 5) : 31;
+                   int az0 = (bmin_z - 5 > 0) ? (bmin_z - 5) : 0, az1 = (bmax_z + 5 < 31) ? (bmax_z + 5) : 31;
+
+                   /* Propagate Euclidean positive SDF across bounded air apron around island */
+                   mono_run_chamfer_dt_box32(s_mono_dt, ax0, ax1, ay0, ay1, az0, az1);
+                   for (int bz = az0; bz <= az1; ++bz) {
+                       for (int by = ay0; by <= ay1; ++by) {
+                           for (int bx = ax0; bx <= ax1; ++bx) {
+                               int bi = (bz << 10) + (by << 5) + bx;
+                               int bo = bi << 2;
+                               if (brick_out[bo] < 0.5f) {
+                                   float ad = s_mono_dt[bi];
+                                   if (ad < 0.08f) ad = 0.08f;
+                                   if (ad > 16.0f) ad = 16.0f;
+                                   brick_out[bo + 1] = ad;
+                                   s_mono_dt[bi] = 0.0f;
+                               } else {
+                                   s_mono_dt[bi] = 16.0f;
+                               }
+                           }
                        }
                    }
 
-                   /* True post-cut interior Euclidean distance transform so freshly severed faces & clump spheres never protrude! */
-                   mono_run_chamfer_dt(s_mono_dt, 32, 32, 32);
-                   for (int bi = 0; bi < 32768; ++bi) {
-                       int bo = bi << 2;
-                       if (brick_out[bo] >= 0.5f) {
-                           float idist = s_mono_dt[bi];
-                           float bound_sdf = -(idist - 0.46f);
-                           if (bound_sdf > -0.14f) bound_sdf = -0.14f;
-                           if (brick_out[bo + 1] < bound_sdf) {
-                               brick_out[bo + 1] = bound_sdf;
+                   int ix0 = (bmin_x - 1 > 0) ? (bmin_x - 1) : 0, ix1 = (bmax_x + 1 < 31) ? (bmax_x + 1) : 31;
+                   int iy0 = (bmin_y - 1 > 0) ? (bmin_y - 1) : 0, iy1 = (bmax_y + 1 < 31) ? (bmax_y + 1) : 31;
+                   int iz0 = (bmin_z - 1 > 0) ? (bmin_z - 1) : 0, iz1 = (bmax_z + 1 < 31) ? (bmax_z + 1) : 31;
+
+                   /* True post-cut interior Euclidean distance transform on tight island sub-box! */
+                   mono_run_chamfer_dt_box32(s_mono_dt, ix0, ix1, iy0, iy1, iz0, iz1);
+                   for (int bz = iz0; bz <= iz1; ++bz) {
+                       for (int by = iy0; by <= iy1; ++by) {
+                           for (int bx = ix0; bx <= ix1; ++bx) {
+                               int bi = (bz << 10) + (by << 5) + bx;
+                               int bo = bi << 2;
+                               if (brick_out[bo] >= 0.5f) {
+                                   float idist = s_mono_dt[bi];
+                                   float bound_sdf = -(idist - 0.46f);
+                                   if (bound_sdf > -0.14f) bound_sdf = -0.14f;
+                                   if (brick_out[bo + 1] < bound_sdf) {
+                                       brick_out[bo + 1] = bound_sdf;
+                                   }
+                               }
                            }
                        }
                    }
@@ -830,10 +960,12 @@
           ren (EngineState.renderer state)
           vq (EngineState.voxels state)
           pframes (VoxelQueue.patch-frames vq)
+          mod-arr (World.slot-modified world)
           fc @(EngineState.frame-count state)
           chunks (World.chunks world)
           fchunks (World.far-chunks world)
           n (Int.clamp 0 125 (Array.length chunks))
+          far-dirty (Array.replicate 125 &false)
           any-patched? false]
       (do
         (for [slot 0 n]
@@ -850,13 +982,18 @@
                   (Renderer.patch-chunk-solid eng ren qx qy qz p-patch))
                 (Array.aset! pframes slot fc)
                 (ChunkArchive.store! (World.archive world) qx qy qz p-l0 (World.next-archive-stamp! world))
+                (Array.aset! mod-arr slot false)
                 (let [fslot (World.stamp-chunk-to-far! world qx qy qz p-l0)]
-                  (when (>= fslot 0)
-                    (let [fc-ref (Array.unsafe-nth fchunks fslot)]
-                      (Renderer.update-far-chunk-texture eng ren @(Chunk.coord-x fc-ref) @(Chunk.coord-y fc-ref) @(Chunk.coord-z fc-ref) (Chunk.voxel-data fc-ref)))))
+                  (when (and (>= fslot 0) (< fslot 125))
+                    (Array.aset! &far-dirty fslot true)))
                 (set! any-patched? true)))))
         (when any-patched?
-          (Renderer.pack-solid-texture-only! eng ren)))))
+          (do
+            (for [fs 0 125]
+              (when @(Array.unsafe-nth &far-dirty fs)
+                (let [fc-ref (Array.unsafe-nth fchunks fs)]
+                  (Renderer.update-far-chunk-texture eng ren @(Chunk.coord-x fc-ref) @(Chunk.coord-y fc-ref) @(Chunk.coord-z fc-ref) (Chunk.voxel-data fc-ref)))))
+            (Renderer.pack-solid-texture-only! eng ren))))))
 
   (defn spawn-extracted-monolith! [state mslot vox-cnt hx hy hz blast? meta clump-tmp]
     (let [mb (EngineState.monoliths state)
@@ -949,30 +1086,28 @@
         (ParticleSystem.emit-dust! ps hx hy hz (Int.clamp 8 28 (/ vox-cnt 12)))
         (ParticleSystem.emit-debris! ps com-wx com-wy com-wz 0.0f 1.0f 0.0f (Int.clamp 4 16 (/ vox-cnt 24))))))
 
-  ;; Drains all pending carve spheres recorded on `World` this frame, extracting disconnected 3D islands
-  ;; into 6-DOF AVBD monoliths and surgically patching `voxel_gpu_buffer` + `solid_texture` on Frame 0!
+  ;; Pops AT MOST ONE settled/coalesced carve region per frame (`World.pop-ready-carve!`),
+  ;; sweeping 1..3 voxel crumbs via lightweight GPU actions and only uploading 524KB patches when a 6-DOF monolith detaches!
   (defn process-pending-carves! [state]
-    (let [world (EngineState.world state)
-          ncarves @(World.carve-count world)]
-      (when (> ncarves 0)
-        (let [evs (World.carve-events world)
-              mb (EngineState.monoliths state)
-              reg-raw (MonolithBank.mat-reg-flat mb)
-              meta (MonolithBank.meta-scratch mb)
-              clump-tmp (MonolithBank.clump-scratch mb)]
-          (do
-            (MonolithSystem.bind-world-chunks! world)
-            (for [ci 0 ncarves]
-              (let [b (* ci 4)
-                    hx @(Array.unsafe-nth evs b)
-                    hy @(Array.unsafe-nth evs (+ b 1))
-                    hz @(Array.unsafe-nth evs (+ b 2))
-                    sr @(Array.unsafe-nth evs (+ b 3))
-                    blast? (< sr 0.0f)
-                    rc (Float.abs sr)
-                    extracted-here 0
-                    keep-scanning? true]
-                (while (and keep-scanning? (< extracted-here 4))
+    (let [world (EngineState.world state)]
+      (when (> @(World.carve-count world) 0)
+        (let [ev [0.0f 0.0f 0.0f 0.0f]]
+          (when (World.pop-ready-carve! world &ev)
+            (let [mb (EngineState.monoliths state)
+                  reg-raw (MonolithBank.mat-reg-flat mb)
+                  meta (MonolithBank.meta-scratch mb)
+                  clump-tmp (MonolithBank.clump-scratch mb)
+                  hx @(Array.unsafe-nth &ev 0)
+                  hy @(Array.unsafe-nth &ev 1)
+                  hz @(Array.unsafe-nth &ev 2)
+                  sr @(Array.unsafe-nth &ev 3)
+                  blast? (< sr 0.0f)
+                  rc (Float.abs sr)
+                  extracted-here 0
+                  keep-scanning? true]
+              (do
+                (MonolithSystem.bind-world-chunks! world)
+                (while (and keep-scanning? (< extracted-here 2))
                   (let [free-s (MonolithSystem.find-free-slot mb)
                         brick-ptr (if (>= free-s 0)
                                     (Array.unsafe-raw (Array.unsafe-nth (MonolithBank.bricks mb) free-s))
@@ -987,9 +1122,22 @@
                       (do
                         (MonolithSystem.spawn-extracted-monolith! state free-s vox-cnt hx hy hz blast? meta clump-tmp)
                         (set! extracted-here (+ extracted-here 1)))
-                      (set! keep-scanning? false))))))
-            (World.set-carve-count! world 0)
-            (MonolithSystem.flush-patched-chunks! state))))))
+                      (set! keep-scanning? false))))
+                ;; Sweep any tiny 1..3 voxel rim crumbs via 0-upload GPU sphere actions!
+                (let [ncrumbs (monolith-crumb-count-c)]
+                  (for [ci 0 ncrumbs]
+                    (EngineState.push-voxel-action! state
+                      (monolith-crumb-coord-c ci 0)
+                      (monolith-crumb-coord-c ci 1)
+                      (monolith-crumb-coord-c ci 2)
+                      1.15f 1.0f -1.0f 0.0f)))
+                ;; Only flush 524KB chunk patches + RLE archive when an actual 6-DOF monolith detached!
+                (when (> extracted-here 0)
+                  (MonolithSystem.flush-patched-chunks! state))
+                ;; If 2 monoliths detached in one shot, re-queue region so any 3rd piece extracts next frame without spiking!
+                (when (>= extracted-here 2)
+                  (World.record-carve! world
+                    (Double.from-float hx) (Double.from-float hy) (Double.from-float hz) (Double.from-float sr))))))))))
 
   ;; Ticks active 6-DOF Voxel Monoliths: enemy crush damage, heavy ground-slam dust/wakes, and sleep re-voxelization!
   (defn update! [state dt]
@@ -1066,8 +1214,31 @@
                               (Array.aset! ages ms cur-age)
                               (Array.aset! pspds ms f-spd)
 
+                              ;; 1.5. Gargantua Black-Hole Event Horizon Spaghettification!
+                              (when (not held?)
+                                (let [wb (EngineState.wands state)
+                                      bcnt @(WandBelt.bolt-count wb)
+                                      bsty (WandBelt.bolt-style wb)
+                                      bpos-arr (WandBelt.bolt-pos wb)
+                                      brad-arr (WandBelt.bolt-rad wb)]
+                                  (for [bi 0 bcnt]
+                                    (when (and @(Array.unsafe-nth alv ms) (= @(Array.unsafe-nth bsty bi) 11))
+                                      (let [b3 (* bi 3)
+                                            bhx (Double.from-float @(Array.unsafe-nth bpos-arr b3))
+                                            bhy (Double.from-float @(Array.unsafe-nth bpos-arr (+ b3 1)))
+                                            bhz (Double.from-float @(Array.unsafe-nth bpos-arr (+ b3 2)))
+                                            bhr (Double.from-float @(Array.unsafe-nth brad-arr bi))
+                                            dx-b (- px bhx)
+                                            dy-b (- py bhy)
+                                            dz-b (- pz bhz)
+                                            eat-r (+ (* bhr 0.55) 1.15)]
+                                        (when (< (+ (+ (* dx-b dx-b) (* dy-b dy-b)) (* dz-b dz-b)) (* eat-r eat-r))
+                                          (do
+                                            (ParticleSystem.emit-sparks! ps (Double.to-float px) (Double.to-float py) (Double.to-float pz) 0.0f 1.0f 0.0f 24)
+                                            (MonolithSystem.free-slot! state ms true))))))))
+
                               ;; 2. Heavy Ground/Wall Slam Dust, Shockwave Wake & Explosive Shatter!
-                              (when (and (> decel 3.8f) (> cur-age 0.12f))
+                              (when (and @(Array.unsafe-nth alv ms) (and (> decel 3.8f) (> cur-age 0.12f)))
                                 (let [fx (Double.to-float px)
                                       fy (Double.to-float py)
                                       fz (Double.to-float pz)

@@ -229,36 +229,38 @@
                        (and (<= cmin-y cmax-y)
                             (<= cmin-z cmax-z)))
               (let [p-data (Array.unsafe-raw (Chunk.voxel-data chunk))]
-                (for [z cmin-z (+ cmax-z 1)]
-                  (for [y cmin-y (+ cmax-y 1)]
-                    (for [x cmin-x (+ cmax-x 1)]
-                      (let [idx (+ (* z 1024) (+ (* y 32) x))
-                            offset (* idx 4)
-                            vx (- (+ c-base-x (Double.from-int x)) hx)
-                            vy (- (+ c-base-y (Double.from-int y)) hy)
-                            vz (- (+ c-base-z (Double.from-int z)) hz)
-                            dist (Double.sqrt (+ (+ (* vx vx) (* vy vy)) (* vz vz)))]
-                        (when (< dist r-pad)
-                          (let [old-id (Pointer.to-value (Pointer.add p-data (Long.from-int offset)))
-                                sphere-sdf (Double.to-float (- dist radius))
-                                neg-s (- 0.0f sphere-sdf)
-                                old-sdf (Pointer.to-value (Pointer.add p-data (Long.from-int (+ offset 1))))
-                                k-w 0.38f
-                                h-w (Float.clamp 0.0f 1.0f (+ 0.5f (* 0.5f (/ (- old-sdf sphere-sdf) k-w))))
-                                smin-sdf (- (+ (* old-sdf (- 1.0f h-w)) (* sphere-sdf h-w)) (* k-w (* h-w (- 1.0f h-w))))
-                                new-sdf (if carve?
-                                          (if (> old-sdf neg-s) old-sdf neg-s)
-                                          (if (< smin-sdf old-sdf) smin-sdf old-sdf))]
-                            (when (not (and carve? (or (= old-id 255.0f) (= old-id 18.0f))))
-                              (do
-                                (Pointer.set (Pointer.add p-data (Long.from-int (+ offset 1))) new-sdf)
-                                (when (and (not carve?) (and (<= new-sdf 0.0f) (or (> old-sdf 0.0f) (< sphere-sdf -0.15f))))
-                                  (Pointer.set (Pointer.add p-data (Long.from-int offset)) mat-id))))))))))))))
+                (do
+                  (Array.aset! (World.slot-modified world) i true)
+                  (for [z cmin-z (+ cmax-z 1)]
+                    (for [y cmin-y (+ cmax-y 1)]
+                      (for [x cmin-x (+ cmax-x 1)]
+                        (let [idx (+ (* z 1024) (+ (* y 32) x))
+                              offset (* idx 4)
+                              vx (- (+ c-base-x (Double.from-int x)) hx)
+                              vy (- (+ c-base-y (Double.from-int y)) hy)
+                              vz (- (+ c-base-z (Double.from-int z)) hz)
+                              dist (Double.sqrt (+ (+ (* vx vx) (* vy vy)) (* vz vz)))]
+                          (when (< dist r-pad)
+                            (let [old-id (Pointer.to-value (Pointer.add p-data (Long.from-int offset)))
+                                  sphere-sdf (Double.to-float (- dist radius))
+                                  neg-s (- 0.0f sphere-sdf)
+                                  old-sdf (Pointer.to-value (Pointer.add p-data (Long.from-int (+ offset 1))))
+                                  k-w 0.38f
+                                  h-w (Float.clamp 0.0f 1.0f (+ 0.5f (* 0.5f (/ (- old-sdf sphere-sdf) k-w))))
+                                  smin-sdf (- (+ (* old-sdf (- 1.0f h-w)) (* sphere-sdf h-w)) (* k-w (* h-w (- 1.0f h-w))))
+                                  new-sdf (if carve?
+                                            (if (> old-sdf neg-s) old-sdf neg-s)
+                                            (if (< smin-sdf old-sdf) smin-sdf old-sdf))]
+                              (when (not (and carve? (or (= old-id 255.0f) (= old-id 18.0f))))
+                                (do
+                                  (Pointer.set (Pointer.add p-data (Long.from-int (+ offset 1))) new-sdf)
+                                  (when (and (not carve?) (and (<= new-sdf 0.0f) (or (> old-sdf 0.0f) (< sphere-sdf -0.15f))))
+                                    (Pointer.set (Pointer.add p-data (Long.from-int offset)) mat-id)))))))))))))))
         (when carve?
           (World.record-carve! world hx hy hz radius)))))
 
   ;; Anisotropic toughness- & fault-cleavage-guided CPU blast crater (mirrors GPU `solid-sim-wgsl` `va.z > 1.5`!)
-  (defn carve-blast-sdf! [world hit-pos radius]
+  (defn carve-blast-sdf-ex! [world hit-pos radius record-mono?]
     (let [chunks (World.chunks world)
           len (Array.length chunks)
           hx @(Vector3.x hit-pos)
@@ -287,7 +289,9 @@
                        (and (<= cmin-y cmax-y)
                             (<= cmin-z cmax-z)))
               (let [p-data (Array.unsafe-raw (Chunk.voxel-data chunk))]
-                (for [z cmin-z (+ cmax-z 1)]
+                (do
+                  (Array.aset! (World.slot-modified world) i true)
+                  (for [z cmin-z (+ cmax-z 1)]
                   (for [y cmin-y (+ cmax-y 1)]
                     (for [x cmin-x (+ cmax-x 1)]
                       (let [idx (+ (* z 1024) (+ (* y 32) x))
@@ -336,9 +340,13 @@
                                   (do
                                     (Pointer.set (Pointer.add p-data (Long.from-int (+ offset 1))) carve-val)
                                     (when (> carve-val 0.0f)
-                                      (Pointer.set (Pointer.add p-data (Long.from-int offset)) 0.0f))))))))))))))))
+                                      (Pointer.set (Pointer.add p-data (Long.from-int offset)) 0.0f)))))))))))))))))
         ;; Negative radius tags this carve as an explosive blast so severed monoliths receive radial blast heave!
-        (World.record-carve! world hx hy hz (- 0.0 (* radius 1.32))))))
+        (when record-mono?
+          (World.record-carve! world hx hy hz (- 0.0 (* radius 1.32)))))))
+
+  (defn carve-blast-sdf! [world hit-pos radius]
+    (MancerSystem.carve-blast-sdf-ex! world hit-pos radius true))
 
   ;; Destroy an orb slot cleanly (unless it is a real GoldBank 24k nugget, which stays collectable!)
   (defn destroy-orb-slot! [state oslot keep-gold?]

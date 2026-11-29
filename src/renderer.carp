@@ -40,6 +40,7 @@
 (register gpu-readback-is-chunk-ready (Fn [] Bool) "gpu_readback_is_chunk_ready")
 (register gpu-readback-chunk-async (Fn [WGPUBuffer] ()) "gpu_readback_chunk_async")
 (register gpu-readback-consume-chunk (Fn [(Ptr Float)] ()) "gpu_readback_consume_chunk")
+(register gpu-readback-consume-chunk-diff (Fn [(Ptr Float)] Bool) "gpu_readback_consume_chunk_diff")
 
 ;; WGSL shaders are loaded from shaders.carp
 
@@ -274,23 +275,12 @@
   edt-media-z-bind-group WGPUBindGroup
   solid-edt-dirty Int
   sim-tick Int
-  light-sh1-texture M-RenderTexture
-  sh1-gpu-buffer M-VertexBuffer
-  sh1-half-buffer M-VertexBuffer
-  rc-emit-80-pipeline WGPUComputePipeline
-  rc-emit-80-bind-group WGPUBindGroup
-  rc-mip-20-pipeline WGPUComputePipeline
-  rc-mip-20-bind-group WGPUBindGroup
-  rc-c2-pipeline WGPUComputePipeline
-  rc-c2-bind-group WGPUBindGroup
-  rc-c1-pipeline WGPUComputePipeline
-  rc-c1-bind-group WGPUBindGroup
-  rc-c0-pipeline WGPUComputePipeline
-  rc-c0-bind-group WGPUBindGroup
-  rc-resolve-pipeline WGPUComputePipeline
-  rc-resolve-bind-group WGPUBindGroup
-  rc-sh1-pipeline WGPUComputePipeline
-  rc-sh1-bind-group WGPUBindGroup
+  macro-gi-buffer-a M-VertexBuffer
+  macro-gi-buffer-b M-VertexBuffer
+  macro-gi-pipeline WGPUComputePipeline
+  macro-gi-bg-ab WGPUBindGroup
+  macro-gi-bg-ba WGPUBindGroup
+  light-macro-pack-pipeline WGPUComputePipeline
 ])
 
 
@@ -357,14 +347,12 @@
          media-half-buf (Result.Success (M-VertexBuffer.init media-half-ptr))
          media-half-raw (Result.Success (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p &media-half-buf)))
 
-         light-sh1-tex-ptr (WGPURender.create-3d-texture ctx 64 64 64 "rgba16float")
-         light-sh1-tex (Result.Success (M-RenderTexture.init light-sh1-tex-ptr))
-         sh1-gpu-ptr (Renderer.create-zeroed-storage-buffer ctx 1048576)
-         sh1-gpu-buf (Result.Success (M-VertexBuffer.init sh1-gpu-ptr))
-         sh1-gpu-raw (Result.Success (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p &sh1-gpu-buf)))
-         sh1-half-ptr (Renderer.create-zeroed-storage-buffer ctx 524288)
-         sh1-half-buf (Result.Success (M-VertexBuffer.init sh1-half-ptr))
-         sh1-half-raw (Result.Success (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p &sh1-half-buf)))
+         macro-gi-a-ptr (Renderer.create-zeroed-storage-buffer ctx 262144)
+         macro-gi-a (Result.Success (M-VertexBuffer.init macro-gi-a-ptr))
+         macro-gi-a-raw (Result.Success (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p &macro-gi-a)))
+         macro-gi-b-ptr (Renderer.create-zeroed-storage-buffer ctx 262144)
+         macro-gi-b (Result.Success (M-VertexBuffer.init macro-gi-b-ptr))
+         macro-gi-b-raw (Result.Success (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p &macro-gi-b)))
          
          w (Result.Success @(Engine.width eng))
          h (Result.Success @(Engine.height eng))
@@ -422,7 +410,7 @@
          entities-buf (Result.Success (M-VertexBuffer.init entities-ptr))
          entities-raw (Result.Success (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p &entities-buf)))
 
-         bg (Engine.create-voxel-bind-group eng @(M-RenderPipeline.p &pipe) @(M-RenderTexture.p &voxel-tex) @(M-RenderTexture.p &liquid-tex) @(M-RenderTexture.p &gas-tex) @(M-RenderTexture.p &light-tex) @(M-RenderTexture.p &vel-tex) @&voxel-sampler @(M-UniformBuffer.p &ub) @(M-VertexBuffer.p &mat-buf) @(M-VertexBuffer.p &entities-buf) @(M-RenderTexture.p &detail-tex) @&detail-sampler @(M-RenderTexture.p &curl-tex) @(M-RenderTexture.p &far-voxel-tex) @(M-RenderTexture.p &rigid-brick-tex) @(M-RenderTexture.p &media-tex) @(M-RenderTexture.p &light-sh1-tex))
+         bg (Engine.create-voxel-bind-group eng @(M-RenderPipeline.p &pipe) @(M-RenderTexture.p &voxel-tex) @(M-RenderTexture.p &liquid-tex) @(M-RenderTexture.p &gas-tex) @(M-RenderTexture.p &light-tex) @(M-RenderTexture.p &vel-tex) @&voxel-sampler @(M-UniformBuffer.p &ub) @(M-VertexBuffer.p &mat-buf) @(M-VertexBuffer.p &entities-buf) @(M-RenderTexture.p &detail-tex) @&detail-sampler @(M-RenderTexture.p &curl-tex) @(M-RenderTexture.p &far-voxel-tex) @(M-RenderTexture.p &rigid-brick-tex) @(M-RenderTexture.p &media-tex))
          
          copy-ub-ptr (WGPURender.create-uniform-buffer ctx 16)
          copy-ub (Result.Success (M-UniformBuffer.init copy-ub-ptr))
@@ -441,7 +429,6 @@
          light-half-buf (Result.Success (M-VertexBuffer.init light-half-buf-ptr))
          light-raw (Result.Success (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p &light-gpu-buf)))
          light-half-raw (Result.Success (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p &light-half-buf)))
-         light-bufs (Result.Success [@&light-raw @&light-half-raw])
          
          gas-raw (Result.Success (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p &gas-gpu-buf)))
          gas-half-raw (Result.Success (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p &gas-half-buf)))
@@ -455,7 +442,6 @@
          pack-bg (WGPU.create-bind-group ctx pack-pipe &bufs)
          liquid-pack-bg (WGPU.create-bind-group ctx pack-pipe &liquid-bufs)
          gas-pack-bg (WGPU.create-bind-group ctx pack-pipe &gas-bufs)
-         light-pack-bg (WGPU.create-bind-group ctx pack-pipe &light-bufs)
          vel-pack-bg (WGPU.create-bind-group ctx pack-pipe &vel-bufs)
          
          field-read-ptr (Renderer.create-zeroed-storage-buffer ctx 16384000)
@@ -529,6 +515,7 @@
                            (builder-add-texture b @(M-RenderTexture.p &liquid-tex))
                            (builder-add-texture b @(M-RenderTexture.p &gas-tex))
                            (builder-add-texture b @(M-RenderTexture.p &vel-tex))
+                           (builder-add-texture b @(M-RenderTexture.p &media-tex))
                            (let [lbg (builder-build-compute ctx liquid-sim-pipe b)]
                              (do
                                (builder-free b)
@@ -547,6 +534,7 @@
                         (builder-add-texture b @(M-RenderTexture.p &liquid-tex))
                         (builder-add-texture b @(M-RenderTexture.p &gas-tex))
                         (builder-add-texture b @(M-RenderTexture.p &vel-tex))
+                        (builder-add-texture b @(M-RenderTexture.p &media-tex))
                         (let [gbg (builder-build-compute ctx gas-sim-pipe b)]
                           (do
                             (builder-free b)
@@ -585,7 +573,8 @@
                           (builder-add-texture b @(M-RenderTexture.p &gas-tex))
                           (builder-add-buffer b @&light-raw)
                           (builder-add-texture b @(M-RenderTexture.p &vel-tex))
-                          (builder-add-buffer b @&light-half-raw)
+                          (builder-add-texture b @(M-RenderTexture.p &media-tex))
+                          (builder-add-buffer b @&macro-gi-a-raw)
                           (let [fbg (builder-build-compute ctx field-sim-pipe b)]
                             (do
                               (builder-free b)
@@ -677,9 +666,9 @@
 
          edt-ms-bg (let [b (builder-new)]
                      (do
-                       (builder-add-buffer b @&write-raw)
-                       (builder-add-buffer b @&liquid-raw)
-                       (builder-add-buffer b @&gas-raw)
+                       (builder-add-texture b @(M-RenderTexture.p &voxel-tex))
+                       (builder-add-texture b @(M-RenderTexture.p &liquid-tex))
+                       (builder-add-texture b @(M-RenderTexture.p &gas-tex))
                        (builder-add-buffer b @&gas-half-raw)
                        (builder-add-buffer b @&main-ub-raw)
                        (let [ebg (builder-build-compute ctx edt-ms-pipe b)]
@@ -718,107 +707,49 @@
                                (Result.Error @"Failed to create edt-media-z bind group")
                                (Result.Success ebg))))))
 
-         rc-e80-pipe (WGPU.create-pipeline ctx &rc-emit-80-wgsl "main")
-         rc-m20-pipe (WGPU.create-pipeline ctx rc-mip-20-wgsl "main")
-         rc-c2-pipe  (WGPU.create-pipeline ctx &rc-cascade-2-wgsl "main")
-         rc-c1-pipe  (WGPU.create-pipeline ctx &rc-cascade-1-wgsl "main")
-         rc-c0-pipe  (WGPU.create-pipeline ctx &rc-cascade-0-wgsl "main")
-         rc-res-pipe (WGPU.create-pipeline ctx &rc-resolve-160-wgsl "main")
-         rc-sh1-pipe (WGPU.create-pipeline ctx &rc-pack-sh1-64-wgsl "main")
+         macro-gi-pipe (WGPU.create-pipeline ctx &macro-gi-step-wgsl "main")
+         light-macro-pack-pipe (WGPU.create-pipeline ctx &pack-light-macro-wgsl "main")
 
-         rc-e80-bg (let [b (builder-new)]
-                     (do
-                       (builder-add-buffer b @&light-half-raw)
-                       (builder-add-buffer b @&light-raw)
-                       (builder-add-buffer b @&gas-half-raw)
-                       (builder-add-buffer b @&main-ub-raw)
-                       (builder-add-buffer b @&mat-raw)
-                       (builder-add-texture b @(M-RenderTexture.p &voxel-tex))
-                       (builder-add-texture b @(M-RenderTexture.p &liquid-tex))
-                       (builder-add-texture b @(M-RenderTexture.p &gas-tex))
-                       (let [rbg (builder-build-compute ctx rc-e80-pipe b)]
-                         (do (builder-free b)
-                             (if (WGPURender.bindgroup-null?- rbg)
-                               (Result.Error @"Failed to create rc-emit-80 bind group")
-                               (Result.Success rbg))))))
+         macro-gi-bg-ab (let [b (builder-new)]
+                          (do
+                            (builder-add-buffer b @&macro-gi-a-raw)
+                            (builder-add-buffer b @&macro-gi-b-raw)
+                            (builder-add-buffer b @&light-raw)
+                            (builder-add-buffer b @&main-ub-raw)
+                            (builder-add-texture b @(M-RenderTexture.p &voxel-tex))
+                            (builder-add-texture b @(M-RenderTexture.p &gas-tex))
+                            (let [mbg (builder-build-compute ctx macro-gi-pipe b)]
+                              (do (builder-free b)
+                                  (if (WGPURender.bindgroup-null?- mbg)
+                                    (Result.Error @"Failed to create macro-gi-ab bind group")
+                                    (Result.Success mbg))))))
 
-         rc-m20-bg (let [b (builder-new)]
-                     (do
-                       (builder-add-buffer b @&gas-half-raw)
-                       (let [rbg (builder-build-compute ctx rc-m20-pipe b)]
-                         (do (builder-free b)
-                             (if (WGPURender.bindgroup-null?- rbg)
-                               (Result.Error @"Failed to create rc-mip-20 bind group")
-                               (Result.Success rbg))))))
+         macro-gi-bg-ba (let [b (builder-new)]
+                          (do
+                            (builder-add-buffer b @&macro-gi-b-raw)
+                            (builder-add-buffer b @&macro-gi-a-raw)
+                            (builder-add-buffer b @&light-raw)
+                            (builder-add-buffer b @&main-ub-raw)
+                            (builder-add-texture b @(M-RenderTexture.p &voxel-tex))
+                            (builder-add-texture b @(M-RenderTexture.p &gas-tex))
+                            (let [mbg (builder-build-compute ctx macro-gi-pipe b)]
+                              (do (builder-free b)
+                                  (if (WGPURender.bindgroup-null?- mbg)
+                                    (Result.Error @"Failed to create macro-gi-ba bind group")
+                                    (Result.Success mbg))))))
 
-         rc-c2-bg (let [b (builder-new)]
-                    (do
-                      (builder-add-buffer b @&gas-half-raw)
-                      (builder-add-buffer b @&main-ub-raw)
-                      (builder-add-texture b @(M-RenderTexture.p &voxel-tex))
-                      (builder-add-sampler b @&voxel-sampler)
-                      (builder-add-buffer b @&half-raw)
-                      (let [rbg (builder-build-compute ctx rc-c2-pipe b)]
-                        (do (builder-free b)
-                            (if (WGPURender.bindgroup-null?- rbg)
-                              (Result.Error @"Failed to create rc-cascade-2 bind group")
-                              (Result.Success rbg))))))
-
-         rc-c1-bg (let [b (builder-new)]
-                    (do
-                      (builder-add-buffer b @&gas-half-raw)
-                      (builder-add-buffer b @&main-ub-raw)
-                      (builder-add-texture b @(M-RenderTexture.p &voxel-tex))
-                      (builder-add-sampler b @&voxel-sampler)
-                      (builder-add-buffer b @&half-raw)
-                      (builder-add-buffer b @&liquid-half-raw)
-                      (let [rbg (builder-build-compute ctx rc-c1-pipe b)]
-                        (do (builder-free b)
-                            (if (WGPURender.bindgroup-null?- rbg)
-                              (Result.Error @"Failed to create rc-cascade-1 bind group")
-                              (Result.Success rbg))))))
-
-         rc-c0-bg (let [b (builder-new)]
-                    (do
-                      (builder-add-buffer b @&gas-half-raw)
-                      (builder-add-buffer b @&main-ub-raw)
-                      (builder-add-texture b @(M-RenderTexture.p &voxel-tex))
-                      (builder-add-sampler b @&voxel-sampler)
-                      (builder-add-buffer b @&liquid-half-raw)
-                      (builder-add-buffer b @&half-raw)
-                      (let [rbg (builder-build-compute ctx rc-c0-pipe b)]
-                        (do (builder-free b)
-                            (if (WGPURender.bindgroup-null?- rbg)
-                              (Result.Error @"Failed to create rc-cascade-0 bind group")
-                              (Result.Success rbg))))))
-
-         rc-res-bg (let [b (builder-new)]
-                     (do
-                       (builder-add-buffer b @&light-half-raw)
-                       (builder-add-buffer b @&half-raw)
-                       (builder-add-buffer b @&gas-half-raw)
-                       (builder-add-buffer b @&light-raw)
-                       (builder-add-buffer b @&liquid-half-raw)
-                       (builder-add-buffer b @&main-ub-raw)
-                       (builder-add-texture b @(M-RenderTexture.p &voxel-tex))
-                       (let [rbg (builder-build-compute ctx rc-res-pipe b)]
-                         (do (builder-free b)
-                             (if (WGPURender.bindgroup-null?- rbg)
-                               (Result.Error @"Failed to create rc-resolve bind group")
-                               (Result.Success rbg))))))
-
-         rc-sh1-bg (let [b (builder-new)]
-                     (do
-                       (builder-add-buffer b @&half-raw)
-                       (builder-add-buffer b @&gas-half-raw)
-                       (builder-add-buffer b @&sh1-gpu-raw)
-                       (builder-add-buffer b @&sh1-half-raw)
-                       (builder-add-buffer b @&main-ub-raw)
-                       (let [rbg (builder-build-compute ctx rc-sh1-pipe b)]
-                         (do (builder-free b)
-                             (if (WGPURender.bindgroup-null?- rbg)
-                               (Result.Error @"Failed to create rc-sh1 bind group")
-                               (Result.Success rbg))))))
+         light-pack-bg (let [b (builder-new)]
+                         (do
+                           (builder-add-buffer b @&light-raw)
+                           (builder-add-buffer b @&macro-gi-a-raw)
+                           (builder-add-buffer b @&light-half-raw)
+                           (builder-add-buffer b @&main-ub-raw)
+                           (builder-add-texture b @(M-RenderTexture.p &voxel-tex))
+                           (let [lpbg (builder-build-compute ctx light-macro-pack-pipe b)]
+                             (do (builder-free b)
+                                 (if (WGPURender.bindgroup-null?- lpbg)
+                                   (Result.Error @"Failed to create light-macro-pack bind group")
+                                   (Result.Success lpbg))))))
          
          ren (Result.Success (Renderer.init pipe bg ub voxel-tex liquid-tex gas-tex light-tex vel-tex voxel-sampler lp [] depth-tex w h
                                             read-buf write-buf half-buf pack-pipe pack-bg
@@ -832,10 +763,7 @@
                                             edt-ss-pipe edt-ss-bg edt-sx-pipe edt-sx-bg edt-sy-pipe edt-sy-bg edt-sz-pipe edt-sz-bg
                                             edt-ms-pipe edt-ms-bg edt-mx-pipe edt-mx-bg edt-my-pipe edt-my-bg edt-mz-pipe edt-mz-bg
                                             2 0
-                                            light-sh1-tex sh1-gpu-buf sh1-half-buf
-                                            rc-e80-pipe rc-e80-bg rc-m20-pipe rc-m20-bg
-                                            rc-c2-pipe rc-c2-bg rc-c1-pipe rc-c1-bg rc-c0-pipe rc-c0-bg
-                                            rc-res-pipe rc-res-bg rc-sh1-pipe rc-sh1-bg))]
+                                            macro-gi-a macro-gi-b macro-gi-pipe macro-gi-bg-ab macro-gi-bg-ba light-macro-pack-pipe))]
         (Result.Success ren))))
 
 (defn update-chunk-texture [eng ren qx qy qz chunk-data]
@@ -849,7 +777,7 @@
           staging-buf @(M-VertexBuffer.p (Renderer.voxel-staging-buffer ren))
           copy-ub @(M-UniformBuffer.p (Renderer.copy-uniform-buffer ren))]
       (do
-        (Renderer.set-solid-edt-dirty! ren 2)
+        (Renderer.set-solid-edt-dirty! ren 1)
         (WGPURender.update-vertex-buffer ctx staging-buf chunk-data)
         (let [params-arr [offset-x offset-y offset-z 0.0f]]
           (Engine.update-uniform-buffer eng copy-ub &params-arr))
@@ -869,7 +797,7 @@
           staging-buf @(M-VertexBuffer.p (Renderer.voxel-staging-buffer ren))
           copy-ub @(M-UniformBuffer.p (Renderer.copy-uniform-buffer ren))]
       (do
-        (Renderer.set-solid-edt-dirty! ren 2)
+        (Renderer.set-solid-edt-dirty! ren 1)
         (WGPUVertexBufferWrapper.update-offset ctx staging-buf (Uint64.from-long 0l) patch-ptr (Uint64.from-long 524288l))
         (let [params-arr [offset-x offset-y offset-z 1.0f]]
           (Engine.update-uniform-buffer eng copy-ub &params-arr))
@@ -886,7 +814,7 @@
           copy-ub @(M-UniformBuffer.p (Renderer.copy-uniform-buffer ren))
           params-arr [offset-x offset-y offset-z 2.0f]]
       (do
-        (Renderer.set-solid-edt-dirty! ren 2)
+        (Renderer.set-solid-edt-dirty! ren 1)
         (Engine.update-uniform-buffer eng copy-ub &params-arr)
         (let [batch-encoder (GPUBatcher.begin-batch ctx)]
           (do
@@ -951,7 +879,7 @@
     (let [ctx @(M-WGPUContext.p (Engine.ctx eng))
           next-tick (+ @(Renderer.sim-tick ren) 1)
           dirty-cnt @(Renderer.solid-edt-dirty ren)
-          run-edt? (or (> dirty-cnt 0) (= (Int.mod next-tick 4) 0))
+          run-edt? (or (> dirty-cnt 0) (= (Int.mod next-tick 6) 0))
           batch-encoder (GPUBatcher.begin-batch ctx)]
       (do
         (Renderer.set-sim-tick! ren next-tick)
@@ -967,7 +895,7 @@
                                        @(M-RenderTexture.p (Renderer.vel-texture ren))
                                        0 0 0
                                        160 160 160)
-        ;; 1. Run simulation passes (reads textures including fresh vel-texture, writes to SSBOs)
+        ;; 1. Run simulation passes (reads textures including fresh vel-texture & media-texture, writes to SSBOs)
         (GPUBatcher.batch-dispatch batch-encoder @(Renderer.liquid-sim-pipeline ren) @(Renderer.liquid-sim-bind-group ren) 64000)
         (GPUBatcher.batch-dispatch batch-encoder @(Renderer.gas-sim-pipeline ren) @(Renderer.gas-sim-bind-group ren) 64000)
         
@@ -980,11 +908,10 @@
         ;; 3. Run solid sim (which now reads from the updated read-buffer!)
         (GPUBatcher.batch-dispatch batch-encoder @(Renderer.solid-sim-pipeline ren) @(Renderer.solid-sim-bind-group ren) 64000)
         
-        ;; 4. Run the Structural Stress Field + Direct 1m Emitter pass (modifies write-buffer & writes light-half-buffer)
+        ;; 4. Run the Structural Stress Field + Near 1m Flood GI pass
         (GPUBatcher.batch-dispatch batch-encoder @(Renderer.field-sim-pipeline ren) @(Renderer.field-sim-bind-group ren) 64000)
 
         ;; 4.5. Milestone B (Polaris wave64): Dirty/Stagger-Gated Coalesced Seed + 3-Pass Exact 3D Solid EDT
-        ;; Runs immediately on any edit/explosion/chunk-stream/patch + 15 Hz background sweep!
         (when run-edt?
           (do
             (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-solid-seed-pipeline ren) @(Renderer.edt-solid-seed-bind-group ren) 64000)
@@ -997,12 +924,6 @@
                                       (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p (Renderer.voxel-gpu-buffer-write ren)))
                                       (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p (Renderer.voxel-gpu-buffer-read ren)))
                                       65536000l)
-
-        ;; 5.5. Milestone B (Polaris wave64): 64^3 (2.5m Brick) Early-Exit Seeder + 2-Channel Media Safe-Leap EDT
-        (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-media-seed-pipeline ren) @(Renderer.edt-media-seed-bind-group ren) 4096)
-        (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-media-x-pipeline ren)    @(Renderer.edt-media-x-bind-group ren)    512)
-        (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-media-y-pipeline ren)    @(Renderer.edt-media-y-bind-group ren)    512)
-        (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-media-z-pipeline ren)    @(Renderer.edt-media-z-bind-group ren)    512)
         
         ;; 6. Ping-pong the field buffer
         (GPUBatcher.batch-copy-buffer batch-encoder
@@ -1024,7 +945,7 @@
           batch-encoder (GPUBatcher.begin-batch ctx)]
       (do
         (gpu-readback-tick ctx)
-        ;; Strictly pack & copy solid, liquid, gas, and media textures (safe for stream-chunks-limit! without double-running RC!)
+        ;; Strictly pack & copy solid, liquid, gas, and 64^3 media EDT textures (using freshly packed Morton-tiled 3D f16 textures!)
         (GPUBatcher.batch-dispatch batch-encoder @(Renderer.pack-pipeline ren) @(Renderer.pack-bind-group ren) 64000)
         (GPUBatcher.batch-dispatch batch-encoder @(Renderer.pack-pipeline ren) @(Renderer.liquid-pack-bind-group ren) 64000)
         (GPUBatcher.batch-dispatch batch-encoder @(Renderer.pack-pipeline ren) @(Renderer.gas-pack-bind-group ren) 64000)
@@ -1047,6 +968,13 @@
                                        @(M-RenderTexture.p (Renderer.gas-texture ren))
                                        0 0 0
                                        160 160 160)
+
+        ;; 64^3 (2.5m Brick) Early-Exit Seeder + 2-Channel Media Safe-Leap EDT (reads freshly uploaded f16 3D textures!)
+        (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-media-seed-pipeline ren) @(Renderer.edt-media-seed-bind-group ren) 4096)
+        (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-media-x-pipeline ren)    @(Renderer.edt-media-x-bind-group ren)    512)
+        (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-media-y-pipeline ren)    @(Renderer.edt-media-y-bind-group ren)    512)
+        (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-media-z-pipeline ren)    @(Renderer.edt-media-z-bind-group ren)    512)
+
         (GPUBatcher.batch-copy-texture batch-encoder
                                        (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p (Renderer.media-half-buffer ren)))
                                        0l
@@ -1055,31 +983,21 @@
                                        64 64 64)
         (GPUBatcher.end-batch ctx batch-encoder))))
 
-  (defn run-radiance-cascades! [eng ren]
+  (defn run-cave-gi! [eng ren]
     (let [ctx @(M-WGPUContext.p (Engine.ctx eng))
           batch-encoder (GPUBatcher.begin-batch ctx)]
       (do
-        ;; Milestone C: 3D Octahedral Radiance Cascades (C2 10^3 -> C1 20^3 -> C0 40^3) + Bilateral L0/L1 Resolve
-        (GPUBatcher.batch-dispatch batch-encoder @(Renderer.rc-emit-80-pipeline ren) @(Renderer.rc-emit-80-bind-group ren) 8000)
-        (GPUBatcher.batch-dispatch batch-encoder @(Renderer.rc-mip-20-pipeline ren)  @(Renderer.rc-mip-20-bind-group ren)  125)
-        (GPUBatcher.batch-dispatch batch-encoder @(Renderer.rc-c2-pipeline ren)      @(Renderer.rc-c2-bind-group ren)      4000)
-        (GPUBatcher.batch-dispatch batch-encoder @(Renderer.rc-c1-pipeline ren)      @(Renderer.rc-c1-bind-group ren)      8000)
-        (GPUBatcher.batch-dispatch batch-encoder @(Renderer.rc-c0-pipeline ren)      @(Renderer.rc-c0-bind-group ren)      16000)
-        (GPUBatcher.batch-dispatch batch-encoder @(Renderer.rc-resolve-pipeline ren) @(Renderer.rc-resolve-bind-group ren) 64000)
-        (GPUBatcher.batch-dispatch batch-encoder @(Renderer.rc-sh1-pipeline ren)     @(Renderer.rc-sh1-bind-group ren)     4096)
+        ;; Two-Scale Cellular Flood Cave GI: 2 x 40^3 (4m, 1.0 MB L2-cached) steps + 160^3 bilateral f16 pack
+        (GPUBatcher.batch-dispatch batch-encoder @(Renderer.macro-gi-pipeline ren) @(Renderer.macro-gi-bg-ab ren) 1000)
+        (GPUBatcher.batch-dispatch batch-encoder @(Renderer.macro-gi-pipeline ren) @(Renderer.macro-gi-bg-ba ren) 1000)
+        (GPUBatcher.batch-dispatch batch-encoder @(Renderer.light-macro-pack-pipeline ren) @(Renderer.light-pack-bind-group ren) 64000)
 
         (GPUBatcher.batch-copy-texture batch-encoder
-                                       (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p (Renderer.liquid-half-buffer ren)))
+                                       (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p (Renderer.light-half-buffer ren)))
                                        0l
                                        @(M-RenderTexture.p (Renderer.light-texture ren))
                                        0 0 0
                                        160 160 160)
-        (GPUBatcher.batch-copy-texture batch-encoder
-                                       (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p (Renderer.sh1-half-buffer ren)))
-                                       0l
-                                       @(M-RenderTexture.p (Renderer.light-sh1-texture ren))
-                                       0 0 0
-                                       64 64 64)
         (GPUBatcher.end-batch ctx batch-encoder))))
 
   (defn draw [eng ren cam diag ps dt]
@@ -1087,7 +1005,7 @@
       (Diagnostics.with-zone diag "Resize Check" (Renderer.handle-resize! eng ren))
       (Diagnostics.with-zone diag "Compute Sim Passes" (Renderer.run-simulation-passes! eng ren))
       (Diagnostics.with-zone diag "Pack Buffers to Textures" (Renderer.pack-buffers-to-textures! eng ren))
-      (Diagnostics.with-zone diag "Radiance Cascades GI" (Renderer.run-radiance-cascades! eng ren))
+      (Diagnostics.with-zone diag "Macro Cave GI" (Renderer.run-cave-gi! eng ren))
       (Diagnostics.with-zone diag "Particle Compute"
         (ParticleSystem.flush-and-dispatch! @(M-WGPUContext.p (Engine.ctx eng)) ps dt (Camera.pos cam)))
       (match (Engine.begin-frame eng)

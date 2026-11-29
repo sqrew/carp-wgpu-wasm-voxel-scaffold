@@ -134,6 +134,24 @@ static void gpu_readback_consume_chunk(float* out_data) {
     chunk_data_ready = false;
 }
 
+static bool gpu_readback_consume_chunk_diff(float* out_data) {
+    bool changed = false;
+    for (int i = 0; i < 32768 * 4; i += 4) {
+        float n0 = latest_chunk_data[i];
+        float o0 = out_data[i];
+        if (fabsf(n0 - o0) > 0.25f) { changed = true; break; }
+        float n1 = latest_chunk_data[i + 1];
+        float o1 = out_data[i + 1];
+        if ((n1 <= 0.0f) != (o1 <= 0.0f)) { changed = true; break; }
+        if (fabsf(n1) < 1.35f && fabsf(n1 - o1) > 0.09f) { changed = true; break; }
+        if (fabsf(latest_chunk_data[i + 2] - out_data[i + 2]) > 0.02f) { changed = true; break; }
+        if (fabsf(latest_chunk_data[i + 3] - out_data[i + 3]) > 0.02f) { changed = true; break; }
+    }
+    memcpy(out_data, latest_chunk_data, 32768 * 4 * sizeof(float));
+    chunk_data_ready = false;
+    return changed;
+}
+
 static WGPUBuffer gpu_readback_create_chunk_map_buffer(WGPUContext* ctx) {
     WGPUBufferDescriptor desc = {
         .nextInChain = NULL,

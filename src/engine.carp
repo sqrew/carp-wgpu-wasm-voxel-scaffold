@@ -64,14 +64,32 @@
           (Diagnostics.log! diag (LogLevel.Info) &summary)))))
 )
 
+(deftemplate measure-raw-raf-ms! (Fn [] Double)
+  "double $NAME(void)"
+  "$DECL {
+      static double s_prev_ms = -1.0;
+      double now_ms = glfwGetTime() * 1000.0;
+      if (s_prev_ms < 0.0) {
+          s_prev_ms = now_ms;
+          return -1.0;
+      }
+      double dt_ms = now_ms - s_prev_ms;
+      s_prev_ms = now_ms;
+      /* Ignore unfocused background-tab throttling (>450ms), record true unclamped active frames! */
+      if (dt_ms <= 0.05 || dt_ms > 450.0) {
+          return -1.0;
+      }
+      return dt_ms;
+  }")
+
 (deftemplate step-raf-ema-ms! (Fn [Double] Double)
   "double $NAME(double sample_ms)"
   "$DECL {
       static double s_ema = 16.6667;
       static int s_init = 0;
-      if (sample_ms > 0.05 && sample_ms < 2000.0) {
+      if (sample_ms > 0.05 && sample_ms <= 450.0) {
           if (!s_init) { s_ema = sample_ms; s_init = 1; }
-          else { s_ema = s_ema * 0.92 + sample_ms * 0.08; }
+          else { s_ema = s_ema * 0.88 + sample_ms * 0.12; }
       }
       return s_ema;
   }")
@@ -108,6 +126,7 @@
   sync-qy Int
   sync-qz Int
   sync-frame Int
+  sync-dirty Bool
   patch-frames (Array Int)
   wake-count Int
   wake-p0 (Array Float)
@@ -125,7 +144,7 @@
       (Array.replicate 256 &0.0f)
       0
       (Array.replicate 64 &0)
-      0 0 0 0
+      0 0 0 0 false
       (Array.replicate 125 &0)
       0
       (Array.replicate 128 &0.0f)
@@ -181,6 +200,7 @@
               (VoxelQueue.set-sync-qx! vq qx)
               (VoxelQueue.set-sync-qy! vq qy)
               (VoxelQueue.set-sync-qz! vq qz)
+              (VoxelQueue.set-sync-dirty! vq true)
               (when (< found-idx last-idx)
                 (do
                   (Array.aset! coords fb @(Array.unsafe-nth coords lb))
@@ -751,9 +771,14 @@
                (World.step-hysteresis @(World.win-cz world) @(Vector3.z cam-pos)))
           chunks (World.chunks world)
           pending (World.slot-pending world)
+          modified (World.slot-modified world)
+          fchunks (World.far-chunks world)
           noise (World.noise-state world)
           strata (World.strata world)
           archive (World.archive world)
+          far-dirty (Array.replicate 125 &false)
+          any-far-dirty false
+          evicted-count 0
           loaded-count 0
           any-gpu-change false]
       (do
@@ -762,8 +787,8 @@
         (World.set-win-cz! world cz)
 
         ;; Pass A (Frame-0 Evict & Instant GPU Slab Clear):
-        ;; Immediately archive & wipe any newly shifted toroidal slots on Frame 0 so underground
-        ;; caves/lakes/sand NEVER alias into the sky while waiting for budgeted Terrain.generate!
+        ;; Only RLE-archive & downsample chunks that were actually modified (`slot-modified == true`),
+        ;; eliminating 819k-voxel RLE compression & 13.1MB far-texture stalls on untouched procedural slabs!
         (for [ly 0 5]
           (for [lz 0 5]
             (for [lx 0 5]
@@ -782,58 +807,73 @@
                   (let [old-qx @(Chunk.coord-x current-chunk)
                         old-qy @(Chunk.coord-y current-chunk)
                         old-qz @(Chunk.coord-z current-chunk)
+                        was-mod? @(Array.unsafe-nth modified slot-idx)
                         p-old (Array.unsafe-raw (Chunk.voxel-data current-chunk))]
                     (do
-                      (when (> old-qx -900000)
+                      (when (and (> old-qx -900000) was-mod?)
                         (let [fslot (World.stamp-chunk-to-far! world old-qx old-qy old-qz p-old)
                               stamp (World.next-archive-stamp! world)]
                           (do
-                            (when (>= fslot 0)
-                              (let [fc (Array.unsafe-nth (World.far-chunks world) fslot)]
-                                (Renderer.update-far-chunk-texture eng ren @(Chunk.coord-x fc) @(Chunk.coord-y fc) @(Chunk.coord-z fc) (Chunk.voxel-data fc))))
+                            (when (and (>= fslot 0) (< fslot 125))
+                              (do
+                                (Array.aset! &far-dirty fslot true)
+                                (set! any-far-dirty true)))
                             (ChunkArchive.store! archive old-qx old-qy old-qz p-old stamp))))
                       (Chunk.set-coord-x! current-chunk -999999)
                       (Chunk.set-coord-y! current-chunk -999999)
                       (Chunk.set-coord-z! current-chunk -999999)
+                      (Array.aset! modified slot-idx false)
                       (Array.aset! pending slot-idx true)
                       (Renderer.clear-chunk-slot! eng ren tx ty tz)
+                      (set! evicted-count (inc evicted-count))
                       (set! any-gpu-change true))))))))
 
-        ;; Pass B: Stream bottom-to-top (`ly = 0 -> 4`) up to `max-loads` chunks per frame
-        (for [ly 0 5]
-          (for [lz 0 5]
-            (for [lx 0 5]
-              (when (< loaded-count max-loads)
-                (let [qx (- (+ cx lx) 2)
-                      qy (- (+ cy ly) 2)
-                      qz (- (+ cz lz) 2)
-                      tx (EngineState.positive-mod qx 5)
-                      ty (EngineState.positive-mod qy 5)
-                      tz (EngineState.positive-mod qz 5)
-                      slot-idx (+ tx (+ (* ty 5) (* tz 25)))
-                      current-chunk (Array.unsafe-nth chunks slot-idx)]
-                  (when (or @(Array.unsafe-nth pending slot-idx)
-                            (or (/= @(Chunk.coord-x current-chunk) qx)
-                                (or (/= @(Chunk.coord-y current-chunk) qy)
-                                    (/= @(Chunk.coord-z current-chunk) qz))))
-                    (let [p-data (Array.unsafe-raw (Chunk.voxel-data current-chunk))
-                          stamp (World.next-archive-stamp! world)]
-                      (do
-                        (Chunk.set-coord-x! current-chunk qx)
-                        (Chunk.set-coord-y! current-chunk qy)
-                        (Chunk.set-coord-z! current-chunk qz)
-                        (when (not (ChunkArchive.load! archive qx qy qz p-data stamp))
-                          (Terrain.generate! noise strata qx qy qz p-data))
-                        (Renderer.update-chunk-texture eng ren qx qy qz (Chunk.voxel-data current-chunk))
-                        (Array.aset! pending slot-idx false)
-                        (set! loaded-count (inc loaded-count))
-                        (set! any-gpu-change true)))))))))
-        (when any-gpu-change
-          (Renderer.pack-buffers-to-textures! eng ren))
-        (EngineState.stream-far-chunks-limit! world eng ren cam-pos (if (> max-loads 10) 125 1)))))
+        (when any-far-dirty
+          (for [fs 0 125]
+            (when @(Array.unsafe-nth &far-dirty fs)
+              (let [fc (Array.unsafe-nth fchunks fs)]
+                (Renderer.update-far-chunk-texture eng ren @(Chunk.coord-x fc) @(Chunk.coord-y fc) @(Chunk.coord-z fc) (Chunk.voxel-data fc))))))
+
+        ;; Pass B: Stream bottom-to-top (`ly = 0 -> 4`), pacing Frame-0 slab evictions to 1 load so frame time stays flat!
+        (let [budget (if snap? max-loads (if (> evicted-count 0) 1 max-loads))
+              far-budget (if snap? 125 (if (> evicted-count 0) 0 1))]
+          (do
+            (for [ly 0 5]
+              (for [lz 0 5]
+                (for [lx 0 5]
+                  (when (< loaded-count budget)
+                    (let [qx (- (+ cx lx) 2)
+                          qy (- (+ cy ly) 2)
+                          qz (- (+ cz lz) 2)
+                          tx (EngineState.positive-mod qx 5)
+                          ty (EngineState.positive-mod qy 5)
+                          tz (EngineState.positive-mod qz 5)
+                          slot-idx (+ tx (+ (* ty 5) (* tz 25)))
+                          current-chunk (Array.unsafe-nth chunks slot-idx)]
+                      (when (or @(Array.unsafe-nth pending slot-idx)
+                                (or (/= @(Chunk.coord-x current-chunk) qx)
+                                    (or (/= @(Chunk.coord-y current-chunk) qy)
+                                        (/= @(Chunk.coord-z current-chunk) qz))))
+                        (let [p-data (Array.unsafe-raw (Chunk.voxel-data current-chunk))
+                              stamp (World.next-archive-stamp! world)]
+                          (do
+                            (Chunk.set-coord-x! current-chunk qx)
+                            (Chunk.set-coord-y! current-chunk qy)
+                            (Chunk.set-coord-z! current-chunk qz)
+                            (when (not (ChunkArchive.load! archive qx qy qz p-data stamp))
+                              (Terrain.generate! noise strata qx qy qz p-data))
+                            (Renderer.update-chunk-texture eng ren qx qy qz (Chunk.voxel-data current-chunk))
+                            (Array.aset! modified slot-idx false)
+                            (Array.aset! pending slot-idx false)
+                            (set! loaded-count (inc loaded-count))
+                            (set! any-gpu-change true)))))))))
+            (when any-gpu-change
+              (Renderer.pack-buffers-to-textures! eng ren))
+            (when (and (> far-budget 0) (or snap? (and (= evicted-count 0) (= loaded-count 0))))
+              (EngineState.stream-far-chunks-limit! world eng ren cam-pos far-budget)))))))
 
   (defn stream-chunks! [world eng ren cam-pos]
-    (EngineState.stream-chunks-limit! world eng ren cam-pos 3))
+    (EngineState.stream-chunks-limit! world eng ren cam-pos 1))
 
   (defn create [title width height]
     (match (Engine.create title width height)
@@ -952,6 +992,7 @@
             qx @(VoxelQueue.sync-qx vq)
             qy @(VoxelQueue.sync-qy vq)
             qz @(VoxelQueue.sync-qz vq)
+            was-dirty? @(VoxelQueue.sync-dirty vq)
             tx (EngineState.positive-mod qx 5)
             ty (EngineState.positive-mod qy 5)
             tz (EngineState.positive-mod qz 5)
@@ -960,35 +1001,41 @@
             patched-after? (and (< slot-idx 125)
                                 (>= @(Array.unsafe-nth (VoxelQueue.patch-frames vq) slot-idx)
                                     @(VoxelQueue.sync-frame vq)))]
-        (if patched-after?
-          ;; A surgical CPU/GPU monolith erase or settle weld occurred since this async readback was requested;
-          ;; discard stale readback and re-enqueue chunk for a fresh sync!
-          (let [dummy (the (Ptr Float) (Arena.calloc-array (EngineState.scratch-arena state) 131072l))]
-            (do
-              (gpu-readback-consume-chunk dummy)
-              (VoxelQueue.enqueue-dirty-chunk! vq qx qy qz (+ @(EngineState.frame-count state) 2))))
-          (if (< slot-idx (Array.length chunks))
-            (let [chunk (Array.unsafe-nth chunks slot-idx)]
-              (if (and (= qx @(Chunk.coord-x chunk))
-                       (and (= qy @(Chunk.coord-y chunk))
-                            (= qz @(Chunk.coord-z chunk))))
-                (let [p-raw (Array.unsafe-raw (Chunk.voxel-data chunk))]
-                  (do
-                    (gpu-readback-consume-chunk p-raw)
-                    (let [fslot (World.stamp-chunk-to-far! world qx qy qz p-raw)]
-                      (when (>= fslot 0)
-                        (let [fc (Array.unsafe-nth (World.far-chunks world) fslot)]
-                          (Renderer.update-far-chunk-texture eng ren @(Chunk.coord-x fc) @(Chunk.coord-y fc) @(Chunk.coord-z fc) (Chunk.voxel-data fc)))))))
-                (let [dummy (the (Ptr Float) (Arena.calloc-array (EngineState.scratch-arena state) 131072l))]
-                  (do
-                    (gpu-readback-consume-chunk dummy)
-                    (ChunkArchive.store! (World.archive world) qx qy qz dummy (World.next-archive-stamp! world))
-                    (let [fslot (World.stamp-chunk-to-far! world qx qy qz dummy)]
-                      (when (>= fslot 0)
-                        (let [fc (Array.unsafe-nth (World.far-chunks world) fslot)]
-                          (Renderer.update-far-chunk-texture eng ren @(Chunk.coord-x fc) @(Chunk.coord-y fc) @(Chunk.coord-z fc) (Chunk.voxel-data fc)))))))))
+        (do
+          (VoxelQueue.set-sync-dirty! vq false)
+          (if patched-after?
+            ;; A surgical CPU/GPU monolith erase or settle weld occurred since this async readback was requested;
+            ;; discard stale readback and re-enqueue chunk for a fresh sync!
             (let [dummy (the (Ptr Float) (Arena.calloc-array (EngineState.scratch-arena state) 131072l))]
-              (gpu-readback-consume-chunk dummy)))))))
+              (do
+                (gpu-readback-consume-chunk dummy)
+                (VoxelQueue.enqueue-dirty-chunk! vq qx qy qz (+ @(EngineState.frame-count state) 2))))
+            (if (< slot-idx (Array.length chunks))
+              (let [chunk (Array.unsafe-nth chunks slot-idx)]
+                (if (and (= qx @(Chunk.coord-x chunk))
+                         (and (= qy @(Chunk.coord-y chunk))
+                              (= qz @(Chunk.coord-z chunk))))
+                  (let [p-raw (Array.unsafe-raw (Chunk.voxel-data chunk))
+                        changed? (gpu-readback-consume-chunk-diff p-raw)]
+                    (when (or was-dirty? changed?)
+                      (do
+                        (Array.aset! (World.slot-modified world) slot-idx true)
+                        (let [fslot (World.stamp-chunk-to-far! world qx qy qz p-raw)]
+                          (when (>= fslot 0)
+                            (let [fc (Array.unsafe-nth (World.far-chunks world) fslot)]
+                              (Renderer.update-far-chunk-texture eng ren @(Chunk.coord-x fc) @(Chunk.coord-y fc) @(Chunk.coord-z fc) (Chunk.voxel-data fc))))))))
+                  (let [dummy (the (Ptr Float) (Arena.calloc-array (EngineState.scratch-arena state) 131072l))]
+                    (do
+                      (gpu-readback-consume-chunk dummy)
+                      (when was-dirty?
+                        (do
+                          (ChunkArchive.store! (World.archive world) qx qy qz dummy (World.next-archive-stamp! world))
+                          (let [fslot (World.stamp-chunk-to-far! world qx qy qz dummy)]
+                            (when (>= fslot 0)
+                              (let [fc (Array.unsafe-nth (World.far-chunks world) fslot)]
+                                (Renderer.update-far-chunk-texture eng ren @(Chunk.coord-x fc) @(Chunk.coord-y fc) @(Chunk.coord-z fc) (Chunk.voxel-data fc)))))))))))
+              (let [dummy (the (Ptr Float) (Arena.calloc-array (EngineState.scratch-arena state) 131072l))]
+                (gpu-readback-consume-chunk dummy))))))))
 
   (defn register-inputs! [state]
     (let [input (EngineState.input state)]
@@ -1760,6 +1807,7 @@
                           (VoxelQueue.set-sync-qy! vq cy)
                           (VoxelQueue.set-sync-qz! vq cz)
                           (VoxelQueue.set-sync-frame! vq fc)
+                          (VoxelQueue.set-sync-dirty! vq false)
                           (Renderer.sync-chunk-async! platform-eng ren cx cy cz)))))))))))))
 
   (defn post-update! [state]
@@ -2614,7 +2662,7 @@
       (do
         (Engine.handle-resize platform-eng)
         (when (or (> @(VoxelQueue.count vq) 0) (> @(VoxelQueue.expl-count vq) 0))
-          (Renderer.set-solid-edt-dirty! ren 2))
+          (Renderer.set-solid-edt-dirty! ren 1))
         (Diagnostics.start-zone! diag "Renderer & Draw")
         (EngineState.update-gpu-uniforms state))))
 
@@ -2631,7 +2679,7 @@
   (defn post-render! [state]
     (let [platform-eng (EngineState.eng state)
           diag (EngineState.diag state)
-          raf-ms (* (Clock.unscaled-dt (EngineState.clock state)) 1000.0)
+          raf-ms (measure-raw-raf-ms!)
           ema-raf (step-raf-ema-ms! raf-ms)
           p-frames (ref-to-ptr (EngineState.frame-count state))
           curr-frames (Pointer.to-value p-frames)
@@ -2641,7 +2689,7 @@
         (Diagnostics.end-zone! diag "Renderer & Draw")
         (Engine.poll-events platform-eng)
         (Diagnostics.end-zone! diag "Total Frame Time")
-        (when (and (> raf-ms 0.05) (< raf-ms 2000.0))
+        (when (> raf-ms 0.05)
           (Diagnostics.record-ms! diag "GPU / rAF Wall-Clock" raf-ms))
         (Pointer.set p-frames next-frames)
         (when (= (Int.mod next-frames 300) 0)

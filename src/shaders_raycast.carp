@@ -638,9 +638,11 @@ fn probe_universal_succ(
     return vec4<f32>(0.0);
 }
 
-@compute @workgroup_size(1)
-fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    if (global_id.x > 0u) { return; }
+var<workgroup> sh_expl: array<vec4<f32>, 64>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(local_invocation_id) local_id: vec3<u32>) {
+    let lane = local_id.x;
     let hack0 = dummy0[0];
     let hack1 = dummy1[0];
     let hack4 = vec4<f32>(materials[0].id);
@@ -649,7 +651,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let hack8 = s_entities[0].pos_type;
     let hack9 = textureLoad(light_texture, vec3<i32>(0), 0);
     let hack10 = textureLoad(vel_texture, vec3<i32>(0), 0);
-    if (hack0.x == 9999.9) { hit_buffer[0] = hack1 + hack4 + hack6 + hack7 + hack8 + hack9 + hack10; }
+    if (lane == 0u && hack0.x == 9999.9) { hit_buffer[0] = hack1 + hack4 + hack6 + hack7 + hack8 + hack9 + hack10; }
 
     let ro = u.cam_pos.xyz;
     let rd = normalize(u.cam_dir.xyz);
@@ -659,7 +661,21 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let cz = round(u.cam_up.w);
     let box_min = vec3<f32>(cx - 2.0, cy - 2.0, cz - 2.0) * 32.0;
     let box_max = box_min + 160.0;
+    let ent_count_all = u32(max(0.0, u.entity_count));
+    var my_expl = vec4<f32>(0.0);
+    var jet_code: f32 = 0.0;
+    var jet_impact = ro;
+    let offsets = array<vec3<f32>, 7>(
+        vec3<f32>( 0.0,  0.0,  0.0),
+        vec3<f32>( 0.0,  0.8,  0.0),
+        vec3<f32>( 0.0, -0.8,  0.0),
+        vec3<f32>( 0.8,  0.0,  0.0),
+        vec3<f32>(-0.8,  0.0,  0.0),
+        vec3<f32>( 0.0,  0.0,  0.8),
+        vec3<f32>( 0.0,  0.0, -0.8)
+    );
 
+    if (lane == 0u) {
     let inv_rd = 1.0 / rd;
     let t0 = (box_min - ro) * inv_rd;
     let t1 = (box_max - ro) * inv_rd;
@@ -704,21 +720,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
     // -------------------------------------------------------------------------
     // 2. Dual Universal Tank Succ Probes -> hit_buffer[104] (Tank 0), hit_buffer[105] (Tank 1), & hit_buffer[1]
-    //    u.flask_pos.x = Tank 0 locked material ID (0 = empty)
-    //    u.flask_pos.y = Tank 1 locked material ID (0 = empty)
-    //    u.flask_pos.z = 1.0 when [R] Double-Succ is held (separates Tank 1 target from Tank 0 when unlocked)
-    //    u.flask_pos.w = active offhand tank index (0.0 or 1.0)
-    //    u.flask_action.w = active spit ballistic phase (0 = Solid, 1 = Liquid, 2 = Gas)
     // -------------------------------------------------------------------------
-    let offsets = array<vec3<f32>, 7>(
-        vec3<f32>( 0.0,  0.0,  0.0),
-        vec3<f32>( 0.0,  0.8,  0.0),
-        vec3<f32>( 0.0, -0.8,  0.0),
-        vec3<f32>( 0.8,  0.0,  0.0),
-        vec3<f32>(-0.8,  0.0,  0.0),
-        vec3<f32>( 0.0,  0.0,  0.8),
-        vec3<f32>( 0.0,  0.0, -0.8)
-    );
     let rig_slot = i32(round(u.flask_action.w));
     let t0_lock = round(max(0.0, u.flask_pos.x));
     let t1_lock = round(max(0.0, u.flask_pos.y));
@@ -733,9 +735,6 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
     // -------------------------------------------------------------------------
     // 3. Phase-Tailored LMB Ballistic / Cone Arc -> hit_buffer[2]
-    //    Slot 0 (Solid Sack):   Heavy lob (speed 21, loft +2.2, grav -22), ignores water so you can pack bridges!
-    //    Slot 1 (Liquid Flask): High-pressure parabolic stream (speed 26, loft +1.8, grav -18)
-    //    Slot 2 (Gas Bellows):  Buoyant flamethrower/gust cone (speed 19, grav +1.6) that sweeps 2..9m in open air!
     // -------------------------------------------------------------------------
     let right_n = normalize(u.cam_right.xyz);
     let up_n    = normalize(u.cam_up.xyz);
@@ -749,18 +748,16 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     } else if (rig_slot == 2) {
         jvel = rd * 19.0 + vec3<f32>(0.0, 0.6, 0.0);
         jgrav = 1.6;
-        // Sweep open-air gas/fire bloom continuously along the 2m..9m cone at 60 Hz!
         max_jsteps = 5 + i32(15.0 * fract(u.time * 11.37));
     }
     let jdt: f32 = 0.024;
-    let ent_count = u32(max(0.0, u.entity_count));
+    let ent_count = ent_count_all;
 
-    var jet_code: f32 = 0.0;
-    var jet_impact = jpos;
+    jet_code = 0.0;
+    jet_impact = jpos;
 
     for (var step = 0; step < 88; step = step + 1) {
         if (step >= max_jsteps) {
-            // Gas Bellows open-air plume bloom!
             jet_impact = jpos;
             jet_code = 1.0;
             break;
@@ -787,6 +784,8 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             for (var ei: u32 = 0u; ei < ent_count && ei < 256u; ei = ei + 1u) {
                 let e = s_entities[ei];
                 let pl = jpos - e.pos_type.xyz;
+                let r_cull = select(max(e.extents_rad.x, max(e.extents_rad.y, e.extents_rad.z)) * 1.75, e.extents_rad.w * 1.85, e.pos_type.w < 0.5 || e.pos_type.w >= 1.5) + hit_pad;
+                if (dot(pl, pl) > r_cull * r_cull) { continue; }
                 var ed: f32 = 1000.0;
                 if (e.pos_type.w > 4.5) {
                     ed = length(vec3<f32>(pl.x, pl.y * 0.56, pl.z)) - e.extents_rad.w;
@@ -903,14 +902,16 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     }
 
     hit_buffer[3] = vec4<f32>(f32(snuff_mask), hit_sol_mat, hit_stress, splash_mat);
+    } // end if (lane == 0u) — Sections 1..4
 
     // -------------------------------------------------------------------------
     // 5. Ditto-Amoeba Chemoreception & Contact Hazard Probe -> hit_buffer[4 .. 35]
+    //    Parallelized across Wave64 lanes 1..16 (1 creature per lane!)
     //    Slot k (0..15):
     //      hit_buffer[4 + 2*k] = vec4(best_snack_x, best_snack_y, best_snack_z, best_snack_mat)
     //      hit_buffer[5 + 2*k] = vec4(touch_liq_mat, touch_gas_mat, touch_igniter, touch_extinguisher)
     // -------------------------------------------------------------------------
-    for (var ak: u32 = 0u; ak < 16u; ak = ak + 1u) {
+    for (var ak: u32 = select(16u, lane - 1u, lane >= 1u && lane <= 16u); ak < 16u; ak = 16u) {
         let c_info = u.critter_lights[ak];
         let out_smell = 4u + ak * 2u;
         let out_touch = 5u + ak * 2u;
@@ -1060,6 +1061,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     // 6. Player CA Contact Probe -> hit_buffer[36] (feet + torso + head)
     //    vec4(touch_liq_mat, touch_gas_mat, touch_igniter, touch_healing)
     // -------------------------------------------------------------------------
+    if (lane == 0u) {
     var p_liq: f32 = 0.0;
     var p_gas: f32 = 0.0;
     var p_ign: f32 = 0.0;
@@ -1113,9 +1115,11 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         }
     }
     hit_buffer[36u] = vec4<f32>(p_liq, p_gas, p_ign, p_heal);
+    } // end if (lane == 0u) — Section 6
 
     // -------------------------------------------------------------------------
     // 7. 16-Slot Cave Hopper Probes -> hit_buffer[37 .. 52]
+    //    Parallelized across Wave64 lanes 17..32 (1 hopper per lane!)
     //    vec4(touch_liq_mat, touch_gas_mat, has_los_or_chemo_angle, touch_ign_or_shock)
     // -------------------------------------------------------------------------
     let hop_offs = array<vec3<f32>, 5>(
@@ -1125,7 +1129,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         vec3<f32>(0.85, 0.0, 0.0),
         vec3<f32>(0.0, 0.0, 0.85)
     );
-    for (var hk: u32 = 0u; hk < 16u; hk = hk + 1u) {
+    for (var hk: u32 = select(16u, lane - 17u, lane >= 17u && lane <= 32u); hk < 16u; hk = 16u) {
         let hinfo = u.hopper_pos[hk];
         let out_h = 37u + hk;
         if (hinfo.w < 0.05) {
@@ -1216,10 +1220,11 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
     // -------------------------------------------------------------------------
     // 8. 4-Slot Ecomancer Probes + 16.5m Element Supply Scanner -> hit_buffer[53 .. 60]
+    //    Parallelized across Wave64 lanes 33..36 (1 mancer per lane!)
     //    hit_buffer[53 + mk*2] = vec4(touch_liq, touch_gas, has_los, touch_ign)
     //    hit_buffer[54 + mk*2] = vec4(supply_x, supply_y, supply_z, supply_amt)
     // -------------------------------------------------------------------------
-    for (var mk: u32 = 0u; mk < 4u; mk = mk + 1u) {
+    for (var mk: u32 = select(4u, lane - 33u, lane >= 33u && lane <= 36u); mk < 4u; mk = 4u) {
         let minfo = u.mancer_pos[mk];
         let mspec = u.mancer_mat[mk];
         let out_m0 = 53u + mk * 2u;
@@ -1481,6 +1486,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     //     [80..95]  = 16-slot hopper_pos[0..15] local vel_texture
     //     [96..103] = 8-slot matches[0..7] local vel_texture
     // -------------------------------------------------------------------------
+    if (lane == 0u) {
     let p_torso = ro - vec3<f32>(0.0, 0.55, 0.0);
     hit_buffer[61] = sample_entity_vel(p_torso, box_min, box_max);
 
@@ -1527,8 +1533,23 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             if (ev.w > best_expl.w) { best_expl = ev; }
         }
     }
+    my_expl = best_expl;
+
+    // Player local hydrodynamic probe -> hit_buffer[106..107]
+    let p_body = ro - vec3<f32>(0.0, 0.85, 0.0);
+    let p_hp = sample_hydro_pair(p_body, 0.85, box_min, box_max);
+    hit_buffer[106] = p_hp.flow;
+    hit_buffer[107] = p_hp.hydro;
+    } // end if (lane == 0u)
+
+    // -------------------------------------------------------------------------
+    // Parallel Wave64 Tail (64 lanes concurrently!):
+    //   - 128 rotating detonation probes (2 per lane)
+    //   - 40 entity velocity probes (lanes 0..39, 1 per lane)
+    //   - 256 entity hydrodynamic + Archimedes buoyancy probes (4 per lane!)
+    // -------------------------------------------------------------------------
     let det_seed = select(floor(u.time * 60.0), u.pad2, u.pad2 > 0.5);
-    for (var pi: u32 = 0u; pi < 128u; pi = pi + 1u) {
+    for (var pi: u32 = lane; pi < 128u; pi = pi + 64u) {
         let pf_i = f32(pi) + det_seed * 19.0;
         let phi = pf_i * 2.399963;
         let z_u = fract(pf_i * 0.381966) * 1.90 - 0.95;
@@ -1541,33 +1562,42 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             let pv = get_vel_world(sp);
             if (pv.w >= 4.3) {
                 let yld = clamp((pv.w - 4.4) / 1.5, 0.45, 1.10);
-                if (yld > best_expl.w) {
-                    best_expl = vec4<f32>(sp, yld);
+                if (yld > my_expl.w) {
+                    my_expl = vec4<f32>(sp, yld);
                 }
             }
         }
     }
-    hit_buffer[63] = best_expl;
-
-    for (var ck: u32 = 0u; ck < 16u; ck = ck + 1u) {
-        let cl = u.critter_lights[ck];
-        if (abs(cl.w) > 0.05) {
-            hit_buffer[64u + ck] = sample_entity_vel(cl.xyz, box_min, box_max);
-        } else {
-            hit_buffer[64u + ck] = vec4<f32>(0.0);
+    sh_expl[lane] = my_expl;
+    workgroupBarrier();
+    if (lane == 0u) {
+        var top_expl = sh_expl[0];
+        for (var k: u32 = 1u; k < 64u; k = k + 1u) {
+            let cand = sh_expl[k];
+            if (cand.w > top_expl.w) {
+                top_expl = cand;
+            }
         }
+        hit_buffer[63] = top_expl;
     }
 
-    for (var hk: u32 = 0u; hk < 16u; hk = hk + 1u) {
+    if (lane < 16u) {
+        let cl = u.critter_lights[lane];
+        if (abs(cl.w) > 0.05) {
+            hit_buffer[64u + lane] = sample_entity_vel(cl.xyz, box_min, box_max);
+        } else {
+            hit_buffer[64u + lane] = vec4<f32>(0.0);
+        }
+    } else if (lane < 32u) {
+        let hk = lane - 16u;
         let hp = u.hopper_pos[hk];
         if (hp.w > 0.05) {
             hit_buffer[80u + hk] = sample_entity_vel(hp.xyz, box_min, box_max);
         } else {
             hit_buffer[80u + hk] = vec4<f32>(0.0);
         }
-    }
-
-    for (var mi: u32 = 0u; mi < 8u; mi = mi + 1u) {
+    } else if (lane < 40u) {
+        let mi = lane - 32u;
         let m = u.matches[mi];
         if (m.w > 0.01) {
             hit_buffer[96u + mi] = sample_entity_vel(m.xyz, box_min, box_max);
@@ -1576,14 +1606,8 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         }
     }
 
-    // 11. Hydrodynamic Flow, -grad(P) Nozzle Launch & Archimedes Buoyancy Probes -> hit_buffer[106..619]
-    let p_body = ro - vec3<f32>(0.0, 0.85, 0.0);
-    let p_hp = sample_hydro_pair(p_body, 0.85, box_min, box_max);
-    hit_buffer[106] = p_hp.flow;
-    hit_buffer[107] = p_hp.hydro;
-
-    let hydro_ent_lim = min(ent_count, 256u);
-    for (var ei: u32 = 0u; ei < 256u; ei = ei + 1u) {
+    let hydro_ent_lim = min(ent_count_all, 256u);
+    for (var ei: u32 = lane; ei < 256u; ei = ei + 64u) {
         let out_base = 108u + 2u * ei;
         if (ei < hydro_ent_lim) {
             let e = s_entities[ei];

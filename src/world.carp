@@ -25,6 +25,7 @@
   carved-gold-z Float
   carve-count Int
   carve-events (Array Float)
+  carve-age (Array Int)
   mono-active-cnt Int
   mono-alive (Array Bool)
   mono-idx (Array Uint64)
@@ -35,6 +36,7 @@
   win-cy Int
   win-cz Int
   slot-pending (Array Bool)
+  slot-modified (Array Bool)
 ])(deftype ChunkCoord [x Int y Int z Int])
 
 (deftemplate world-l0-decode-scratch-ptr (Fn [] (Ptr Float))
@@ -177,6 +179,7 @@
         (World.init world-chunks far-chunks 32 noise-state strata archive 0 0 0.0f 0.0f 0.0f
           0
           (Array.replicate 64 &0.0f)
+          (Array.replicate 16 &0)
           0
           (Array.replicate 16 &false)
           (Array.replicate 16 &(Uint64.from-long 0l))
@@ -184,6 +187,7 @@
           (Array.replicate 16 &0)
           (Array.replicate 768 &0.0)
           1 1 1
+          (Array.replicate 125 &false)
           (Array.replicate 125 &false)))))
 
   ;; +/- 6.0m deadband past 32m chunk borders prevents jump/bob boundary thrashing (snaps on >48m warps)
@@ -202,6 +206,7 @@
   (defn record-carve! [world hx hy hz signed-r]
     (let [cnt @(World.carve-count world)
           evs (World.carve-events world)
+          ages (World.carve-age world)
           fx (Double.to-float hx)
           fy (Double.to-float hy)
           fz (Double.to-float hz)
@@ -222,13 +227,18 @@
                     dy (- fy ey)
                     dz (- fz ez)
                     d2 (+ (+ (* dx dx) (* dy dy)) (* dz dz))]
-                (when (< d2 2.25f)
-                  (let [new-ar (if (> ar ear) (+ ar 0.25f) (+ ear 0.25f))
+                (when (< d2 20.25f)
+                  (let [dist (Float.sqrt d2)
+                        span-r (* 0.5f (+ dist (+ ar ear)))
+                        max-single (if (> ar ear) ar ear)
+                        new-ar (Float.clamp 0.5f 9.0f (if (> span-r max-single) span-r max-single))
+                        shift (if (> dist 0.001f) (* 0.5f (/ (- (+ dist ar) ear) dist)) 0.5f)
+                        t-c (Float.clamp 0.0f 1.0f shift)
                         new-sr (if (or (< fr 0.0f) (< er 0.0f)) (- 0.0f new-ar) new-ar)]
                     (do
-                      (Array.aset! evs b (* 0.5f (+ fx ex)))
-                      (Array.aset! evs (+ b 1) (* 0.5f (+ fy ey)))
-                      (Array.aset! evs (+ b 2) (* 0.5f (+ fz ez)))
+                      (Array.aset! evs b (+ ex (* dx t-c)))
+                      (Array.aset! evs (+ b 1) (+ ey (* dy t-c)))
+                      (Array.aset! evs (+ b 2) (+ ez (* dz t-c)))
                       (Array.aset! evs (+ b 3) new-sr)
                       (set! merged? true)))))))
           (when (and (not merged?) (< cnt 16))
@@ -238,7 +248,46 @@
                 (Array.aset! evs (+ b 1) fy)
                 (Array.aset! evs (+ b 2) fz)
                 (Array.aset! evs (+ b 3) fr)
+                (Array.aset! ages cnt 0)
                 (World.set-carve-count! world (+ cnt 1)))))))))
+
+  ;; Advances carve settle ages and pops AT MOST ONE settled (`age >= 2`, or queue `>= 10`) carve region per frame!
+  (defn pop-ready-carve! [world out-ev]
+    (let [cnt @(World.carve-count world)]
+      (if (<= cnt 0)
+        false
+        (let [evs (World.carve-events world)
+              ages (World.carve-age world)
+              best-i -1
+              best-age -1]
+          (do
+            (for [i 0 cnt]
+              (let [na (+ @(Array.unsafe-nth ages i) 1)]
+                (do
+                  (Array.aset! ages i na)
+                  (when (and (or (>= na 2) (>= cnt 10)) (> na best-age))
+                    (do
+                      (set! best-age na)
+                      (set! best-i i))))))
+            (if (< best-i 0)
+              false
+              (let [fb (* best-i 4)
+                    last-i (- cnt 1)
+                    lb (* last-i 4)]
+                (do
+                  (Array.aset! out-ev 0 @(Array.unsafe-nth evs fb))
+                  (Array.aset! out-ev 1 @(Array.unsafe-nth evs (+ fb 1)))
+                  (Array.aset! out-ev 2 @(Array.unsafe-nth evs (+ fb 2)))
+                  (Array.aset! out-ev 3 @(Array.unsafe-nth evs (+ fb 3)))
+                  (when (< best-i last-i)
+                    (do
+                      (Array.aset! evs fb @(Array.unsafe-nth evs lb))
+                      (Array.aset! evs (+ fb 1) @(Array.unsafe-nth evs (+ lb 1)))
+                      (Array.aset! evs (+ fb 2) @(Array.unsafe-nth evs (+ lb 2)))
+                      (Array.aset! evs (+ fb 3) @(Array.unsafe-nth evs (+ lb 3)))
+                      (Array.aset! ages best-i @(Array.unsafe-nth ages last-i))))
+                  (World.set-carve-count! world last-i)
+                  true))))))))
 
   (defn monolith-slot-by-idx [world eidx egen]
     (if (<= @(World.mono-active-cnt world) 0)
@@ -424,7 +473,9 @@
                                     (Pointer.set (Pointer.add p-data (Long.from-int offset)) mat-id))
                                   (set! chunk-modified true)))))))))
                   (when chunk-modified
-                    (Array.push-back! &modified (ChunkCoord.init qx qy qz))))))))
+                    (do
+                      (Array.aset! (World.slot-modified world) i true)
+                      (Array.push-back! &modified (ChunkCoord.init qx qy qz)))))))))
         (when (> gold-cnt 0)
           (let [prev-c @(World.carved-gold-count world)
                 tot-c (+ prev-c gold-cnt)

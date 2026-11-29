@@ -77,7 +77,6 @@ struct FragmentOutput {
 @group(0) @binding(12) var far_solid_texture: texture_3d<f32>;
 @group(0) @binding(13) var rigid_brick_texture: texture_3d<f32>;
 @group(0) @binding(14) var media_texture: texture_3d<f32>;
-@group(0) @binding(15) var light_sh1_texture: texture_3d<f32>;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -1209,20 +1208,32 @@ fn eval_monolith_sdf(p_local: vec3<f32>, q_xyz: vec3<f32>, bound_r: f32, com_bri
     return raw_g * select(0.82, 0.62, raw_g < 2.2);
 }
 
-fn map_entities_dist(p: vec3<f32>, active_mask: u32) -> f32 {
+fn map_entities_dist(p: vec3<f32>, active_mask: vec4<u32>) -> f32 {
     var rigid_d = 10000.0;
     var chunk_d = 10000.0;
     var amoeba_d = 10000.0;
     let count = u32(u.entity_count);
     var has_jiggle = false;
     var jiggle = 0.0;
-    var m: u32 = active_mask & 0x7fffffffu;
-    var tail_i: u32 = select(count, 31u, (active_mask & 0x80000000u) != 0u);
+    var m0: u32 = active_mask.x;
+    var m1: u32 = active_mask.y;
+    var m2: u32 = active_mask.z;
+    var m3: u32 = active_mask.w & 0x7fffffffu;
+    var tail_i: u32 = select(count, 127u, (active_mask.w & 0x80000000u) != 0u);
     loop {
         var i: u32 = 0u;
-        if (m != 0u) {
-            i = firstTrailingBit(m);
-            m = m & (m - 1u);
+        if (m0 != 0u) {
+            i = firstTrailingBit(m0);
+            m0 = m0 & (m0 - 1u);
+        } else if (m1 != 0u) {
+            i = 32u + firstTrailingBit(m1);
+            m1 = m1 & (m1 - 1u);
+        } else if (m2 != 0u) {
+            i = 64u + firstTrailingBit(m2);
+            m2 = m2 & (m2 - 1u);
+        } else if (m3 != 0u) {
+            i = 96u + firstTrailingBit(m3);
+            m3 = m3 & (m3 - 1u);
         } else if (tail_i < count) {
             i = tail_i;
             tail_i = tail_i + 1u;
@@ -1295,7 +1306,7 @@ fn map_entities_dist(p: vec3<f32>, active_mask: u32) -> f32 {
 
 fn map_entities_full(
     p: vec3<f32>,
-    active_mask: u32,
+    active_mask: vec4<u32>,
     out_color: ptr<function, vec3<f32>>,
     out_kind: ptr<function, f32>,
     out_fill: ptr<function, f32>,
@@ -1324,13 +1335,25 @@ fn map_entities_full(
     let count = u32(u.entity_count);
     var has_jiggle = false;
     var jiggle = 0.0;
-    var m: u32 = active_mask & 0x7fffffffu;
-    var tail_i: u32 = select(count, 31u, (active_mask & 0x80000000u) != 0u);
+    var m0: u32 = active_mask.x;
+    var m1: u32 = active_mask.y;
+    var m2: u32 = active_mask.z;
+    var m3: u32 = active_mask.w & 0x7fffffffu;
+    var tail_i: u32 = select(count, 127u, (active_mask.w & 0x80000000u) != 0u);
     loop {
         var i: u32 = 0u;
-        if (m != 0u) {
-            i = firstTrailingBit(m);
-            m = m & (m - 1u);
+        if (m0 != 0u) {
+            i = firstTrailingBit(m0);
+            m0 = m0 & (m0 - 1u);
+        } else if (m1 != 0u) {
+            i = 32u + firstTrailingBit(m1);
+            m1 = m1 & (m1 - 1u);
+        } else if (m2 != 0u) {
+            i = 64u + firstTrailingBit(m2);
+            m2 = m2 & (m2 - 1u);
+        } else if (m3 != 0u) {
+            i = 96u + firstTrailingBit(m3);
+            m3 = m3 & (m3 - 1u);
         } else if (tail_i < count) {
             i = tail_i;
             tail_i = tail_i + 1u;
@@ -1625,8 +1648,27 @@ fn sample_gi_world(q: vec3<f32>) -> vec3<f32> {
     return textureSampleLevel(light_texture, voxel_sampler, wrap_world_uvw(q), 0.0).rgb;
 }
 
-fn sample_gi_sh1_world(q: vec3<f32>) -> vec4<f32> {
-    return textureSampleLevel(light_sh1_texture, detail_sampler, fract(q * (1.0 / 160.0)), 0.0);
+fn eval_gi_l1_world(p_surf: vec3<f32>, surf_n: vec3<f32>, c_gi: vec3<f32>) -> vec4<f32> {
+    let q = p_surf + surf_n * 0.72;
+    let qc = sample_gi_world(q);
+    let c_lum = max(dot(abs(qc), vec3<f32>(0.3333)), dot(abs(c_gi), vec3<f32>(0.3333)));
+    if (c_lum < 0.014) {
+        return vec4<f32>(surf_n, 0.0);
+    }
+    let sx = select(1.35, -1.35, surf_n.x < 0.0);
+    let sy = select(1.35, -1.35, surf_n.y < 0.0);
+    let sz = select(1.35, -1.35, surf_n.z < 0.0);
+    let c_s = dot(qc, vec3<f32>(0.3333));
+    let dx = (dot(sample_gi_world(q + vec3<f32>(sx, 0.0, 0.0)), vec3<f32>(0.3333)) - c_s) / sx;
+    let dy = (dot(sample_gi_world(q + vec3<f32>(0.0, sy, 0.0)), vec3<f32>(0.3333)) - c_s) / sy;
+    let dz = (dot(sample_gi_world(q + vec3<f32>(0.0, 0.0, sz)), vec3<f32>(0.3333)) - c_s) / sz;
+    let g_raw = vec3<f32>(dx, dy, dz);
+    let g_len = length(g_raw);
+    if (g_len < 0.0015) {
+        return vec4<f32>(surf_n, 0.0);
+    }
+    let kappa = clamp((g_len * 1.35) / max(c_lum * 0.85 + 0.04, 0.04), 0.0, 1.0);
+    return vec4<f32>(g_raw / g_len, kappa);
 }
 
 fn sample_meniscus_normal(p: vec3<f32>, v_flow: vec3<f32>, l_spd: f32, solid_dist: f32, t_dist: f32, out_ripple: ptr<function, f32>) -> vec3<f32> {
@@ -2518,7 +2560,7 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                 if (rs_c > 0.02 && u.bh_col[bk].w >= -0.5) {
                     let oc_b = bp.xyz - ro;
                     let proj_b = dot(oc_b, rd);
-                    let r_inf = rs_c * 20.0 + 6.0;
+                    let r_inf = rs_c * 13.0 + 3.8;
                     if (proj_b + r_inf > 0.0) {
                         let perp2_b = max(0.0, dot(oc_b, oc_b) - proj_b * proj_b);
                         if (perp2_b < r_inf * r_inf) {
@@ -2529,7 +2571,7 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
             }
         }
         
-        for (var step = 0; step < 288; step = step + 1) {
+        for (var step = 0; step < 256; step = step + 1) {
             if ((bh_mask == 0u && t > t_far - 0.55) || t > 142.0) {
                 break;
             }
@@ -2583,12 +2625,16 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                         let bp = u.bh_pos[bk];
                         let rs_s = abs(bp.w);
                         let rb_s = length(p - bp.xyz);
-                        let r_inf_s = rs_s * 20.0 + 6.0;
-                        if (rb_s < r_inf_s) {
-                            let bh_step = clamp(max(0.048, rs_s * 0.11) + max(0.0, rb_s - rs_s * 1.15) * 0.20, 0.048, 0.68);
+                        let r_disk_s = rs_s * 6.8 + 0.8;
+                        let r_inf_s = rs_s * 13.0 + 3.8;
+                        if (rb_s < r_disk_s) {
+                            let bh_step = clamp(max(0.055, rs_s * 0.12) + max(0.0, rb_s - rs_s * 1.15) * 0.22, 0.055, 0.65);
                             step_len = min(step_len, bh_step);
+                        } else if (rb_s < r_inf_s) {
+                            let far_bh = clamp(0.65 + (rb_s - r_disk_s) * 0.42, 0.65, 3.6);
+                            step_len = min(step_len, far_bh);
                         } else {
-                            step_len = min(step_len, max(0.68, rb_s - r_inf_s + 0.25));
+                            step_len = min(step_len, max(0.85, rb_s - r_disk_s));
                         }
                     }
                 }
@@ -2683,14 +2729,12 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                     let sun_vis_m = clamp(u.sun_dir.y * 4.0, 0.0, 1.0) * m_sky;
                     let h_sun = normalize(-cur_rd + light_dir + vec3<f32>(0.0001));
                     var spec_glint = vec3<f32>(1.0, 0.95, 0.84) * pow(max(dot(liq_n, h_sun), 0.0), opt.spec_power) * sun_vis_m * 2.4;
-                    let m_sh1 = sample_gi_sh1_world(p + liq_n * 0.85);
-                    let m_sh1_len = length(m_sh1.xyz);
-                    if (m_sh1_len > 0.02) {
-                        let gi_pos_m = max(vec3<f32>(0.0), l_gi);
-                        let gi_peak_m = max(gi_pos_m.r, max(gi_pos_m.g, gi_pos_m.b));
-                        if (gi_peak_m > 0.03) {
-                            let m_l1_dir = m_sh1.xyz / m_sh1_len;
-                            let h_gi_m = normalize(-cur_rd + m_l1_dir + vec3<f32>(0.0001));
+                    let gi_pos_m = max(vec3<f32>(0.0), l_gi);
+                    let gi_peak_m = max(gi_pos_m.r, max(gi_pos_m.g, gi_pos_m.b));
+                    if (gi_peak_m > 0.03) {
+                        let m_sh1 = eval_gi_l1_world(p, liq_n, l_gi);
+                        if (m_sh1.w > 0.04) {
+                            let h_gi_m = normalize(-cur_rd + m_sh1.xyz + vec3<f32>(0.0001));
                             let gi_tight = pow(max(dot(liq_n, h_gi_m), 0.0), max(24.0, opt.spec_power * 0.58));
                             let gi_broad = pow(max(dot(liq_n, h_gi_m), 0.0), 14.0) * 0.16;
                             spec_glint += gi_pos_m * (gi_tight * 1.65 + gi_broad) * clamp(m_sh1.w * 1.35, 0.15, 1.0);
@@ -2888,7 +2932,7 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                         let is_pinch = bp.w < 0.0;
                         let rel_b = p - bp.xyz;
                         let rb = length(rel_b);
-                        let r_inf = rs * 20.0 + 6.0;
+                        let r_inf = rs * 13.0 + 3.8;
                         let cam_dist = length(ro - bp.xyz);
 
                         if (rb < r_inf && rb > 0.02) {
@@ -3131,11 +3175,11 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                 let ambient = mix(cave_amb_col, mix(gnd_amb_col, sky_amb_col, hemi), sky_exposure) * ao;
                 let direct = vec3<f32>(1.0, 0.95, 0.85) * diffuse * sha * sun_intensity;
 
-                // 3D Radiance Cascades L0 + L1 Spherical Harmonics Cave GI (with directional Negative Darklight!)
-                let sh1_sample = sample_gi_sh1_world(p + raw_normal * 0.65);
-                let sh1_len = length(sh1_sample.xyz);
-                let sh1_dir = select(normal, sh1_sample.xyz / max(sh1_len, 0.0001), sh1_len > 0.002);
-                let sh1_kappa = clamp(sh1_sample.w, 0.0, 1.0);
+                // Two-Scale Cellular Flood Cave GI (160^3 1m Near + 40^3 4m Macro) + Gradient Directional Relief & Darklight!
+                let sh1_sample = eval_gi_l1_world(p, raw_normal, light_sample.rgb);
+                let sh1_dir = sh1_sample.xyz;
+                let sh1_kappa = sh1_sample.w;
+                let sh1_len = sh1_kappa;
 
                 let gi_lift_rgb = sample_gi_world(p + normal * 0.55);
                 let pos_gi_base = max(vec3<f32>(0.0), light_sample.rgb * 0.42 + gi_lift_rgb * 0.58);
@@ -3298,15 +3342,15 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
         }
 
         if (u.entity_count > 0.5) {
-            var active_mask: u32 = 0u;
+            var active_mask = vec4<u32>(0u);
             var min_ent_t: f32 = voxel_hit_t;
             var max_ent_t: f32 = t_start;
-            let refr_pad = select(0.0, 0.55, meniscus_t < voxel_hit_t) + select(0.0, 3.8, bh_mask != 0u);
+            let refr_pad = select(0.0, 0.55, meniscus_t < voxel_hit_t);
+            let has_bh_seg = (bh_mask != 0u) && (bh_lens_t < voxel_hit_t);
+            let seg0_end = select(voxel_hit_t, min(voxel_hit_t, bh_lens_t + 0.65), has_bh_seg);
             let ent_count = u32(u.entity_count);
             for (var ei: u32 = 0u; ei < ent_count; ei = ei + 1u) {
                 let e = s_entities[ei];
-                let oc = e.pos_type.xyz - ro;
-                let proj = dot(oc, rd);
                 var r_bound: f32 = e.extents_rad.w * 1.38 + 0.26 + refr_pad;
                 if (e.pos_type.w < -1.5) {
                     r_bound = e.extents_rad.w + 1.15 + refr_pad;
@@ -3317,34 +3361,71 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                 } else if (e.pos_type.w >= 0.5 && e.pos_type.w < 1.5) {
                     r_bound = length(e.extents_rad.xyz) + 0.10 + refr_pad;
                 }
-                if (proj + r_bound > t_start && proj - r_bound < voxel_hit_t) {
-                    let perp2 = dot(oc, oc) - proj * proj;
-                    let r2 = r_bound * r_bound;
-                    if (perp2 < r2) {
-                        let thc = sqrt(r2 - perp2);
-                        let t0 = max(t_start, proj - thc);
-                        let t1 = min(voxel_hit_t, proj + thc);
+                let r2 = r_bound * r_bound;
+                var hit_seg = false;
+
+                // Segment 0: Camera ray [t_start, seg0_end]
+                let oc0 = e.pos_type.xyz - ro;
+                let proj0 = dot(oc0, rd);
+                if (proj0 + r_bound > t_start && proj0 - r_bound < seg0_end) {
+                    let perp2_0 = dot(oc0, oc0) - proj0 * proj0;
+                    if (perp2_0 < r2) {
+                        let thc0 = sqrt(r2 - perp2_0);
+                        let t0 = max(t_start, proj0 - thc0);
+                        let t1 = min(seg0_end, proj0 + thc0);
                         if (t0 <= t1) {
-                            if (ei < 31u) {
-                                active_mask = active_mask | (1u << ei);
-                            } else {
-                                active_mask = active_mask | 0x80000000u;
-                            }
+                            hit_seg = true;
                             min_ent_t = min(min_ent_t, t0);
                             max_ent_t = max(max_ent_t, t1);
                         }
                     }
                 }
+
+                // Segment 1: Post-periapsis Black Hole lensed ray [bh_lens_t, voxel_hit_t] (zero global +3.8m bloat!)
+                if (has_bh_seg) {
+                    let oc1 = e.pos_type.xyz - bh_lens_p;
+                    let proj1 = dot(oc1, bh_lens_rd);
+                    let r_lens = r_bound + 0.35;
+                    let r2_lens = r_lens * r_lens;
+                    let seg1_len = voxel_hit_t - bh_lens_t;
+                    if (proj1 + r_lens > -0.35 && proj1 - r_lens < seg1_len) {
+                        let perp2_1 = dot(oc1, oc1) - proj1 * proj1;
+                        if (perp2_1 < r2_lens) {
+                            let thc1 = sqrt(r2_lens - perp2_1);
+                            let t0_l = max(bh_lens_t, bh_lens_t + proj1 - thc1);
+                            let t1_l = min(voxel_hit_t, bh_lens_t + proj1 + thc1);
+                            if (t0_l <= t1_l) {
+                                hit_seg = true;
+                                min_ent_t = min(min_ent_t, t0_l);
+                                max_ent_t = max(max_ent_t, t1_l);
+                            }
+                        }
+                    }
+                }
+
+                if (hit_seg) {
+                    if (ei < 32u) {
+                        active_mask.x = active_mask.x | (1u << ei);
+                    } else if (ei < 64u) {
+                        active_mask.y = active_mask.y | (1u << (ei - 32u));
+                    } else if (ei < 96u) {
+                        active_mask.z = active_mask.z | (1u << (ei - 64u));
+                    } else if (ei < 127u) {
+                        active_mask.w = active_mask.w | (1u << (ei - 96u));
+                    } else {
+                        active_mask.w = active_mask.w | 0x80000000u;
+                    }
+                }
             }
 
-            if (active_mask != 0u) {
+            if (any(active_mask != vec4<u32>(0u))) {
                 var ent_t = min_ent_t;
                 var ent_hit = false;
                 var final_ent_color = vec3<f32>(0.0);
                 var hit_ent_normal = vec3<f32>(0.0, 1.0, 0.0);
                 var hit_ent_gi_e: f32 = 0.0;
 
-                for (var step = 0; step < 64; step = step + 1) {
+                for (var step = 0; step < 48; step = step + 1) {
                     if (ent_t > max_ent_t) { break; }
                     let p_base_e = select(ro + rd * ent_t, bh_lens_p + bh_lens_rd * (ent_t - bh_lens_t), bh_mask != 0u && ent_t > bh_lens_t);
                     let p = select(p_base_e, meniscus_p + meniscus_rd * (ent_t - meniscus_t), ent_t > meniscus_t);
@@ -3368,11 +3449,11 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                         let e_wrap = p - floor(p / 160.0) * 160.0;
                         let e_uvw = clamp(e_wrap / 160.0, vec3<f32>(0.002), vec3<f32>(0.998));
                         let e_gi_raw = textureSampleLevel(light_texture, voxel_sampler, e_uvw, 0.0).rgb;
-                        let e_sh1 = sample_gi_sh1_world(p + normal * 0.65);
-                        let e_sh1_len = length(e_sh1.xyz);
-                        let e_sh1_dir = select(normal, e_sh1.xyz / max(e_sh1_len, 0.0001), e_sh1_len > 0.002);
+                        let e_sh1 = eval_gi_l1_world(p, normal, e_gi_raw);
+                        let e_sh1_dir = e_sh1.xyz;
+                        let e_sh1_len = e_sh1.w;
                         let e_ndl = clamp(dot(normal, e_sh1_dir) * 0.5 + 0.5, 0.0, 1.0);
-                        let e_zh = mix(1.0, 0.32 + 1.15 * e_ndl, clamp(e_sh1.w, 0.0, 1.0) * 0.85);
+                        let e_zh = mix(1.0, 0.32 + 1.15 * e_ndl, e_sh1.w * 0.85);
                         let e_gi = max(vec3<f32>(0.0), e_gi_raw) * e_zh + min(vec3<f32>(0.0), e_gi_raw);
                         hit_ent_gi_e = min(length(max(vec3<f32>(0.0), e_gi)), 1.8);
                         let e_probe_n = normalize(vec3<f32>(normal.x * 0.35, max(normal.y, 0.45), normal.z * 0.35));
@@ -3687,7 +3768,7 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                         ent_hit = true;
                         break;
                     }
-                    ent_t = ent_t + clamp(dist, 0.008, 1.65);
+                    ent_t = ent_t + clamp(dist, 0.012, 16.0);
                 }
                 if (ent_hit) {
                     hit = true;
