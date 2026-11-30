@@ -1,0 +1,398 @@
+;; =============================================================================
+;; Particle System Shaders
+;; GPU compute (spawn + update with voxel collision) and billboard render shaders
+;; =============================================================================
+
+;; ---------------------------------------------------------------------------
+;; Compute shader: unified spawn and physics integration with voxel collision
+;; Particle struct is 32 bytes: pos(vec3) + life(f32) + vel(vec3) + max_life_type(f32)
+;; max_life_type packs (f16 max_life, f16 ptype) into a single 32-bit float
+;; ---------------------------------------------------------------------------
+(def particle-compute-wgsl
+  "const MAX_PARTICLES: u32 = 262144u;
+const MAX_SPAWN_REQUESTS: u32 = 4096u;
+
+struct Particle {
+    pos: vec3<f32>,
+    life: f32,
+    vel: vec3<f32>,
+    max_life_type: f32,
+}
+
+struct SpawnRequest {
+    pos: vec3<f32>,
+    count: f32,
+    vel: vec3<f32>,
+    lifetime: f32,
+    ptype: f32,
+    spread: f32,
+    restitution: f32,
+    pad: f32,
+}
+
+@group(0) @binding(0) var<storage, read_write> particles: array<Particle>;
+@group(0) @binding(1) var<storage, read_write> write_head: atomic<u32>;
+@group(0) @binding(2) var<storage, read> spawn_queue: array<SpawnRequest>;
+@group(0) @binding(3) var<storage, read> spawn_params: array<f32>;
+@group(0) @binding(4) var<storage, read> time_params: array<f32>;
+@group(0) @binding(5) var solid_texture: texture_3d<f32>;
+@group(0) @binding(6) var vel_texture: texture_3d<f32>;
+@group(0) @binding(7) var curl_texture: texture_3d<f32>;
+
+fn sample_curl_p64(q: vec3<f32>) -> vec3<f32> {
+    let w = q - floor(q / 64.0) * 64.0;
+    let i0 = vec3<i32>(floor(w)) & vec3<i32>(63);
+    let i1 = (i0 + vec3<i32>(1)) & vec3<i32>(63);
+    let f = fract(w);
+    let c000 = textureLoad(curl_texture, vec3<i32>(i0.x, i0.y, i0.z), 0).rgb;
+    let c100 = textureLoad(curl_texture, vec3<i32>(i1.x, i0.y, i0.z), 0).rgb;
+    let c010 = textureLoad(curl_texture, vec3<i32>(i0.x, i1.y, i0.z), 0).rgb;
+    let c110 = textureLoad(curl_texture, vec3<i32>(i1.x, i1.y, i0.z), 0).rgb;
+    let c001 = textureLoad(curl_texture, vec3<i32>(i0.x, i0.y, i1.z), 0).rgb;
+    let c101 = textureLoad(curl_texture, vec3<i32>(i1.x, i0.y, i1.z), 0).rgb;
+    let c011 = textureLoad(curl_texture, vec3<i32>(i0.x, i1.y, i1.z), 0).rgb;
+    let c111 = textureLoad(curl_texture, vec3<i32>(i1.x, i1.y, i1.z), 0).rgb;
+    let cx00 = mix(c000, c100, f.x);
+    let cx10 = mix(c010, c110, f.x);
+    let cx01 = mix(c001, c101, f.x);
+    let cx11 = mix(c011, c111, f.x);
+    return mix(mix(cx00, cx10, f.y), mix(cx01, cx11, f.y), f.z);
+}
+
+fn hash(seed: u32) -> f32 {
+    var s = seed;
+    s = ((s >> 16u) ^ s) * 0x45d9f3bu;
+    s = ((s >> 16u) ^ s) * 0x45d9f3bu;
+    s = (s >> 16u) ^ s;
+    return f32(s & 0xFFFFu) / 65535.0;
+}
+
+fn random_in_sphere(seed: u32) -> vec3<f32> {
+    let u = hash(seed) * 2.0 - 1.0;
+    let v = hash(seed + 1u) * 2.0 - 1.0;
+    let w = hash(seed + 2u) * 2.0 - 1.0;
+    let vec = vec3<f32>(u, v, w);
+    let len = length(vec);
+    if (len < 0.001) {
+        return vec3<f32>(0.0, 1.0, 0.0);
+    }
+    return vec / len;
+}
+
+fn wrap_coord_160(p: vec3<f32>) -> vec3<i32> {
+    let w = p - floor(p / 160.0) * 160.0;
+    return vec3<i32>(clamp(w, vec3<f32>(0.0), vec3<f32>(159.0)));
+}
+
+// Sample voxel texture at world position
+fn get_voxel(pos: vec3<f32>) -> vec4<f32> {
+    return textureLoad(solid_texture, wrap_coord_160(pos), 0);
+}
+
+// Trilinear sample of 160^3 3D velocity + pressure field within active camera window
+fn sample_wind_vel(pos: vec3<f32>, cam_pos: vec3<f32>) -> vec4<f32> {
+    if (any(abs(pos - cam_pos) > vec3<f32>(77.0))) {
+        return vec4<f32>(0.0);
+    }
+    let b = pos - vec3<f32>(0.5);
+    let b0 = floor(b);
+    let f = b - b0;
+    let c000 = textureLoad(vel_texture, wrap_coord_160(b0 + vec3<f32>(0.0, 0.0, 0.0)), 0);
+    let c100 = textureLoad(vel_texture, wrap_coord_160(b0 + vec3<f32>(1.0, 0.0, 0.0)), 0);
+    let c010 = textureLoad(vel_texture, wrap_coord_160(b0 + vec3<f32>(0.0, 1.0, 0.0)), 0);
+    let c110 = textureLoad(vel_texture, wrap_coord_160(b0 + vec3<f32>(1.0, 1.0, 0.0)), 0);
+    let c001 = textureLoad(vel_texture, wrap_coord_160(b0 + vec3<f32>(0.0, 0.0, 1.0)), 0);
+    let c101 = textureLoad(vel_texture, wrap_coord_160(b0 + vec3<f32>(1.0, 0.0, 1.0)), 0);
+    let c011 = textureLoad(vel_texture, wrap_coord_160(b0 + vec3<f32>(0.0, 1.0, 1.0)), 0);
+    let c111 = textureLoad(vel_texture, wrap_coord_160(b0 + vec3<f32>(1.0, 1.0, 1.0)), 0);
+    let cx00 = mix(c000, c100, f.x);
+    let cx10 = mix(c010, c110, f.x);
+    let cx01 = mix(c001, c101, f.x);
+    let cx11 = mix(c011, c111, f.x);
+    let cxy0 = mix(cx00, cx10, f.y);
+    let cxy1 = mix(cx01, cx11, f.y);
+    return mix(cxy0, cxy1, f.z);
+}
+
+// True if position is inside solid voxel or below true bedrock floor
+fn check_collision(pos: vec3<f32>) -> bool {
+    if (pos.y <= -192.0) { return true; }
+    let vox = get_voxel(pos);
+    return abs(vox.r) > 0.5 && vox.g <= 0.0;
+}
+
+// Estimate collision normal using neighboring voxel samples
+fn get_normal(pos: vec3<f32>) -> vec3<f32> {
+    if (pos.y <= -191.8) { return vec3<f32>(0.0, 1.0, 0.0); }
+    let eps = 0.5;
+    let s_xp = check_collision(pos + vec3<f32>(eps, 0.0, 0.0));
+    let s_xm = check_collision(pos - vec3<f32>(eps, 0.0, 0.0));
+    let s_yp = check_collision(pos + vec3<f32>(0.0, eps, 0.0));
+    let s_ym = check_collision(pos - vec3<f32>(0.0, eps, 0.0));
+    let s_zp = check_collision(pos + vec3<f32>(0.0, 0.0, eps));
+    let s_zm = check_collision(pos - vec3<f32>(0.0, 0.0, eps));
+
+    var n = vec3<f32>(
+        f32(i32(s_xm) - i32(s_xp)),
+        f32(i32(s_ym) - i32(s_yp)),
+        f32(i32(s_zm) - i32(s_zp))
+    );
+    let len = length(n);
+    if (len < 0.1) {
+        return vec3<f32>(0.0, 1.0, 0.0);
+    }
+    return n / len;
+}
+
+@compute @workgroup_size(64)
+fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
+    let i = global_id.x;
+
+    // Keep @binding(6) vel_texture & @binding(7) curl_texture live in pipeline layout even when particles are dead
+    if (i == 0u && (textureLoad(vel_texture, vec3<i32>(0), 0).x < -999999.0
+                 || textureLoad(curl_texture, vec3<i32>(0), 0).x < -999999.0)) {
+        atomicAdd(&write_head, 0u);
+    }
+
+    // Thread 0 processes any pending spawn requests
+    if (i == 0u) {
+        let sc = u32(spawn_params[0] + 0.5);
+        if (sc > 0u) {
+            for (var r = 0u; r < sc && r < MAX_SPAWN_REQUESTS; r++) {
+                let req = spawn_queue[r];
+                let req_count = u32(req.count + 0.5);
+                if (req_count > 0u) {
+                    let base = atomicAdd(&write_head, req_count);
+                    let vel_len = length(req.vel);
+                    let spread_factor = max(req.spread, 0.015);
+                    for (var j = 0u; j < req_count; j++) {
+                        let slot = (base + j) % MAX_PARTICLES;
+                        let seed = (base + j) * 17u + r * 31u + 1u;
+                        var np: Particle;
+                        let jitter = random_in_sphere(seed);
+                        let pos_jit = select(0.2, 0.09, req.ptype >= 100.0 && req.ptype < 300.0);
+                        np.pos = req.pos + jitter * pos_jit;
+                        
+                        // Push slightly out of surface if starting inside solid
+                        if (req.ptype < 300.0 && check_collision(np.pos)) {
+                            let norm = get_normal(np.pos);
+                            np.pos += norm * 0.35;
+                        }
+                        
+                        np.vel = req.vel + jitter * max(vel_len, 2.0) * spread_factor;
+                        np.life = req.lifetime * (0.78 + hash(seed + 100u) * 0.44);
+                        
+                        // Pack lifetime and ptype into max_life_type
+                        np.max_life_type = bitcast<f32>(pack2x16float(vec2<f32>(np.life, req.ptype)));
+                        
+                        particles[slot] = np;
+                    }
+                }
+            }
+        }
+    }
+
+    if (i >= MAX_PARTICLES) { return; }
+
+    var p = particles[i];
+    if (p.life <= 0.0) { return; }
+
+    let dt = time_params[0];
+    let cam_pos = vec3<f32>(time_params[1], time_params[2], time_params[3]);
+
+    // Unpack max_life and ptype
+    let unpacked = unpack2x16float(bitcast<u32>(p.max_life_type));
+    let ptype = u32(unpacked.y + 0.5);
+
+    // Physical properties + aerodynamic vel_texture coupling tailored per particle type
+    var grav = -9.8;
+    var drag = 0.98;
+    var bounciness = 0.55;
+    var wind_couple = 4.0;
+
+    if (ptype == 0u) {
+        // 0: Sparks - energetic, bouncy, ballistic + turbulent eddy swirl!
+        grav = -11.0;
+        drag = 0.975;
+        bounciness = 0.55;
+        wind_couple = 5.4;
+    } else if (ptype == 1u) {
+        // 1: Dust - light, floats, high air drag, swept & re-suspended by gusts!
+        grav = -1.8;
+        drag = 0.88;
+        bounciness = 0.0;
+        wind_couple = 9.8;
+    } else if (ptype == 2u) {
+        // 2: Debris - heavy rock chunks, resists gentle breeze, launched by shockwaves!
+        grav = -15.0;
+        drag = 0.985;
+        bounciness = 0.30;
+        wind_couple = 1.75;
+    } else if (ptype == 3u) {
+        // 3: Smoke - buoyant plumes sculpted into mushroom clouds & slipstream rings!
+        grav = 2.0;
+        drag = 0.86;
+        bounciness = 0.0;
+        wind_couple = 9.5;
+    } else if (ptype >= 101u && ptype <= 132u) {
+        // 101..132: Pressurized Flask Liquid Stream - matches parabolic raycast arc!
+        grav = -18.0;
+        drag = 0.996;
+        bounciness = 0.25;
+        wind_couple = 1.25;
+    } else if (ptype >= 201u && ptype <= 232u) {
+        // 201..232: Pressurized Gas Bellows Gust / Flamethrower - fast blast that billows upward
+        grav = 1.6;
+        drag = 0.945;
+        bounciness = 0.12;
+        wind_couple = 4.2;
+    } else if ((ptype >= 301u && ptype <= 390u) || (ptype >= 501u && ptype <= 532u)) {
+        // 301..390 & 501..532: Big Succ / Bellows / Solid Sack Vacuum Streaks into nozzle
+        grav = 0.0;
+        drag = 0.995;
+        bounciness = 0.0;
+        wind_couple = 0.0;
+    } else if (ptype >= 401u && ptype <= 432u) {
+        // 401..432: Solid Sack Heavy Chunk Lob / Granular Pour - matches grav -22 raycast arc!
+        grav = -22.0;
+        drag = 0.994;
+        bounciness = 0.28;
+        wind_couple = 1.15;
+    } else {
+        // 4: Magic / Arcane - floaty, low gravity, high ricochet + wake swirl
+        grav = -0.5;
+        drag = 0.97;
+        bounciness = 0.75;
+        wind_couple = 5.8;
+    }
+
+    // Sample 3D GPU Velocity + Dynamic Pressure Field (vel_texture)
+    let wind = sample_wind_vel(p.pos, cam_pos);
+    let wind_spd2 = dot(wind.xyz, wind.xyz);
+    let air_vel = wind.xyz * 15.5;
+
+    if (wind_couple > 0.01 && (wind_spd2 > 0.0004 || abs(wind.w) > 0.08)) {
+        let w_blend = clamp(wind_couple * dt, 0.0, 0.65);
+        p.vel = mix(p.vel, air_vel, w_blend);
+
+        if (ptype == 0u || ptype == 4u) {
+            // Turbulent eddy swirl on sparks & arcane glints!
+            let phase = f32(i % 1024u) * 0.173 + p.life * 11.0;
+            let swirl_axis = vec3<f32>(sin(phase), cos(phase * 1.3), cos(phase * 0.7));
+            p.vel += cross(wind.xyz, swirl_axis) * (10.5 * dt);
+        }
+        if (abs(wind.w) > 0.45) {
+            let p_eff = clamp(wind.w, -3.8, 4.5);
+            let jit_b = random_in_sphere(i * 13u + u32(max(0.0, p.life * 60.0)));
+            let kick_scale = clamp(wind_couple * 0.35, 0.30, 2.25);
+            p.vel += (wind.xyz * 6.5 + jit_b * (abs(p_eff) * 3.8) + vec3<f32>(0.0, max(0.0, p_eff) * 4.5, 0.0)) * (dt * kick_scale);
+        }
+    }
+
+    // Exact k-space divergence-free Kolmogorov 3D curl thermals (never clumps into sinks; preserves ballistic liquid/chunk arcs!)
+    var eddy_gain: f32 = 0.0;
+    if (ptype == 0u) {
+        eddy_gain = 5.2 + min(sqrt(wind_spd2) * 4.0, 6.0);
+    } else if (ptype == 1u) {
+        eddy_gain = 2.8 + min(sqrt(wind_spd2) * 3.2, 4.5);
+    } else if (ptype == 3u) {
+        eddy_gain = 4.6 + min(sqrt(wind_spd2) * 3.5, 5.0);
+    } else if (ptype >= 201u && ptype <= 232u) {
+        eddy_gain = 3.8;
+    } else if (ptype == 4u) {
+        eddy_gain = 4.2;
+    }
+    if (eddy_gain > 0.01) {
+        let time_sec = time_params[4];
+        let c0 = sample_curl_p64(p.pos * 1.35 - vec3<f32>(time_sec * 0.90, time_sec * 1.40, 0.0));
+        let c1 = sample_curl_p64(p.pos * 3.70 + vec3<f32>(0.0, -time_sec * 2.10, time_sec * 1.20));
+        p.vel += (c0 * 0.72 + c1 * 0.36) * (eddy_gain * dt);
+    }
+
+    // Gargantua Black Hole Keplerian accretion spiral OR Solar Supernova radial radiation-pressure gale!
+    let bh_r_signed = time_params[15];
+    if (bh_r_signed > 50.0) {
+        let bh_c = vec3<f32>(time_params[12], time_params[13], time_params[14]);
+        let star_r = bh_r_signed - 100.0;
+        let rel_p = p.pos - bh_c;
+        let dp_s = length(rel_p);
+        let r_gale = star_r * 30.0 + 12.5;
+        if (dp_s > 0.12 && dp_s < r_gale) {
+            let fall_s = clamp(1.0 - dp_s / r_gale, 0.0, 1.0);
+            let gale_m = (28.0 + 78.0 * star_r / max(dp_s, 0.75)) * fall_s;
+            p.vel += ((rel_p / dp_s) * gale_m + vec3<f32>(0.0, 12.0 * fall_s, 0.0)) * dt;
+        }
+    } else if (abs(bh_r_signed) > 0.02) {
+        let bh_c = vec3<f32>(time_params[12], time_params[13], time_params[14]);
+        let rs_p = abs(bh_r_signed);
+        let rel_p = p.pos - bh_c;
+        let dp_bh = length(rel_p);
+        if (dp_bh <= rs_p * 0.96) {
+            p.life = 0.0;
+            particles[i] = p;
+            return;
+        }
+        let r_reach = rs_p * 34.0 + 13.5;
+        if (dp_bh < r_reach) {
+            let az_p = time_params[4] * 0.14;
+            let n_disk = normalize(vec3<f32>(cos(az_p) * 0.268, 0.963, sin(az_p) * 0.268));
+            let h_dp = dot(rel_p, n_disk);
+            let q_pl = rel_p - n_disk * h_dp;
+            let tang_p = normalize(cross(n_disk, q_pl + vec3<f32>(0.0005, 0.0, 0.0005)));
+            let fall_p = clamp(1.0 - dp_bh / r_reach, 0.0, 1.0);
+            let grav_p = (32.0 + 105.0 * rs_p / max(dp_bh, 0.55)) * fall_p * select(1.0, 2.2, bh_r_signed < 0.0);
+            let swirl_p = (28.0 + 54.0 * sqrt(rs_p / max(dp_bh, 0.55))) * fall_p;
+            let plane_push = -n_disk * clamp(h_dp * 16.0, -28.0, 28.0) * fall_p;
+            p.vel += ((-rel_p / dp_bh) * grav_p + tang_p * swirl_p + plane_push) * dt;
+            grav *= (1.0 - fall_p * 0.94);
+        }
+    }
+
+    // Apply gravity & air resistance
+    p.vel.y += grav * dt;
+    p.vel *= pow(drag, dt * 60.0);
+
+    // Predict next position
+    let next_pos = p.pos + p.vel * dt;
+
+    // Voxel world collision detection and response (skip for vacuumed siphon streaks)
+    let is_vacuum = (ptype >= 300u && ptype < 400u) || (ptype >= 500u && ptype < 600u);
+    if (!is_vacuum && check_collision(next_pos)) {
+        let n = get_normal(next_pos);
+        if (bounciness > 0.05) {
+            let vn = dot(p.vel, n);
+            if (vn < 0.0) {
+                let v_normal = vn * n;
+                let v_tangent = p.vel - v_normal;
+                p.vel = (-v_normal * bounciness) + (v_tangent * 0.75);
+                p.pos = p.pos + p.vel * dt + n * 0.05;
+                p.life -= dt * 1.5;
+            } else {
+                p.pos = next_pos;
+            }
+        } else {
+            // Dust & Smoke: re-suspend off cave floors into swirling plumes when wind/shockwaves pass over!
+            if (wind_spd2 > 0.20 || abs(wind.w) > 0.65) {
+                p.vel = air_vel * 0.55 + n * (2.2 + sqrt(wind_spd2) * 2.5);
+                p.pos = p.pos + n * 0.14;
+            } else {
+                p.vel = vec3<f32>(0.0);
+                p.life -= dt * 1.2;
+            }
+        }
+    } else {
+        p.pos = next_pos;
+    }
+
+    // Decrement life
+    p.life -= dt;
+
+    // Kill if expired or below true bedrock
+    if (p.life <= 0.0 || p.pos.y < -240.0) {
+        p.life = 0.0;
+    }
+
+    particles[i] = p;
+}
+")
+

@@ -1,0 +1,321 @@
+;; =============================================================================
+;; shaders/render/far_clipmap.carp — L1 640m Vista Clipmap Sphere-Tracing & Monolith Material Shading
+;; =============================================================================
+
+(def render-far-clipmap-wgsl "
+// ===========================================================================
+// L1 Outer Toroidal Vista Clipmap (`640m x 640m x 640m`, `4.0m` texels)
+// Hardware-trilinear SDF sphere-tracing + 2x2x2 solid-only material blend!
+// ===========================================================================
+struct FarMatSample {
+    albedo: vec3<f32>,
+    emissive: vec3<f32>,
+    dom_id: u32,
+}
+
+fn sample_far_sdf(p: vec3<f32>) -> f32 {
+    return textureSampleLevel(far_solid_texture, detail_sampler, fract(p * (1.0 / 640.0)), 0.0).g;
+}
+
+fn resolve_far_surface_mat(p: vec3<f32>, raw_n: vec3<f32>) -> FarMatSample {
+    let gf = (p - raw_n * 2.15) * 0.25 - vec3<f32>(0.5);
+    let b0 = floor(gf);
+    let fr = gf - b0;
+
+    var sum_w: f32 = 0.0;
+    var best_w: f32 = -1.0;
+    var dom_id: u32 = 1u;
+    var acc_col = vec3<f32>(0.0);
+    var acc_em = vec3<f32>(0.0);
+
+    for (var dz = 0; dz <= 1; dz = dz + 1) {
+        let wz = select(1.0 - fr.z, fr.z, dz == 1);
+        for (var dy = 0; dy <= 1; dy = dy + 1) {
+            let wy = select(1.0 - fr.y, fr.y, dy == 1);
+            for (var dx = 0; dx <= 1; dx = dx + 1) {
+                let wx = select(1.0 - fr.x, fr.x, dx == 1);
+                let q = b0 + vec3<f32>(f32(dx), f32(dy), f32(dz));
+                let wq = q - floor(q / 160.0) * 160.0;
+                let tc = vec3<i32>(clamp(wq, vec3<f32>(0.0), vec3<f32>(159.0)));
+                let tv = textureLoad(far_solid_texture, tc, 0);
+                let cid = u32(round(abs(tv.r)));
+                if (cid >= 1u && cid <= 255u) {
+                    let w = wx * wy * wz;
+                    let m = materials[cid];
+                    let mc = vec3<f32>(m.r, m.g, m.b);
+                    acc_col += mc * w;
+                    if ((m.tags & 2097152u) != 0u) {
+                        acc_em += mc * min(m.a * 0.6, 1.5) * w;
+                    }
+                    sum_w += w;
+                    if (w > best_w) {
+                        best_w = w;
+                        dom_id = cid;
+                    }
+                }
+            }
+        }
+    }
+
+    var out: FarMatSample;
+    if (sum_w > 0.0001) {
+        let inv_w = 1.0 / sum_w;
+        out.albedo = acc_col * inv_w;
+        out.emissive = acc_em * inv_w;
+        out.dom_id = dom_id;
+        return out;
+    }
+
+    // Convex 4m ridge fallback: probe deeper inside the hull so MAT_AIR (0) is 0% possible!
+    let c_deep = floor((p - raw_n * 4.4) * 0.25);
+    var min_d2: f32 = 1e9;
+    var fb_id: u32 = 1u;
+    for (var kz = -1; kz <= 1; kz = kz + 1) {
+        for (var ky = -1; ky <= 1; ky = ky + 1) {
+            for (var kx = -1; kx <= 1; kx = kx + 1) {
+                let q3 = c_deep + vec3<f32>(f32(kx), f32(ky), f32(kz));
+                let w3 = q3 - floor(q3 / 160.0) * 160.0;
+                let tc3 = vec3<i32>(clamp(w3, vec3<f32>(0.0), vec3<f32>(159.0)));
+                let tv3 = textureLoad(far_solid_texture, tc3, 0);
+                let cid3 = u32(round(abs(tv3.r)));
+                if (cid3 >= 1u && cid3 <= 255u) {
+                    let d2 = f32(kx * kx + ky * ky + kz * kz);
+                    if (d2 < min_d2) {
+                        min_d2 = d2;
+                        fb_id = cid3;
+                    }
+                }
+            }
+        }
+    }
+    let m_fb = materials[fb_id];
+    let c_fb = vec3<f32>(m_fb.r, m_fb.g, m_fb.b);
+    out.albedo = c_fb;
+    out.emissive = select(vec3<f32>(0.0), c_fb * min(m_fb.a * 0.6, 1.5), (m_fb.tags & 2097152u) != 0u);
+    out.dom_id = fb_id;
+    return out;
+}
+
+fn resolve_monolith_mat(pb: vec3<f32>, n_rot: vec3<f32>, slot_f: f32) -> FarMatSample {
+    let slot_z_i = i32(clamp(floor(slot_f + 0.5), 0.0, 15.0)) * 32;
+    let gf = (pb - n_rot * 0.58) - vec3<f32>(0.5);
+    let b0 = floor(gf);
+    let fr = gf - b0;
+
+    var sum_w: f32 = 0.0;
+    var best_w: f32 = -1.0;
+    var dom_id: u32 = 1u;
+    var acc_col = vec3<f32>(0.0);
+    var acc_em = vec3<f32>(0.0);
+
+    for (var dz = 0; dz <= 1; dz = dz + 1) {
+        let wz = select(1.0 - fr.z, fr.z, dz == 1);
+        for (var dy = 0; dy <= 1; dy = dy + 1) {
+            let wy = select(1.0 - fr.y, fr.y, dy == 1);
+            for (var dx = 0; dx <= 1; dx = dx + 1) {
+                let wx = select(1.0 - fr.x, fr.x, dx == 1);
+                let q = clamp(b0 + vec3<f32>(f32(dx), f32(dy), f32(dz)), vec3<f32>(0.0), vec3<f32>(31.0));
+                let tc = vec3<i32>(i32(q.x), i32(q.y), slot_z_i + i32(q.z));
+                let tv = textureLoad(rigid_brick_texture, tc, 0);
+                let cid = u32(round(abs(tv.r)));
+                if (cid >= 1u && cid <= 255u) {
+                    let w = wx * wy * wz;
+                    let m = materials[cid];
+                    var mc = vec3<f32>(m.r, m.g, m.b);
+                    var st_em = vec3<f32>(0.0);
+                    if (tv.b >= 2.5) {
+                        let slid = clamp(u32(round(tv.b)) - 2u, 1u, 8u);
+                        let smat = materials[256u + slid];
+                        let scol = vec3<f32>(smat.r, smat.g, smat.b);
+                        if (slid == 1u) {
+                            mc = mc * 0.68;
+                        } else if (slid == 4u) {
+                            mc = mix(mc * 0.42, scol, 0.55);
+                        } else if (slid == 5u) {
+                            mc = mix(mc, vec3<f32>(0.50, 0.03, 0.05), 0.65);
+                        } else {
+                            mc = mix(mc, scol, 0.55);
+                            st_em = scol * select(0.16, 0.30, slid == 6u);
+                        }
+                    }
+                    acc_col += mc * w;
+                    if ((m.tags & 2097152u) != 0u) {
+                        acc_em += mc * min(m.a * 0.6, 1.5) * w;
+                    }
+                    acc_em += st_em * w;
+                    sum_w += w;
+                    if (w > best_w) {
+                        best_w = w;
+                        dom_id = cid;
+                    }
+                }
+            }
+        }
+    }
+
+    var out: FarMatSample;
+    if (sum_w > 0.0001) {
+        let inv_w = 1.0 / sum_w;
+        out.albedo = acc_col * inv_w;
+        out.emissive = acc_em * inv_w;
+        out.dom_id = dom_id;
+        return out;
+    }
+
+    let c_deep = floor(pb - n_rot * 1.15);
+    var min_d2: f32 = 1e9;
+    var fb_id: u32 = 1u;
+    for (var kz = -1; kz <= 1; kz = kz + 1) {
+        for (var ky = -1; ky <= 1; ky = ky + 1) {
+            for (var kx = -1; kx <= 1; kx = kx + 1) {
+                let q3 = clamp(c_deep + vec3<f32>(f32(kx), f32(ky), f32(kz)), vec3<f32>(0.0), vec3<f32>(31.0));
+                let tc3 = vec3<i32>(i32(q3.x), i32(q3.y), slot_z_i + i32(q3.z));
+                let tv3 = textureLoad(rigid_brick_texture, tc3, 0);
+                let cid3 = u32(round(abs(tv3.r)));
+                if (cid3 >= 1u && cid3 <= 255u) {
+                    let d2 = f32(kx * kx + ky * ky + kz * kz);
+                    if (d2 < min_d2) {
+                        min_d2 = d2;
+                        fb_id = cid3;
+                    }
+                }
+            }
+        }
+    }
+    let m_fb = materials[fb_id];
+    let c_fb = vec3<f32>(m_fb.r, m_fb.g, m_fb.b);
+    out.albedo = c_fb;
+    out.emissive = select(vec3<f32>(0.0), c_fb * min(m_fb.a * 0.6, 1.5), (m_fb.tags & 2097152u) != 0u);
+    out.dom_id = fb_id;
+    return out;
+}
+
+fn eval_monolith_ao(pb: vec3<f32>, n_rot: vec3<f32>, slot_f: f32) -> f32 {
+    let slot_z = clamp(floor(slot_f + 0.5), 0.0, 15.0) * 32.0;
+    let p1 = clamp(pb + n_rot * 0.85, vec3<f32>(0.55), vec3<f32>(31.45));
+    let p2 = clamp(pb + n_rot * 2.15, vec3<f32>(0.55), vec3<f32>(31.45));
+    let u1 = vec3<f32>(p1.x * (1.0 / 32.0), p1.y * (1.0 / 32.0), (slot_z + p1.z) * (1.0 / 512.0));
+    let u2 = vec3<f32>(p2.x * (1.0 / 32.0), p2.y * (1.0 / 32.0), (slot_z + p2.z) * (1.0 / 512.0));
+    let d1 = textureSampleLevel(rigid_brick_texture, voxel_sampler, u1, 0.0).g;
+    let d2 = textureSampleLevel(rigid_brick_texture, voxel_sampler, u2, 0.0).g;
+    let ao1 = clamp(d1 / 0.85, 0.0, 1.0);
+    let ao2 = clamp(d2 / 2.15, 0.0, 1.0);
+    return clamp(0.28 + 0.42 * ao1 + 0.30 * ao2, 0.22, 1.0);
+}
+
+fn eval_far_sky_exposure(p: vec3<f32>, raw_n: vec3<f32>, far_max_y: f32) -> f32 {
+    let base_sky = clamp((p.y + 8.0) / 22.0, 0.0, 1.0);
+    if (base_sky <= 0.002) { return 0.0; }
+
+    let up_dir = normalize(vec3<f32>(raw_n.x * 0.45, 1.0, raw_n.z * 0.45));
+    var sky_trans: f32 = 1.0;
+    var t_sky: f32 = 4.2;
+    for (var s = 0; s < 6; s = s + 1) {
+        let q = p + up_dir * t_sky;
+        if (q.y >= far_max_y - 6.0) { break; }
+        let d_f = sample_far_sdf(q);
+        if (d_f < 0.85) {
+            sky_trans = sky_trans * smoothstep(-3.6, 0.85, d_f);
+            if (sky_trans < 0.03) {
+                sky_trans = 0.0;
+                break;
+            }
+        }
+        t_sky = t_sky + clamp(d_f * 0.72, 4.5, 22.0);
+        if (t_sky > 96.0) { break; }
+    }
+    return base_sky * sky_trans;
+}
+
+fn eval_far_shadow(p: vec3<f32>, light_dir: vec3<f32>, far_min: vec3<f32>, far_max: vec3<f32>) -> f32 {
+    var res: f32 = 1.0;
+    var ts: f32 = 4.2;
+    for (var i = 0; i < 10; i = i + 1) {
+        let q = p + light_dir * ts;
+        if (any(q < far_min) || any(q > far_max)) { break; }
+        let h = sample_far_sdf(q) * 0.65;
+        if (h < 0.18) {
+            return 0.06;
+        }
+        res = min(res, 10.0 * h / ts);
+        ts = ts + clamp(h, 2.4, 20.0);
+        if (ts > 148.0) { break; }
+    }
+    return clamp(res * res * (3.0 - 2.0 * res), 0.06, 1.0);
+}
+
+fn shade_far_clipmap_hit(
+    p: vec3<f32>,
+    cur_rd: vec3<f32>,
+    t_hit: f32,
+    light_dir: vec3<f32>,
+    sky_amb_col: vec3<f32>,
+    gnd_amb_col: vec3<f32>,
+    far_min: vec3<f32>,
+    far_max: vec3<f32>,
+    out_sky_exp: ptr<function, f32>
+) -> vec3<f32> {
+    let eps_f: f32 = 2.2;
+    let nf = vec3<f32>(
+        sample_far_sdf(p + vec3<f32>(eps_f, 0.0, 0.0)) - sample_far_sdf(p - vec3<f32>(eps_f, 0.0, 0.0)),
+        sample_far_sdf(p + vec3<f32>(0.0, eps_f, 0.0)) - sample_far_sdf(p - vec3<f32>(0.0, eps_f, 0.0)),
+        sample_far_sdf(p + vec3<f32>(0.0, 0.0, eps_f)) - sample_far_sdf(p - vec3<f32>(0.0, 0.0, eps_f))
+    );
+    let nf_len = length(nf);
+    let raw_normal = select(vec3<f32>(0.0, 1.0, 0.0), nf / max(nf_len, 0.0001), nf_len > 0.001);
+
+    let fmat = resolve_far_surface_mat(p, raw_normal);
+    let mat_id_u = fmat.dom_id;
+
+    // Subtle procedural triplanar rock cleavage & grain so 4m vistas retain crisp geological relief!
+    let sp_m1 = sample_spectral_3d(p * 0.42);
+    let sp_m2 = sample_spectral_3d(p * 1.35 + sp_m1.rgb * 0.8);
+    let bump_fade = smoothstep(300.0, 82.0, t_hit) * select(0.24, 0.06, mat_id_u == 26u || mat_id_u == 9u || mat_id_u == 18u);
+    let tan_b = (sp_m1.rgb * 0.65 + sp_m2.gbr * 0.35);
+    let normal = normalize(raw_normal + (tan_b - raw_normal * dot(tan_b, raw_normal)) * bump_fade);
+
+    let sky_exp = eval_far_sky_exposure(p, raw_normal, far_max.y);
+    *out_sky_exp = sky_exp;
+
+    let sun_intensity = clamp(u.sun_dir.y * 4.0, 0.0, 1.0) * sky_exp;
+    let diffuse = max(dot(normal, light_dir), 0.0);
+    var sha: f32 = 1.0;
+    if (sun_intensity > 0.002 && diffuse > 0.001) {
+        sha = eval_far_shadow(p + raw_normal * 2.6, light_dir, far_min, far_max);
+    }
+
+    let moon_dir = -light_dir;
+    let moon_intensity = clamp(-u.sun_dir.y * 4.0, 0.0, 1.0) * 0.15 * sky_exp;
+    let moon_light = vec3<f32>(0.7, 0.8, 1.0) * max(dot(normal, moon_dir), 0.0) * moon_intensity;
+
+    // 2-tap macro canyon / archway Ambient Occlusion
+    let ao1 = clamp(sample_far_sdf(p + raw_normal * 3.6) / 3.6, 0.0, 1.0);
+    let ao2 = clamp(sample_far_sdf(p + raw_normal * 9.5) / 9.5, 0.0, 1.0);
+    let ao = clamp(0.32 + 0.38 * ao1 + 0.30 * ao2, 0.25, 1.0);
+
+    let hemi = clamp(normal.y * 0.5 + 0.5, 0.0, 1.0);
+    let cave_amb_col = mix(vec3<f32>(0.028, 0.032, 0.048), vec3<f32>(0.052, 0.062, 0.088), hemi);
+    let ambient = mix(cave_amb_col, mix(gnd_amb_col, sky_amb_col, hemi), sky_exp) * ao;
+    let direct = vec3<f32>(1.0, 0.95, 0.85) * diffuse * sha * sun_intensity;
+
+    var emissive = fmat.emissive;
+    if (mat_id_u == 18u) {
+        let rg = abs(fract(p.x * 0.28 + sin(p.z * 0.36) * 0.35) - 0.5) + abs(fract(p.z * 0.28 - cos(p.x * 0.36) * 0.35) - 0.5);
+        let rvein = smoothstep(0.18, 0.03, abs(rg - 0.42)) * (0.70 + 0.30 * sin(u.time * 2.4 + p.x * 0.4 + p.z * 0.4));
+        emissive += vec3<f32>(1.75, 1.22, 0.26) * rvein;
+    }
+
+    let grain = clamp(1.0 + (sp_m1.a * 0.14 + sp_m2.r * 0.08) * smoothstep(280.0, 75.0, t_hit), 0.82, 1.18);
+    let albedo = fmat.albedo * grain;
+    let total_light = max(vec3<f32>(0.0), direct + ambient + moon_light);
+
+    var spec = vec3<f32>(0.0);
+    if (mat_id_u == 5u) {
+        let h_v = normalize(-cur_rd + light_dir + vec3<f32>(0.0001));
+        spec = vec3<f32>(1.35, 1.05, 0.26) * pow(max(dot(normal, h_v), 0.0), 9.0) * min(length(total_light), 2.2);
+    }
+
+    return albedo * total_light + emissive + spec;
+}
+
+")

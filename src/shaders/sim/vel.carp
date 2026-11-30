@@ -1,0 +1,663 @@
+;; =============================================================================
+;; shaders/sim/vel.carp — 3D Velocity, Buoyancy, Wake & Vorticity Solver
+;; =============================================================================
+
+(def vel-sim-wgsl
+  (String.append &wgsl-tag-constants "
+@group(0) @binding(0) var<storage, read_write> vel_out:        array<vec4<f32>>;
+@group(0) @binding(1) var<uniform>             u:              Uniforms;
+@group(0) @binding(2) var solid_texture:       texture_3d<f32>;
+@group(0) @binding(3) var liquid_texture:      texture_3d<f32>;
+@group(0) @binding(4) var gas_texture:         texture_3d<f32>;
+@group(0) @binding(5) var vel_texture:         texture_3d<f32>;
+@group(0) @binding(6) var<storage, read>       field_in:       array<vec4<f32>>;
+@group(0) @binding(7) var<storage, read>       registry_data:  array<u32>;
+@group(0) @binding(8) var curl_texture:        texture_3d<f32>;
+
+fn positive_mod(n: i32, m: i32) -> i32 {
+    let r = n % m;
+    if (r < 0) {
+        return r + m;
+    }
+    return r;
+}
+
+fn get_win_min() -> vec3<i32> {
+    let cx = i32(round(u.cam_dir.w)) - 2;
+    let cy = i32(round(u.cam_right.w)) - 2;
+    let cz = i32(round(u.cam_up.w)) - 2;
+    return vec3<i32>(
+        positive_mod(cx, 5) * 32,
+        positive_mod(cy, 5) * 32,
+        positive_mod(cz, 5) * 32
+    );
+}
+
+fn get_world_pos(ip: vec3<i32>, _cam_pos: vec3<f32>) -> vec3<f32> {
+    let cx = i32(round(u.cam_dir.w));
+    let cy = i32(round(u.cam_right.w));
+    let cz = i32(round(u.cam_up.w));
+    let offset_cx = cx - 2;
+    let offset_cy = cy - 2;
+    let offset_cz = cz - 2;
+    let slot_x = ip.x / 32;
+    let slot_y = ip.y / 32;
+    let slot_z = ip.z / 32;
+    let lx = ip.x % 32;
+    let ly = ip.y % 32;
+    let lz = ip.z % 32;
+    let qx = offset_cx + positive_mod(slot_x - positive_mod(offset_cx, 5), 5);
+    let qy = offset_cy + positive_mod(slot_y - positive_mod(offset_cy, 5), 5);
+    let qz = offset_cz + positive_mod(slot_z - positive_mod(offset_cz, 5), 5);
+    return vec3<f32>(f32(qx * 32 + lx), f32(qy * 32 + ly), f32(qz * 32 + lz));
+}
+
+fn unpack_pair_v(p: f32) -> vec2<f32> {
+    let cp = max(0.0, p);
+    let qa = floor(cp);
+    let qb = (cp - qa) / 0.9992;
+    return vec2<f32>(clamp(qa / 4095.0, 0.0, 1.0), clamp(qb, 0.0, 1.0));
+}
+
+fn unpack_air_tp_v(f: vec4<f32>) -> vec2<f32> {
+    if (f.w > -0.5) { return vec2<f32>(0.20, 0.0); }
+    return unpack_pair_v(f.x);
+}
+
+fn unpack_air_vm_v(f: vec4<f32>) -> vec2<f32> {
+    if (f.w > -0.5) { return vec2<f32>(0.0, 0.0); }
+    return unpack_pair_v(f.y);
+}
+
+fn unpack_air_tg_v(f: vec4<f32>) -> vec2<f32> {
+    if (f.w > -0.5) { return vec2<f32>(0.50, 0.50); }
+    return unpack_pair_v(f.z);
+}
+
+fn is_solid_ip(c_ip: vec3<i32>) -> bool {
+    return textureLoad(solid_texture, c_ip, 0).g * 0.5 < 0.008;
+}
+
+fn load_vel_air(lp_c: vec3<i32>, win_min: vec3<i32>, check_solid: bool) -> vec4<f32> {
+    let c_ip = (win_min + lp_c) % 160;
+    let rv = textureLoad(vel_texture, c_ip, 0);
+    if (check_solid && is_solid_ip(c_ip)) {
+        if (rv.w >= 4.3) { return vec4<f32>(0.0, 0.0, 0.0, rv.w); }
+        return vec4<f32>(0.0);
+    }
+    return rv;
+}
+
+fn sample_vel_trilinear(back_lp: vec3<f32>, win_min: vec3<i32>, check_solid: bool) -> vec4<f32> {
+    let b0 = clamp(back_lp - vec3<f32>(0.5), vec3<f32>(1.0), vec3<f32>(157.999));
+    let i0 = vec3<i32>(floor(b0));
+    let f = b0 - vec3<f32>(i0);
+    let c000 = load_vel_air(i0 + vec3<i32>(0, 0, 0), win_min, check_solid);
+    let c100 = load_vel_air(i0 + vec3<i32>(1, 0, 0), win_min, check_solid);
+    let c010 = load_vel_air(i0 + vec3<i32>(0, 1, 0), win_min, check_solid);
+    let c110 = load_vel_air(i0 + vec3<i32>(1, 1, 0), win_min, check_solid);
+    let c001 = load_vel_air(i0 + vec3<i32>(0, 0, 1), win_min, check_solid);
+    let c101 = load_vel_air(i0 + vec3<i32>(1, 0, 1), win_min, check_solid);
+    let c011 = load_vel_air(i0 + vec3<i32>(0, 1, 1), win_min, check_solid);
+    let c111 = load_vel_air(i0 + vec3<i32>(1, 1, 1), win_min, check_solid);
+    let cx00 = mix(c000, c100, f.x);
+    let cx10 = mix(c010, c110, f.x);
+    let cx01 = mix(c001, c101, f.x);
+    let cx11 = mix(c011, c111, f.x);
+    let cxy0 = mix(cx00, cx10, f.y);
+    let cxy1 = mix(cx01, cx11, f.y);
+    return mix(cxy0, cxy1, f.z);
+}
+
+fn sample_curl_64(q: vec3<f32>) -> vec3<f32> {
+    let w = q - floor(q / 64.0) * 64.0;
+    let i0 = vec3<i32>(floor(w)) & vec3<i32>(63);
+    let i1 = (i0 + vec3<i32>(1)) & vec3<i32>(63);
+    let f = fract(w);
+    let c000 = textureLoad(curl_texture, vec3<i32>(i0.x, i0.y, i0.z), 0).rgb;
+    let c100 = textureLoad(curl_texture, vec3<i32>(i1.x, i0.y, i0.z), 0).rgb;
+    let c010 = textureLoad(curl_texture, vec3<i32>(i0.x, i1.y, i0.z), 0).rgb;
+    let c110 = textureLoad(curl_texture, vec3<i32>(i1.x, i1.y, i0.z), 0).rgb;
+    let c001 = textureLoad(curl_texture, vec3<i32>(i0.x, i0.y, i1.z), 0).rgb;
+    let c101 = textureLoad(curl_texture, vec3<i32>(i1.x, i0.y, i1.z), 0).rgb;
+    let c011 = textureLoad(curl_texture, vec3<i32>(i0.x, i1.y, i1.z), 0).rgb;
+    let c111 = textureLoad(curl_texture, vec3<i32>(i1.x, i1.y, i1.z), 0).rgb;
+    let cx00 = mix(c000, c100, f.x);
+    let cx10 = mix(c010, c110, f.x);
+    let cx01 = mix(c001, c101, f.x);
+    let cx11 = mix(c011, c111, f.x);
+    return mix(mix(cx00, cx10, f.y), mix(cx01, cx11, f.y), f.z);
+}
+
+@compute @workgroup_size(64)
+fn main(
+    @builtin(workgroup_id)        wg_id:    vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>
+) {
+    if (wg_id.x >= 64000u) { return; }
+    let ip = brick4_ip(wg_id.x, local_id.x);
+    let idx = u32(ip.x) + u32(ip.y) * 160u + u32(ip.z) * 25600u;
+
+    let dummy = u.time + textureLoad(solid_texture, vec3<i32>(0), 0).x +
+                textureLoad(liquid_texture, vec3<i32>(0), 0).x +
+                textureLoad(gas_texture, vec3<i32>(0), 0).x +
+                textureLoad(vel_texture, vec3<i32>(0), 0).x +
+                textureLoad(curl_texture, vec3<i32>(0), 0).x +
+                field_in[0].x + bitcast<f32>(registry_data[0]);
+    if (dummy < -999999.0) {
+        vel_out[idx] = vec4<f32>(0.0);
+        return;
+    }
+
+    if (is_slot_unstreamed_u(ip, u.solid_params, u.win_mask)) {
+        vel_out[idx] = vec4<f32>(0.0);
+        return;
+    }
+    let win_min = get_win_min();
+    let lp = (ip - win_min + vec3<i32>(160)) % 160;
+
+    if (lp.x <= 1 || lp.x >= 158 || lp.y <= 1 || lp.y >= 158 || lp.z <= 1 || lp.z >= 158) {
+        let bv = textureLoad(vel_texture, ip, 0);
+        if (any(abs(bv) > vec4<f32>(0.0001))) {
+            vel_out[idx] = vec4<f32>(0.0);
+        }
+        return;
+    }
+
+    let raw_sol = textureLoad(solid_texture, ip, 0);
+    let self_v  = textureLoad(vel_texture, ip, 0);
+    if (raw_sol.g * 0.5 < 0.008) {
+        let s_early = round(abs(raw_sol.r));
+        let can_det_sol = (s_early == 7.0 || s_early == 12.0 || s_early == 20.0) && raw_sol.g > -1.45;
+        if (!can_det_sol) {
+            if (any(abs(self_v) > vec4<f32>(0.0001))) {
+                vel_out[idx] = vec4<f32>(0.0);
+            }
+            return;
+        }
+    }
+
+    let raw_liq = textureLoad(liquid_texture, ip, 0);
+    let raw_gas = textureLoad(gas_texture, ip, 0);
+    let world_p = get_world_pos(ip, u.cam_pos.xyz) + vec3<f32>(0.5);
+
+    // 0. Unified GPU Chemical, Thermobaric Dust & Sympathetic Shockwave Detonation Detector!
+    // Stamps a single-frame hardware blast pulse (vel.w in [4.95 .. 5.90]) BEFORE solid obstacle zeroing!
+    if (self_v.w < 4.2 && lp.x >= 4 && lp.x <= 155 && lp.y >= 4 && lp.y <= 155 && lp.z >= 4 && lp.z <= 155) {
+        var expl_yield: f32 = 0.0;
+        var shock_sens = false;
+        var is_sodium = false;
+
+        if (raw_sol.g <= 0.0) {
+            let s_abs = round(abs(raw_sol.r));
+            if (s_abs > 0.5 && s_abs != 1.0 && s_abs != 2.0 && s_abs != 6.0 && s_abs != 18.0 && s_abs != 255.0) {
+                if ((get_mat_tags(s_abs, 0u) & TAG_EXPLOSIVE) != 0u) {
+                    if (s_abs == 7.0) {
+                        // Airborne Gunpowder (-7.0) triggers a high-brisance THERMOBARIC DUST EXPLOSION!
+                        let dust = raw_sol.r < -0.5;
+                        expl_yield = max(expl_yield, select(0.58, 0.94, dust));
+                        if (dust) { shock_sens = true; }
+                    } else if (s_abs == 12.0) {
+                        expl_yield = max(expl_yield, 1.00);
+                        shock_sens = true;
+                    } else if (s_abs == 20.0) {
+                        expl_yield = max(expl_yield, 0.65);
+                        is_sodium = true;
+                    } else {
+                        expl_yield = max(expl_yield, 0.56);
+                    }
+                }
+            }
+        }
+        if (raw_sol.g > 0.0 && raw_liq.g > 0.25) {
+            let l_abs = round(abs(raw_liq.r));
+            if (l_abs > 1.5) {
+                if ((get_mat_tags(l_abs, 256u) & TAG_EXPLOSIVE) != 0u) {
+                    if (l_abs == 14.0) {
+                        expl_yield = max(expl_yield, 0.95);
+                        shock_sens = true;
+                    } else if (l_abs == 8.0) {
+                        expl_yield = max(expl_yield, 0.72);
+                    } else {
+                        expl_yield = max(expl_yield, 0.62);
+                    }
+                }
+            }
+        }
+        if (raw_sol.g > 0.0 && raw_gas.g > 0.52) {
+            let g_abs = round(abs(raw_gas.r));
+            if (g_abs > 1.5 && g_abs != 3.0 && g_abs != 4.0) {
+                if ((get_mat_tags(g_abs, 512u) & TAG_EXPLOSIVE) != 0u) {
+                    if (g_abs == 13.0) {
+                        expl_yield = max(expl_yield, 0.88);
+                        shock_sens = true;
+                    } else if (g_abs == 9.0) {
+                        expl_yield = max(expl_yield, 0.78);
+                    } else if (g_abs == 10.0) {
+                        expl_yield = max(expl_yield, 0.68);
+                    } else {
+                        expl_yield = max(expl_yield, 0.60);
+                    }
+                }
+            }
+        }
+
+        if (expl_yield > 0.0) {
+            var ignited = false;
+            var max_shock = abs(self_v.w);
+            let sf = field_in[idx];
+            if (!is_sodium) {
+                if (sf.w <= -0.5) {
+                    if (unpack_air_tp_v(sf).x > 0.78 || unpack_air_vm_v(sf).x > 0.74) { ignited = true; }
+                }
+                if (raw_gas.g > 0.12 && (get_mat_tags(abs(raw_gas.r), 512u) & TAG_IGNITER) != 0u) { ignited = true; }
+                if (raw_liq.g > 0.12 && (get_mat_tags(abs(raw_liq.r), 256u) & TAG_IGNITER) != 0u) { ignited = true; }
+            }
+            if (is_sodium && raw_liq.g > 0.12 && round(abs(raw_liq.r)) == 1.0) { ignited = true; }
+
+            if (!ignited && !is_sodium && u.match_info.x > 0.5) {
+                for (var mi: u32 = 0u; mi < 8u; mi = mi + 1u) {
+                    let m = u.matches[mi];
+                    if (m.w > 0.01 && distance(world_p, m.xyz) <= 1.85) { ignited = true; break; }
+                }
+            }
+
+            if (!ignited) {
+                let d6 = array<vec3<i32>, 6>(
+                    vec3<i32>(-1, 0, 0), vec3<i32>(1, 0, 0),
+                    vec3<i32>(0, -1, 0), vec3<i32>(0, 1, 0),
+                    vec3<i32>(0, 0, -1), vec3<i32>(0, 0, 1)
+                );
+                for (var di: u32 = 0u; di < 6u; di = di + 1u) {
+                    let nip = (win_min + lp + d6[di]) % 160;
+                    let nv = textureLoad(vel_texture, nip, 0);
+                    max_shock = max(max_shock, select(abs(nv.w), 3.6, nv.w >= 4.3));
+                    let nl = textureLoad(liquid_texture, nip, 0);
+                    if (nl.g > 0.12) {
+                        let nlid = round(abs(nl.r));
+                        if (is_sodium && nlid == 1.0) { ignited = true; break; }
+                        if (!is_sodium && (get_mat_tags(nlid, 256u) & TAG_IGNITER) != 0u) { ignited = true; break; }
+                    }
+                    if (!is_sodium) {
+                        let ng = textureLoad(gas_texture, nip, 0);
+                        if (ng.g > 0.12 && (get_mat_tags(abs(ng.r), 512u) & TAG_IGNITER) != 0u) { ignited = true; }
+                        let ns = textureLoad(solid_texture, nip, 0);
+                        if (ns.g <= 0.0 && abs(ns.r) > 1.5 && (get_mat_tags(abs(ns.r), 0u) & TAG_IGNITER) != 0u) { ignited = true; break; }
+                    }
+                }
+                if (!ignited && shock_sens && max_shock > 2.65) {
+                    ignited = true;
+                }
+            }
+
+            if (ignited) {
+                vel_out[idx] = vec4<f32>(0.0, 0.35 * expl_yield, 0.0, 4.4 + 1.5 * expl_yield);
+                return;
+            }
+        }
+    }
+
+    if (raw_sol.g * 0.5 < 0.008) {
+        if (any(abs(self_v) > vec4<f32>(0.0001))) {
+            vel_out[idx] = vec4<f32>(0.0);
+        }
+        return;
+    }
+
+    // Read local Master Ambient Field (T, P, tau, G) for two-way thermodynamic/barometric/chrono/gravitational coupling!
+    let self_f = field_in[idx];
+    let self_tp = unpack_air_tp_v(self_f);
+    let self_tg = unpack_air_tg_v(self_f);
+    let time_scale = clamp(self_tg.x * 2.0, 0.05, 1.85);
+    let in_breeze_zone = (world_p.y > 20.0) && (raw_sol.g < 8.5 || raw_gas.g > 0.01 || distance(world_p, u.cam_pos.xyz) < 34.0);
+
+    // 1. Semi-Lagrangian backtrace (skip 16-tap trilinear lookup when adv_base.xyz is calm!)
+    let p_local = vec3<f32>(lp) + vec3<f32>(0.5);
+    let adv_base = select(self_v, vec4<f32>(self_v.xyz, 3.6), self_v.w >= 4.3);
+    var adv = adv_base;
+    if (dot(adv_base.xyz, adv_base.xyz) > 0.000016) {
+        let back_lp = clamp(p_local - adv_base.xyz * (0.65 * time_scale), vec3<f32>(1.5), vec3<f32>(158.5));
+        adv = sample_vel_trilinear(back_lp, win_min, raw_sol.g < 2.5);
+    }
+    adv.w = min(adv.w, 3.6);
+
+    // 2. 6-neighbor divergence & dynamic + ambient pressure-gradient projection (with blast pulse pass-through)
+    let ip_xm = (win_min + lp + vec3<i32>(-1, 0, 0)) % 160;
+    let ip_xp = (win_min + lp + vec3<i32>( 1, 0, 0)) % 160;
+    let ip_ym = (win_min + lp + vec3<i32>( 0,-1, 0)) % 160;
+    let ip_yp = (win_min + lp + vec3<i32>( 0, 1, 0)) % 160;
+    let ip_zm = (win_min + lp + vec3<i32>( 0, 0,-1)) % 160;
+    let ip_zp = (win_min + lp + vec3<i32>( 0, 0, 1)) % 160;
+
+    let far_air = raw_sol.g > 2.35;
+    var s_xm = false; var s_xp = false;
+    var s_ym = false; var s_yp = false;
+    var s_zm = false; var s_zp = false;
+    if (!far_air) {
+        s_xm = is_solid_ip(ip_xm);
+        s_xp = is_solid_ip(ip_xp);
+        s_ym = is_solid_ip(ip_ym);
+        s_yp = is_solid_ip(ip_yp);
+        s_zm = is_solid_ip(ip_zm);
+        s_zp = is_solid_ip(ip_zp);
+    }
+
+    let r_xm = textureLoad(vel_texture, ip_xm, 0);
+    let r_xp = textureLoad(vel_texture, ip_xp, 0);
+    let r_ym = textureLoad(vel_texture, ip_ym, 0);
+    let r_yp = textureLoad(vel_texture, ip_yp, 0);
+    let r_zm = textureLoad(vel_texture, ip_zm, 0);
+    let r_zp = textureLoad(vel_texture, ip_zp, 0);
+
+    // Calm-Air Equilibrium Exit (both subterranean caverns & high-altitude empty sky outside breeze zone!)
+    let bh_calm_v = !is_bh_within_u(world_p, u.bh_pos, 28.5, 12.5);
+    if (!in_breeze_zone && far_air && dot(abs(self_v), vec4<f32>(1.0)) < 0.0005 &&
+        abs(self_tp.x - 0.20) <= 0.06 && self_tp.y < 0.003 && abs(self_tg.y - 0.50) <= 0.14 &&
+        raw_gas.g <= 0.05 && raw_liq.g <= 0.04 && u.pad1 < 0.5 && bh_calm_v) {
+        let v_nbr_sum = dot(abs(r_xm) + abs(r_xp) + abs(r_ym) + abs(r_yp) + abs(r_zm) + abs(r_zp), vec4<f32>(1.0));
+        if (v_nbr_sum < 0.0005) {
+            var baro_active = false;
+            for (var mk: u32 = 0u; mk < 4u; mk = mk + 1u) {
+                if (u.mancer_pos[mk].w > 0.05 && abs(u.mancer_mat[mk].z) > 0.15) { baro_active = true; break; }
+            }
+            if (!baro_active) {
+                let tick_v = u32(select(floor(u.time * 60.0), u.pad2, u.pad2 > 0.5));
+                if (world_p.y > 24.0 || ((wg_id.x + tick_v) & 7u) != 0u) {
+                    return;
+                }
+                let p_nbr_max = max(
+                    max(fract(max(0.0, field_in[u32(ip_xm.x) + u32(ip_xm.y) * 160u + u32(ip_xm.z) * 25600u].x)),
+                        fract(max(0.0, field_in[u32(ip_xp.x) + u32(ip_xp.y) * 160u + u32(ip_xp.z) * 25600u].x))),
+                    max(max(fract(max(0.0, field_in[u32(ip_ym.x) + u32(ip_ym.y) * 160u + u32(ip_ym.z) * 25600u].x)),
+                            fract(max(0.0, field_in[u32(ip_yp.x) + u32(ip_yp.y) * 160u + u32(ip_yp.z) * 25600u].x))),
+                        max(fract(max(0.0, field_in[u32(ip_zm.x) + u32(ip_zm.y) * 160u + u32(ip_zm.z) * 25600u].x)),
+                            fract(max(0.0, field_in[u32(ip_zp.x) + u32(ip_zp.y) * 160u + u32(ip_zp.z) * 25600u].x))))
+                );
+                if (p_nbr_max < 0.003) {
+                    return;
+                }
+            }
+        }
+    }
+
+    let v_xm = select(r_xm, vec4<f32>(0.0, 0.0, 0.0, select(adv.w, r_xm.w, r_xm.w >= 4.3)), s_xm);
+    let v_xp = select(r_xp, vec4<f32>(0.0, 0.0, 0.0, select(adv.w, r_xp.w, r_xp.w >= 4.3)), s_xp);
+    let v_ym = select(r_ym, vec4<f32>(0.0, 0.0, 0.0, select(adv.w, r_ym.w, r_ym.w >= 4.3)), s_ym);
+    let v_yp = select(r_yp, vec4<f32>(0.0, 0.0, 0.0, select(adv.w, r_yp.w, r_yp.w >= 4.3)), s_yp);
+    let v_zm = select(r_zm, vec4<f32>(0.0, 0.0, 0.0, select(adv.w, r_zm.w, r_zm.w >= 4.3)), s_zm);
+    let v_zp = select(r_zp, vec4<f32>(0.0, 0.0, 0.0, select(adv.w, r_zp.w, r_zp.w >= 4.3)), s_zp);
+
+    var grad_field_P = vec3<f32>(0.0);
+    if (!(far_air && abs(self_tp.x - 0.20) <= 0.04 && self_tp.y < 0.002 && u.pad1 < 0.5 && bh_calm_v)) {
+        let f_xm = select(unpack_air_tp_v(field_in[u32(ip_xm.x) + u32(ip_xm.y) * 160u + u32(ip_xm.z) * 25600u]).y, self_tp.y, s_xm);
+        let f_xp = select(unpack_air_tp_v(field_in[u32(ip_xp.x) + u32(ip_xp.y) * 160u + u32(ip_xp.z) * 25600u]).y, self_tp.y, s_xp);
+        let f_ym = select(unpack_air_tp_v(field_in[u32(ip_ym.x) + u32(ip_ym.y) * 160u + u32(ip_ym.z) * 25600u]).y, self_tp.y, s_ym);
+        let f_yp = select(unpack_air_tp_v(field_in[u32(ip_yp.x) + u32(ip_yp.y) * 160u + u32(ip_yp.z) * 25600u]).y, self_tp.y, s_yp);
+        let f_zm = select(unpack_air_tp_v(field_in[u32(ip_zm.x) + u32(ip_zm.y) * 160u + u32(ip_zm.z) * 25600u]).y, self_tp.y, s_zm);
+        let f_zp = select(unpack_air_tp_v(field_in[u32(ip_zp.x) + u32(ip_zp.y) * 160u + u32(ip_zp.z) * 25600u]).y, self_tp.y, s_zp);
+        grad_field_P = vec3<f32>(f_xp - f_xm, f_yp - f_ym, f_zp - f_zm) * 0.5;
+    }
+
+    let div_v = ((v_xp.x - v_xm.x) + (v_yp.y - v_ym.y) + (v_zp.z - v_zm.z)) * 0.5;
+    let avg_p = (min(v_xm.w, 3.8) + min(v_xp.w, 3.8) + min(v_ym.w, 3.8) + min(v_yp.w, 3.8) + min(v_zm.w, 3.8) + min(v_zp.w, 3.8)) / 6.0;
+    // Free-slip Neumann neighbor velocity average so narrow 1x1/2x2 pipes don't lose 67% speed to solid wall neighbors!
+    let avg_v = (select(v_xm.xyz, adv.xyz, s_xm) + select(v_xp.xyz, adv.xyz, s_xp) +
+                 select(v_ym.xyz, adv.xyz, s_ym) + select(v_yp.xyz, adv.xyz, s_yp) +
+                 select(v_zm.xyz, adv.xyz, s_zm) + select(v_zp.xyz, adv.xyz, s_zp)) / 6.0;
+    let grad_p = vec3<f32>(v_xp.w - v_xm.w, v_yp.w - v_ym.w, v_zp.w - v_zm.w) * 0.5;
+
+    let base_drag = select(0.935, 0.84, raw_liq.g > 0.22);
+    let drag = mix(0.992, base_drag, clamp(time_scale, 0.0, 1.0));
+    let p_damp = mix(0.995, 0.88, clamp(time_scale, 0.0, 1.0));
+    var next_p = mix(adv.w, avg_p, 0.34 * min(time_scale, 1.25)) * p_damp - div_v * (0.42 * time_scale) + max(0.0, self_tp.y - 0.36) * 0.05;
+    var next_v = (mix(adv.xyz, avg_v, 0.08 * min(time_scale, 1.25)) - (grad_p * 0.58 + grad_field_P * 0.92) * time_scale) * drag;
+
+    // 3. Swept Capsule Wake Injection (Single-frame blasts/Mach slugs add directly; sustained Bellows/Flask jets blend framerate-independently!)
+    let wake_cnt = min(u32(round(u.pad1)), 32u);
+    for (var wi: u32 = 0u; wi < wake_cnt; wi = wi + 1u) {
+        let wp0 = u.wake_p0[wi];
+        let wp1 = u.wake_p1[wi];
+        let wv  = u.wake_vel[wi];
+        let raw_rad = wp0.w;
+        let is_vortex = raw_rad < -0.05;
+        let rad = abs(raw_rad);
+        if (rad > 0.05) {
+            let seg = wp1.xyz - wp0.xyz;
+            let seg_len2 = dot(seg, seg);
+            let raw_t = select(0.5, dot(world_p - wp0.xyz, seg) / max(seg_len2, 0.0001), seg_len2 > 0.0001);
+            let t_seg = clamp(raw_t, 0.0, 1.0);
+            let closest = wp0.xyz + seg * t_seg;
+            let rel = world_p - closest;
+            let d = length(rel);
+            if (d < rad) {
+                let u_fall = 1.0 - d / rad;
+                let core_fall = u_fall * u_fall;
+                let axis_dir = select(vec3<f32>(0.0, 1.0, 0.0), seg * inverseSqrt(max(seg_len2, 0.0001)), seg_len2 > 0.0001);
+                let perp = rel - axis_dir * dot(rel, axis_dir);
+                let perp_len = length(perp);
+                let sph_dir = select(vec3<f32>(0.0, 1.0, 0.0), rel / max(d, 0.001), d > 0.001);
+                let rad_dir = select(sph_dir, perp / max(perp_len, 0.001), perp_len > 0.001 && seg_len2 > 0.02);
+                let sheath = smoothstep(0.0, 0.38, u_fall);
+                if (is_vortex) {
+                    // Open-topped conical vortex (trims hemispherical capsule dome above wp1 so water never parks in a jellyfish cap!)
+                    let cyl_fall = clamp(1.0 - perp_len / rad, 0.0, 1.0);
+                    let ax_env = smoothstep(-0.18, 0.06, raw_t) * (1.0 - smoothstep(0.84, 1.08, raw_t));
+                    let v_env = cyl_fall * ax_env;
+                    if (v_env > 0.005) {
+                        let ax_sgn = select(-1.0, 1.0, dot(wv.xyz, axis_dir) >= 0.0);
+                        let is_up_spout = wv.w < -0.05 && ax_sgn > 0.0;
+                        let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(axis_dir.y) > 0.90);
+                        let v_e1 = normalize(cross(up_ref, axis_dir));
+                        let v_e2 = cross(axis_dir, v_e1);
+                        let spin_ang = u.time * 7.2 * ax_sgn;
+                        let core_kick = v_e1 * cos(spin_ang) + v_e2 * sin(spin_ang);
+                        let cyl_rad = select(core_kick, perp / max(perp_len, 0.001), perp_len > 0.02);
+                        let tang_dir = cross(axis_dir, cyl_rad) * ax_sgn;
+                        let theta = atan2(dot(cyl_rad, v_e2), dot(cyl_rad, v_e1));
+
+                        let r_eye = mix(0.90, 2.35, t_seg);
+                        let r_norm = perp_len / max(r_eye, 0.38);
+                        let burgers = (2.0 * r_norm) / (1.0 + r_norm * r_norm);
+                        let swirl_spd = (6.8 + abs(wp1.w) * 0.72) * burgers * smoothstep(0.0, 0.25, cyl_fall);
+
+                        // Co-rotating m=2 + m=3 helical spiral arms (3.6 rad/s phase-locked to fluid/gas advection!)
+                        let hel2 = sin(theta * 2.0 - t_seg * 4.8 - u.time * 7.2 * ax_sgn);
+                        let hel3 = sin(theta * 3.0 - t_seg * 6.6 - u.time * 10.8 * ax_sgn);
+                        let spiral = 0.68 * hel2 + 0.32 * hel3;
+                        let arm_up = smoothstep(-0.35, 0.55, spiral);
+                        let c_sheath = smoothstep(0.0, 0.35, cyl_fall);
+
+                        var rad_flow: f32 = 0.0;
+                        var ax_flow: f32 = 0.0;
+                        if (is_up_spout) {
+                            let eye_clear = 1.65 * (1.0 - smoothstep(0.0, 0.72, r_norm));
+                            let outer_conv = smoothstep(0.62, 1.35, r_norm) * (wp1.w * (0.55 + 0.50 * arm_up)) * c_sheath;
+                            let anvil_out = smoothstep(0.90, 1.06, raw_t);
+                            rad_flow = mix(eye_clear + outer_conv, 1.85 * c_sheath, anvil_out);
+
+                            let base_up = dot(wv.xyz, axis_dir);
+                            let wall_band = smoothstep(0.28, 0.85, r_norm) * (1.0 - smoothstep(1.45, 2.85, r_norm));
+                            let climb = (base_up * (0.52 + 0.52 * wall_band) + max(0.0, -wv.w) * 0.48 * wall_band) * mix(0.55, 1.25, arm_up);
+                            ax_flow = mix(climb, 1.35, anvil_out) * cyl_fall;
+                        } else {
+                            let floor_splat = 1.0 - smoothstep(0.0, 0.34, t_seg);
+                            rad_flow = mix(wp1.w * smoothstep(0.25, 1.0, r_norm), abs(wp1.w) * 1.15, floor_splat) * c_sheath;
+                            ax_flow = dot(wv.xyz, axis_dir) * (0.55 + 0.45 * burgers) * cyl_fall;
+                        }
+                        let drift_perp = wv.xyz - axis_dir * dot(wv.xyz, axis_dir);
+                        let vort_v = tang_dir * swirl_spd + cyl_rad * rad_flow + axis_dir * ax_flow + drift_perp * (0.45 * v_env);
+                        let vort_p = wv.w * v_env;
+                        let k_vort = clamp(0.62 * v_env, 0.0, 0.68);
+                        next_v = mix(next_v, vort_v, k_vort);
+                        next_p = mix(next_p, vort_p, 0.38 * v_env);
+                    }
+                } else {
+                    let jet_v = rad_dir * (wp1.w * sheath) + wv.xyz * core_fall;
+                    let jet_p = wv.w * u_fall;
+                    if (abs(wv.w) > 1.65 || abs(wp1.w) > 2.10) {
+                        next_v += jet_v;
+                        next_p += jet_p;
+                    } else {
+                        let k_jet = clamp(0.28 * u_fall + 0.08, 0.0, 0.42);
+                        next_v = mix(next_v, jet_v, k_jet);
+                        next_p = mix(next_p, jet_p, 0.26 * u_fall);
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Baromancer (Law 1 ONLY!) Expanding Shockwave / Implosion Rings + Thermal Buoyancy & Gravimancer Drift!
+    for (var mk: u32 = 0u; mk < 4u; mk = mk + 1u) {
+        let mp = u.mancer_pos[mk];
+        let mm = u.mancer_mat[mk];
+        let m_id = i32(round(mm.x));
+        let is_baro = (m_id == 770) || (m_id >= 780 && m_id <= 815 && (((m_id - 780) / 6) == 1 || ((m_id - 780) % 6) == 1));
+        if (is_baro && mp.w > 0.05 && abs(mm.z) > 0.15) {
+            let w_r = abs(mm.z);
+            let w_pol = sign(mm.z);
+            let rel_m = world_p - mp.xyz;
+            let dm = length(rel_m);
+            let shell = abs(dm - w_r);
+            if (shell < 1.45 && dm > 0.1) {
+                let s_fall = 1.0 - shell / 1.45;
+                let dir_m = rel_m / dm;
+                next_v = mix(next_v, dir_m * (w_pol * 2.65 * s_fall), 0.38 * s_fall);
+                next_p = mix(next_p, w_pol * 1.55 * s_fall, 0.35 * s_fall);
+            }
+        }
+    }
+
+    // 4.1. Gargantua Black Hole 3D Keplerian Whirlpool OR Solar Supernova Radial Radiation-Pressure Gale!
+    if (abs(u.bh_pos[0].w) > 0.02) {
+        for (var bk: u32 = 0u; bk < 4u; bk = bk + 1u) {
+            let bp = u.bh_pos[bk];
+            let rs_v = abs(bp.w);
+            if (rs_v > 0.02) {
+                let rel_b = world_p - bp.xyz;
+                let db = length(rel_b);
+                let r_vel = rs_v * 28.0 + 11.5;
+                if (db < r_vel && db > 0.08) {
+                    let fall_b = clamp(1.0 - db / r_vel, 0.0, 1.0);
+                    let w_mode = u.bh_col[bk].w;
+                    if (w_mode < -5.0) {
+                        // Solar Supernova Star: fierce radial outward shock-gale (flipping briefly inward on -20.0 pre-nova pinch!)
+                        let star_pol = select(1.0, -1.35, w_mode < -15.0);
+                        let gale_spd = (5.6 + 9.4 * fall_b) * star_pol;
+                        let star_vel = (rel_b / db) * gale_spd + vec3<f32>(0.0, select(2.2 * fall_b, 0.0, w_mode < -15.0), 0.0);
+                        next_v = mix(next_v, star_vel, clamp(0.55 * fall_b + 0.24 * fall_b * fall_b, 0.0, 0.82));
+                        if (w_mode < -15.0) {
+                            next_p = min(next_p, -3.50 * fall_b);
+                        } else {
+                            next_p = max(next_p, 3.85 * fall_b);
+                        }
+                    } else {
+                        let az_v = w_mode + u.time * 0.14;
+                        let n_disk = normalize(vec3<f32>(cos(az_v) * 0.268, 0.963, sin(az_v) * 0.268));
+                        let h_dv = dot(rel_b, n_disk);
+                        let q_pv = rel_b - n_disk * h_dv;
+                        let tang_v = normalize(cross(n_disk, q_pv + vec3<f32>(0.001, 0.0, 0.001)));
+                        let pinch_mul = select(1.0, 1.85, bp.w < 0.0);
+                        let in_spd = (3.4 + 6.4 * fall_b) * pinch_mul;
+                        let orb_spd = (4.8 + 5.2 * sqrt(rs_v / max(db, 0.45))) * fall_b;
+                        let eq_push = -n_disk * clamp(h_dv / max(rs_v * 1.1, 0.45), -1.0, 1.0) * (3.6 * fall_b);
+                        let bh_vel = (-rel_b / db) * in_spd + tang_v * orb_spd + eq_push;
+                        next_v = mix(next_v, bh_vel, clamp(0.52 * fall_b + 0.22 * fall_b * fall_b, 0.0, 0.78));
+                        next_p = min(next_p, -3.65 * fall_b * pinch_mul);
+                    }
+                }
+            }
+        }
+    }
+
+    let g_buoy = (self_tg.y - 0.25) / 0.25;
+    if (raw_gas.g > 0.08 && round(abs(raw_gas.r)) == 3.0) {
+        next_v.y += 0.085 * min(raw_gas.g, 1.0) * g_buoy * time_scale;
+    } else if (abs(self_tp.x - 0.20) > 0.08) {
+        // Hot air plumes rise (and Cryo air sinks!), inverted when Gravimancer flips G < 0.25!
+        next_v.y += (self_tp.x - 0.20) * 0.095 * g_buoy * time_scale;
+    }
+    if (abs(self_tg.y - 0.50) > 0.16) {
+        next_v.y += (0.50 - self_tg.y) * 0.32 * time_scale;
+    }
+
+    // 4.25. Exact k-space divergence-free Kolmogorov plume roll-up & overworld valley breeze!
+    if (raw_liq.g < 0.15) {
+        let adv_spd = length(adv.xyz);
+        if (self_tp.x > 0.25 || raw_gas.g > 0.06 || adv_spd > 0.75) {
+            let plume_amp = clamp(max((self_tp.x - 0.22) * 1.8, max(raw_gas.g * 0.85, (adv_spd - 0.75) * 0.45)), 0.0, 1.35);
+            next_v += sample_curl_64(world_p * 1.45 - vec3<f32>(0.0, u.time * 1.80, 0.0)) * (0.24 * plume_amp * time_scale);
+        }
+        if (in_breeze_zone && raw_liq.g < 0.05) {
+            let breeze_env = clamp((world_p.y - 20.0) / 16.0, 0.0, 1.0) * mix(0.35, 1.0, smoothstep(0.8, 3.5, raw_sol.g * 0.5));
+            next_v += sample_curl_64(world_p * 0.55 + vec3<f32>(u.time * 0.65, 0.0, u.time * 0.38)) * (0.14 * breeze_env * time_scale);
+        }
+    }
+
+    // 4.5. Solid-State Gold (5) -> Obsidian (16) MHD Pipe Pump!
+    // Energized Gold (-b > 0.18V) touching Obsidian drives fluid/gas velocity along the Gold->Obsidian stator vector!
+    if (s_xm || s_xp || s_ym || s_yp || s_zm || s_zp) {
+        let p_ips = array<vec3<i32>, 6>(ip_xm, ip_xp, ip_ym, ip_yp, ip_zm, ip_zp);
+        let sol_mask = select(0u, 1u, s_xm) | select(0u, 2u, s_xp) | select(0u, 4u, s_ym) |
+                       select(0u, 8u, s_yp) | select(0u, 16u, s_zm) | select(0u, 32u, s_zp);
+        let p_d6 = array<vec3<i32>, 6>(
+            vec3<i32>(-1, 0, 0), vec3<i32>(1, 0, 0),
+            vec3<i32>(0, -1, 0), vec3<i32>(0, 1, 0),
+            vec3<i32>(0, 0, -1), vec3<i32>(0, 0, 1)
+        );
+        var mhd_dir = vec3<f32>(0.0);
+        var mhd_v: f32 = 0.0;
+        for (var pi: u32 = 0u; pi < 6u; pi = pi + 1u) {
+            if ((sol_mask & (1u << pi)) != 0u) {
+                let g_ip = p_ips[pi];
+                let g_tex = textureLoad(solid_texture, g_ip, 0);
+                if (g_tex.g <= 0.0 && round(abs(g_tex.r)) == 5.0 && g_tex.b < -0.18) {
+                    let gv = clamp(-g_tex.b, 0.0, 1.0);
+                    for (var qi: u32 = 0u; qi < 6u; qi = qi + 1u) {
+                        let o_ip = (g_ip + p_d6[qi] + vec3<i32>(160)) % 160;
+                        let o_tex = textureLoad(solid_texture, o_ip, 0);
+                        if (o_tex.g <= 0.0 && round(abs(o_tex.r)) == 16.0) {
+                            mhd_dir += vec3<f32>(p_d6[qi]) * gv;
+                            mhd_v = max(mhd_v, gv);
+                        }
+                    }
+                }
+            }
+        }
+        let mhd_len = length(mhd_dir);
+        if (mhd_len > 0.05) {
+            let pump_vel = (mhd_dir / mhd_len) * (1.25 + 2.65 * mhd_v);
+            next_v = mix(next_v, pump_vel, 0.36 * mhd_v * clamp(time_scale, 0.0, 1.2));
+        }
+    }
+
+    // 5. Free-slip cave wall clamp (wakes splay tangentially along rock walls/floors instead of vanishing!)
+    if (s_xm && next_v.x < 0.0) { next_v.x = 0.0; }
+    if (s_xp && next_v.x > 0.0) { next_v.x = 0.0; }
+    if (s_ym && next_v.y < 0.0) { next_v.y = 0.0; }
+    if (s_yp && next_v.y > 0.0) { next_v.y = 0.0; }
+    if (s_zm && next_v.z < 0.0) { next_v.z = 0.0; }
+    if (s_zp && next_v.z > 0.0) { next_v.z = 0.0; }
+
+    // Decouple horizontal swirl cap (6.8) from sky-funnel / microburst cap ([-5.5, 4.35]) so mist tornadoes soar & spin!
+    let v_xz_mag = length(next_v.xz);
+    if (v_xz_mag > 6.8) {
+        let xz_sc = 6.8 / v_xz_mag;
+        next_v.x = next_v.x * xz_sc;
+        next_v.z = next_v.z * xz_sc;
+    }
+    next_v.y = clamp(next_v.y, -5.5, 4.35);
+    if (dot(next_v, next_v) < 0.000016) {
+        next_v = vec3<f32>(0.0);
+    }
+    // Normal pressure clamps to [-3.8, 3.8] so >= 4.3 exclusively marks single-frame detonation pulses!
+    next_p = clamp(next_p, -3.8, 3.8);
+    if (abs(next_p) < 0.003) { next_p = 0.0; }
+
+    let out_vel = vec4<f32>(next_v, next_p);
+    if (any(abs(out_vel - self_v) > vec4<f32>(0.0005))) {
+        vel_out[idx] = out_vel;
+    }
+}
+"))
+

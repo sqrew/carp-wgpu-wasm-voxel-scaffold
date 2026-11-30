@@ -1,0 +1,86 @@
+;; =============================================================================
+;; engine/telemetry.carp — Wall-Clock rAF / GPU Pacing & Zone Stats Extensions
+;; =============================================================================
+
+;; Extend Diagnostics with synthetic wall-clock zone recording (`Clock.unscaled-dt` rAF / GPU pacing)
+(defmodule Diagnostics
+  (defn record-ms! [diag name-ref dur-ms]
+    (let [duration-ns (Uint64.from-long (Double.to-long (* dur-ms 1000000.0)))
+          stats-idx (Diagnostics.find-zone-stats-index diag name-ref)
+          is-spike (if (> dur-ms 16.67) 1 0)]
+      (if (= stats-idx -1)
+        (Array.push-back! (Diagnostics.zone-stats-arr diag)
+                          (ZoneStats.init @name-ref 1 duration-ns duration-ns duration-ns duration-ns
+                                          dur-ms (* dur-ms dur-ms) is-spike))
+        (let [stats (Array.unsafe-nth (Diagnostics.zone-stats-arr diag) stats-idx)
+              cnt @(ZoneStats.count stats)]
+          (do
+            (ZoneStats.set-count! stats (inc cnt))
+            (ZoneStats.set-sum-ns! stats (Uint64.+ @(ZoneStats.sum-ns stats) duration-ns))
+            (ZoneStats.set-last-ns! stats duration-ns)
+            (ZoneStats.set-sum-ms! stats (+ @(ZoneStats.sum-ms stats) dur-ms))
+            (ZoneStats.set-sum-sq-ms! stats (+ @(ZoneStats.sum-sq-ms stats) (* dur-ms dur-ms)))
+            (ZoneStats.set-spikes-count! stats (+ @(ZoneStats.spikes-count stats) is-spike))
+            (when (Uint64.< duration-ns @(ZoneStats.min-ns stats))
+              (ZoneStats.set-min-ns! stats duration-ns))
+            (when (Uint64.> duration-ns @(ZoneStats.max-ns stats))
+              (ZoneStats.set-max-ns! stats duration-ns)))))))
+
+  (defn log-wallclock-summary! [diag ema-raf-ms]
+    (let [arr (Diagnostics.zone-stats-arr diag)
+          len (Array.length arr)
+          cpu-last 0.0
+          cpu-avg 0.0
+          raf-last ema-raf-ms
+          raf-avg ema-raf-ms]
+      (do
+        (for [i 0 len]
+          (let [st (Array.unsafe-nth arr i)
+                raw-cnt @(ZoneStats.count st)
+                cnt (if (> raw-cnt 1) raw-cnt 1)
+                lst (/ (Double.from-long (Uint64.to-long @(ZoneStats.last-ns st))) 1000000.0)
+                avg (/ @(ZoneStats.sum-ms st) (Double.from-int cnt))]
+            (if (= (ZoneStats.name st) "Total Frame Time")
+              (do (set! cpu-last lst) (set! cpu-avg avg))
+              (when (= (ZoneStats.name st) "GPU / rAF Wall-Clock")
+                (do (set! raf-last lst) (set! raf-avg avg))))))
+        (let [ema-fps (if (> ema-raf-ms 0.05) (/ 1000.0 ema-raf-ms) 0.0)
+              avg-fps (if (> raf-avg 0.05) (/ 1000.0 raf-avg) 0.0)
+              summary (str* "=== WALL-CLOCK TELEMETRY | GPU/rAF EMA: "
+                            (Double.str ema-raf-ms) "ms (" (Double.str ema-fps) " FPS)"
+                            " | rAF Avg: " (Double.str raf-avg) "ms (" (Double.str avg-fps) " FPS)"
+                            " | Last rAF: " (Double.str raf-last) "ms"
+                            " | CPU Submit: " (Double.str cpu-last) "ms (Avg " (Double.str cpu-avg) "ms) ===")]
+          (Diagnostics.log! diag (LogLevel.Info) &summary)))))
+)
+
+(deftemplate measure-raw-raf-ms! (Fn [] Double)
+  "double $NAME(void)"
+  "$DECL {
+      static double s_prev_ms = -1.0;
+      double now_ms = glfwGetTime() * 1000.0;
+      if (s_prev_ms < 0.0) {
+          s_prev_ms = now_ms;
+          return -1.0;
+      }
+      double dt_ms = now_ms - s_prev_ms;
+      s_prev_ms = now_ms;
+      /* Ignore unfocused background-tab throttling (>450ms), record true unclamped active frames! */
+      if (dt_ms <= 0.05 || dt_ms > 450.0) {
+          return -1.0;
+      }
+      return dt_ms;
+  }")
+
+(deftemplate step-raf-ema-ms! (Fn [Double] Double)
+  "double $NAME(double sample_ms)"
+  "$DECL {
+      static double s_ema = 16.6667;
+      static int s_init = 0;
+      if (sample_ms > 0.05 && sample_ms <= 450.0) {
+          if (!s_init) { s_ema = sample_ms; s_init = 1; }
+          else { s_ema = s_ema * 0.88 + sample_ms * 0.12; }
+      }
+      return s_ema;
+  }")
+

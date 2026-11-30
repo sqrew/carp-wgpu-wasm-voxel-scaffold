@@ -1,0 +1,720 @@
+;; =============================================================================
+;; shaders/sim/solid.carp — Granular, Fracture & Phase-Change Solid CA (60Hz)
+;; =============================================================================
+
+(def solid-sim-wgsl
+  (String.append &wgsl-tag-constants "
+@group(0) @binding(0) var<storage, read>       input_buffer: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> output_buffer: array<vec4<f32>>;
+@group(0) @binding(2) var<uniform>             u: Uniforms;
+@group(0) @binding(3) var<storage, read_write> solid_buffer: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read>       registry_data: array<u32>;
+@group(0) @binding(5) var solid_texture:       texture_3d<f32>;
+@group(0) @binding(6) var liquid_texture:      texture_3d<f32>;
+@group(0) @binding(7) var gas_texture:         texture_3d<f32>;
+@group(0) @binding(8) var vel_texture:         texture_3d<f32>;
+@group(0) @binding(9) var detail_texture:      texture_3d<f32>;
+
+fn positive_mod(n: i32, m: i32) -> i32 {
+    let r = n % m;
+    if (r < 0) {
+        return r + m;
+    }
+    return r;
+}
+
+fn get_win_min() -> vec3<i32> {
+    let cx = i32(round(u.cam_dir.w)) - 2;
+    let cy = i32(round(u.cam_right.w)) - 2;
+    let cz = i32(round(u.cam_up.w)) - 2;
+    return vec3<i32>(
+        positive_mod(cx, 5) * 32,
+        positive_mod(cy, 5) * 32,
+        positive_mod(cz, 5) * 32
+    );
+}
+
+fn step_in_window(base_ip: vec3<i32>, delta: vec3<i32>, win_min: vec3<i32>) -> bool {
+    let lp = (base_ip - win_min + vec3<i32>(160)) % 160;
+    let nlp = lp + delta;
+    if (nlp.x < 0 || nlp.x >= 160 || nlp.y < 0 || nlp.y >= 160 || nlp.z < 0 || nlp.z >= 160) {
+        return false;
+    }
+    let nip = (base_ip + delta + vec3<i32>(160)) % 160;
+    return !is_slot_unstreamed_u(nip, u.solid_params, u.win_mask);
+}
+
+fn get_world_pos(ip: vec3<i32>, _cam_pos: vec3<f32>) -> vec3<f32> {
+    let cx = i32(round(u.cam_dir.w));
+    let cy = i32(round(u.cam_right.w));
+    let cz = i32(round(u.cam_up.w));
+    
+    let offset_cx = cx - 2;
+    let offset_cy = cy - 2;
+    let offset_cz = cz - 2;
+    
+    let slot_x = ip.x / 32;
+    let slot_y = ip.y / 32;
+    let slot_z = ip.z / 32;
+    
+    let lx = ip.x % 32;
+    let ly = ip.y % 32;
+    let lz = ip.z % 32;
+    
+    let qx = offset_cx + positive_mod(slot_x - positive_mod(offset_cx, 5), 5);
+    let qy = offset_cy + positive_mod(slot_y - positive_mod(offset_cy, 5), 5);
+    let qz = offset_cz + positive_mod(slot_z - positive_mod(offset_cz, 5), 5);
+    
+    let gx = qx * 32 + lx;
+    let gy = qy * 32 + ly;
+    let gz = qz * 32 + lz;
+    
+    return vec3<f32>(f32(gx), f32(gy), f32(gz));
+}
+
+fn get_solid(base_ip: vec3<i32>, delta: vec3<i32>, win_min: vec3<i32>) -> vec4<f32> {
+    if (!step_in_window(base_ip, delta, win_min)) {
+        return vec4<f32>(255.0, -1.0, 0.0, 10.0);
+    }
+    let wrapped = (base_ip + delta + vec3<i32>(160)) % 160;
+    let s_idx = u32(wrapped.x) + u32(wrapped.y) * 160u + u32(wrapped.z) * 25600u;
+    return input_buffer[s_idx];
+}
+
+fn get_vel_sol(base_ip: vec3<i32>, delta: vec3<i32>, win_min: vec3<i32>) -> vec4<f32> {
+    if (!step_in_window(base_ip, delta, win_min)) { return vec4<f32>(0.0); }
+    let wrapped = (base_ip + delta + vec3<i32>(160)) % 160;
+    return textureLoad(vel_texture, wrapped, 0);
+}
+
+fn effective_grain_vel(base_ip: vec3<i32>, win_min: vec3<i32>) -> vec4<f32> {
+    var best = get_vel_sol(base_ip, vec3<i32>(0), win_min);
+    var best_e = dot(best.xyz, best.xyz) + best.w * best.w * 0.25;
+    let d6 = array<vec3<i32>, 6>(
+        vec3<i32>(-1, 0, 0), vec3<i32>(1, 0, 0),
+        vec3<i32>(0, -1, 0), vec3<i32>(0, 1, 0),
+        vec3<i32>(0, 0, -1), vec3<i32>(0, 0, 1)
+    );
+    for (var i = 0; i < 6; i = i + 1) {
+        let nv = get_vel_sol(base_ip, d6[i], win_min);
+        let ne = dot(nv.xyz, nv.xyz) + nv.w * nv.w * 0.25;
+        if (ne > best_e) {
+            best_e = ne;
+            best = nv;
+        }
+    }
+    return best;
+}
+
+fn has_law_tg_sol() -> bool {
+    if (abs(u.bh_pos[0].w) > 0.02) { return true; }
+    for (var mk: u32 = 0u; mk < 4u; mk = mk + 1u) {
+        if (u.mancer_pos[mk].w > 0.05 && u.mancer_mat[mk].x >= 768.5) {
+            let m_id = i32(round(u.mancer_mat[mk].x));
+            if (m_id == 771 || m_id == 772) { return true; }
+            if (m_id >= 780 && m_id <= 815) {
+                let pair = m_id - 780;
+                let l0 = pair / 6;
+                let l1 = pair % 6;
+                if (l0 == 2 || l0 == 3 || l1 == 2 || l1 == 3) { return true; }
+            }
+        }
+    }
+    return false;
+}
+
+fn eval_law_tg_sol(world_p: vec3<f32>, active_tg: bool) -> vec2<f32> {
+    if (!active_tg) { return vec2<f32>(0.50, 0.50); }
+    var tau: f32 = 0.50;
+    var g_val: f32 = 0.50;
+    for (var bk: u32 = 0u; bk < 4u; bk = bk + 1u) {
+        let bp = u.bh_pos[bk];
+        let rs_b = abs(bp.w);
+        if (rs_b > 0.02) {
+            let db = distance(world_p, bp.xyz);
+            if (db < rs_b * 26.0 + 10.5) {
+                tau = max(tau, 0.72);
+                if (u.bh_col[bk].w >= -0.5 && world_p.y < bp.y + rs_b * 1.10) {
+                    g_val = min(g_val, 0.08);
+                }
+            }
+        }
+    }
+    for (var mk: u32 = 0u; mk < 4u; mk = mk + 1u) {
+        let mp = u.mancer_pos[mk];
+        let mm = u.mancer_mat[mk];
+        if (mp.w > 0.05 && mm.x >= 768.5) {
+            let m_id = i32(round(mm.x));
+            var l0: i32 = -1;
+            var l1: i32 = -1;
+            if (m_id >= 769 && m_id <= 774) { l0 = m_id - 769; }
+            else if (m_id >= 780 && m_id <= 815) {
+                let pair = m_id - 780;
+                l0 = pair / 6;
+                l1 = pair % 6;
+            }
+            let dome_r = max(5.4, abs(mm.z) + 1.5);
+            let dm = distance(world_p, mp.xyz);
+            if (dm < dome_r) {
+                let s_d = clamp(1.2 - dm / dome_r, 0.55, 1.0);
+                let pol = select(mm.w, sign(mm.z), abs(mm.z) > 0.15);
+                if (l0 == 2 || l1 == 2) {
+                    g_val = select(min(g_val, mix(0.50, 0.04, s_d)), max(g_val, mix(0.50, 0.96, s_d)), pol >= 0.0);
+                }
+                if (l0 == 3 || l1 == 3) {
+                    tau = select(min(tau, mix(0.50, 0.03, s_d)), max(tau, mix(0.50, 0.96, s_d)), pol >= 0.0);
+                }
+            }
+        }
+    }
+    return vec2<f32>(tau, g_val);
+}
+
+fn grain_desired_step(s_ip: vec3<i32>, win_min: vec3<i32>, tick: f32, active_tg: bool) -> vec3<i32> {
+    let slp = (s_ip - win_min + vec3<i32>(160)) % 160;
+    if (slp.x <= 1 || slp.x >= 158 || slp.y <= 1 || slp.y >= 158 || slp.z <= 1 || slp.z >= 158) {
+        return vec3<i32>(0);
+    }
+    let s_idx = u32(s_ip.x) + u32(s_ip.y) * 160u + u32(s_ip.z) * 25600u;
+    let s = input_buffer[s_idx];
+    if (s.y > 0.0 || abs(s.x) < 0.5 || abs(s.x) == 255.0 || abs(s.x) == 18.0) {
+        return vec3<i32>(0);
+    }
+    let is_falling = s.x < -0.5;
+    let is_granular = (get_mat_tags(abs(s.x), 0u) & TAG_GRANULAR) != 0u;
+    let is_loose_grain = abs(s.y + 0.5) < 0.02;
+    if (!is_falling) {
+        // Only discrete poured/settled granular grains (s.y == -0.5) can be lifted by wind or -Gravimancer;
+        // continuous smooth-SDF worldgen hills & packed arches stay cohesive!
+        if (!is_granular || !is_loose_grain) {
+            return vec3<i32>(0);
+        }
+    }
+    let wp = get_world_pos(s_ip, u.cam_pos.xyz) + vec3<f32>(0.5);
+    let tg = eval_law_tg_sol(wp, active_tg);
+    if (tg.x < 0.14) {
+        // Chronomancer -Stasis freezes airborne sand, gunpowder dust, & falling rubble motionless in mid-air!
+        return vec3<i32>(0);
+    }
+    var gv = effective_grain_vel(s_ip, win_min);
+    var bh_pull = false;
+    if (abs(u.bh_pos[0].w) > 0.02) {
+        for (var bkg: u32 = 0u; bkg < 4u; bkg = bkg + 1u) {
+            let bpg = u.bh_pos[bkg];
+            let rsg = abs(bpg.w);
+            if (rsg > 0.02) {
+                let rel_g = wp - bpg.xyz;
+                let dg = length(rel_g);
+                let r_pull_g = rsg * 26.0 + 10.5;
+                if (dg < r_pull_g && dg > 0.15) {
+                    let fg = clamp(1.0 - dg / r_pull_g, 0.0, 1.0);
+                    let w_mode_g = u.bh_col[bkg].w;
+                    if (w_mode_g < -5.0) {
+                        let s_pol = select(1.0, -1.25, w_mode_g < -15.0);
+                        let star_gv = (rel_g / dg) * (5.2 + 8.5 * fg) * s_pol + vec3<f32>(0.0, select(2.8 * fg + 1.2, 0.0, w_mode_g < -15.0), 0.0);
+                        gv = vec4<f32>(gv.xyz + star_gv, max(gv.w, 3.6));
+                    } else {
+                        let tang_g = normalize(vec3<f32>(-rel_g.z, 0.0, rel_g.x) + vec3<f32>(0.001, 0.0, 0.001));
+                        let bh_v = (-rel_g / dg) * (3.8 + 6.5 * fg) + tang_g * (4.2 + 5.5 * fg) + vec3<f32>(0.0, clamp(-rel_g.y * 0.95, -4.5, 4.5), 0.0);
+                        gv = vec4<f32>(gv.xyz + bh_v, min(gv.w, -3.5));
+                    }
+                    bh_pull = true;
+                }
+            }
+        }
+    }
+    let w_spd = length(gv.xyz);
+    let anti_g = tg.y < 0.30;
+    if (!is_falling && !anti_g && !bh_pull && w_spd < 1.35 && abs(gv.w) < 1.65) {
+        return vec3<i32>(0);
+    }
+
+    let h1 = fract(sin(dot(vec3<f32>(s_ip), vec3<f32>(12.9898, 78.233, 37.719)) + tick * 1.37) * 43758.5453);
+    let wind_lifts = bh_pull || select(w_spd > 3.20 || abs(gv.w) > 2.25, w_spd > 1.65 || abs(gv.w) > 1.85, is_granular);
+    if (wind_lifts) {
+        let lift_y = select(clamp(max(0.0, abs(gv.w) - 1.15) * 0.36 + max(0.0, w_spd - 1.65) * 0.24, 0.0, 0.95), 0.0, bh_pull);
+        let tv = gv.xyz + vec3<f32>(0.0, lift_y, 0.0);
+        let ax = abs(tv.x);
+        let ay = abs(tv.y);
+        let az = abs(tv.z);
+        let asum = ax + ay + az;
+        if (asum > 0.35) {
+            let pick = h1 * asum;
+            var wd = vec3<i32>(0, 0, select(-1, 1, tv.z >= 0.0));
+            if (pick < ax) {
+                wd = vec3<i32>(select(-1, 1, tv.x >= 0.0), 0, 0);
+            } else if (pick < ax + ay) {
+                wd = vec3<i32>(0, select(-1, 1, tv.y >= 0.0), 0);
+            }
+            if (step_in_window(s_ip, wd, win_min) && get_solid(s_ip, wd, win_min).y > 0.0) {
+                return wd;
+            }
+            // If wind is pushing upward/sideways into a rigid wall, do not fall through to -Y gravity on the same tick (prevents 60Hz up/down wall bounce!)
+            if (tv.y > 0.15) {
+                return vec3<i32>(0);
+            }
+        }
+    }
+
+    if (!is_falling && !anti_g) {
+        return vec3<i32>(0);
+    }
+
+    let gy = select(-1, 1, anti_g);
+    let vd = vec3<i32>(0, gy, 0);
+    if (step_in_window(s_ip, vd, win_min) && get_solid(s_ip, vd, win_min).y > 0.0) {
+        return vd;
+    }
+    let parity = ((s_ip.x * 3 + s_ip.y * 5 + s_ip.z * 7) & 1) == 0;
+    let dx = select(-1, 1, parity);
+    let dz = select(1, -1, parity);
+    let diags = array<vec3<i32>, 4>(
+        vec3<i32>(dx, gy, 0), vec3<i32>(-dx, gy, 0),
+        vec3<i32>(0, gy, dz), vec3<i32>(0, gy, -dz)
+    );
+    for (var di = 0; di < 4; di = di + 1) {
+        let dd = diags[di];
+        let side_d = vec3<i32>(dd.x, 0, dd.z);
+        if (step_in_window(s_ip, dd, win_min) &&
+            get_solid(s_ip, dd, win_min).y > 0.0 &&
+            get_solid(s_ip, side_d, win_min).y > 0.0) {
+            return dd;
+        }
+    }
+    return vec3<i32>(0);
+}
+
+fn claim_source(e_ip: vec3<i32>, win_min: vec3<i32>, tick: f32, active_tg: bool) -> vec3<i32> {
+    let elp = (e_ip - win_min + vec3<i32>(160)) % 160;
+    if (elp.x <= 1 || elp.x >= 158 || elp.y <= 1 || elp.y >= 158 || elp.z <= 1 || elp.z >= 158) {
+        return vec3<i32>(0);
+    }
+    let cands = array<vec3<i32>, 14>(
+        vec3<i32>(0, 1, 0), vec3<i32>(0, -1, 0),
+        vec3<i32>(-1, 0, 0), vec3<i32>(1, 0, 0),
+        vec3<i32>(0, 0, -1), vec3<i32>(0, 0, 1),
+        vec3<i32>(-1, 1, 0), vec3<i32>(1, 1, 0),
+        vec3<i32>(0, 1, -1), vec3<i32>(0, 1, 1),
+        vec3<i32>(-1, -1, 0), vec3<i32>(1, -1, 0),
+        vec3<i32>(0, -1, -1), vec3<i32>(0, -1, 1)
+    );
+    for (var k = 0; k < 14; k = k + 1) {
+        let off = cands[k];
+        if (step_in_window(e_ip, off, win_min)) {
+            let s_ip = (e_ip + off + vec3<i32>(160)) % 160;
+            let want = grain_desired_step(s_ip, win_min, tick, active_tg);
+            if (all(want == -off)) {
+                return off;
+            }
+        }
+    }
+    return vec3<i32>(0);
+}
+
+@compute @workgroup_size(64)
+fn main(
+    @builtin(workgroup_id)        wg_id:    vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>
+) {
+    if (wg_id.x >= 64000u) { return; }
+    let ip = brick4_ip(wg_id.x, local_id.x);
+    let idx = u32(ip.x) + u32(ip.y) * 160u + u32(ip.z) * 25600u;
+
+    if (is_slot_unstreamed_u(ip, u.solid_params, u.win_mask)) {
+        output_buffer[idx] = vec4<f32>(0.0, 96.0, 0.0, 10.0);
+        return;
+    }
+    let win_min = get_win_min();
+    let zero_d = vec3<i32>(0, 0, 0);
+
+    let self_sol = input_buffer[idx];
+    let self_vol = self_sol.y;
+    var next_id = self_sol.x;
+    var next_vol = self_vol;
+    var next_age = self_sol.z;
+    var next_sleep = self_sol.w;
+
+    let dummy_val = u.time + solid_buffer[0].x + vec4<f32>(bitcast<f32>(registry_data[0])).x + textureLoad(solid_texture, vec3<i32>(0), 0).x + textureLoad(liquid_texture, vec3<i32>(0), 0).x + textureLoad(gas_texture, vec3<i32>(0), 0).x + textureLoad(vel_texture, vec3<i32>(0), 0).x + textureLoad(detail_texture, vec3<i32>(0), 0).x;
+    if (dummy_val < -99999.0) { return; }
+
+    let wp_s = get_world_pos(ip, u.cam_pos.xyz) + vec3<f32>(0.5);
+    let vox_cnt_s = min(u32(round(u.match_info.z)), 64u);
+    let brush_sol = u.hit_pos.w > 0.5 && abs(u.solid_params.x) > 0.5 && distance(wp_s, u.hit_pos.xyz) <= (u.brush_radius + 8.8);
+
+    // Fast Open-Sky (>2.2m from any solid/sand) & Deep Cohesive Rock (<-1.45m interior Stone/Soil/Obsidian/Glass/Crystal/Bedrock) Exit:
+    if (next_sleep >= 10.0 && !brush_sol) {
+        let open_sky_fast = (self_vol > 2.2) && (abs(self_sol.x) < 0.1);
+        let sid_r = round(self_sol.x);
+        let ss_reactive = (sid_r == 4.0) || (sid_r == 5.0) || (sid_r == 8.0) || (sid_r == 10.0) || (sid_r == 13.0) || (sid_r == 18.0) || (sid_r == 21.0) || (sid_r == 23.0) || (sid_r == 24.0) || (sid_r >= 26.0 && sid_r <= 28.0);
+        let deep_rock_fast = (self_sol.x > 0.5) && (self_vol < -1.45) && !ss_reactive && !is_bh_within_u(wp_s, u.bh_pos, 24.5, 10.5);
+        if (open_sky_fast || deep_rock_fast) {
+            var vox_hit_fast = false;
+            for (var vi = 0u; vi < vox_cnt_s; vi++) {
+                let vp = u.vox_pos[vi];
+                let va = u.vox_act[vi];
+                if (vp.w > 0.05 && abs(va.x) > 0.5 && abs(va.x) < 254.5 && abs(va.y) > 0.001 && distance(wp_s, vp.xyz) <= (vp.w * 1.45 + 8.5)) {
+                    vox_hit_fast = true;
+                    break;
+                }
+            }
+            if (!vox_hit_fast) {
+                if (open_sky_fast || textureLoad(vel_texture, ip, 0).w < 4.2) {
+                    return;
+                }
+            }
+        }
+    }
+
+    let active_tg = has_law_tg_sol();
+    let self_gv = effective_grain_vel(ip, win_min);
+    let wind_wake = dot(self_gv.xyz, self_gv.xyz) > 2.25 || abs(self_gv.w) > 1.80;
+
+    if (next_sleep >= 10.0 && !wind_wake && !brush_sol) {
+        let n1 = get_solid(ip, vec3<i32>(-1,0,0), win_min).w;
+        let n2 = get_solid(ip, vec3<i32>(1,0,0), win_min).w;
+        let n3 = get_solid(ip, vec3<i32>(0,-1,0), win_min).w;
+        let n4 = get_solid(ip, vec3<i32>(0,1,0), win_min).w;
+        let n5 = get_solid(ip, vec3<i32>(0,0,-1), win_min).w;
+        let n6 = get_solid(ip, vec3<i32>(0,0,1), win_min).w;
+        var match_near = false;
+        if (u.match_info.x > 0.5) {
+            for (var mi = 0u; mi < 8u; mi++) {
+                let m = u.matches[mi];
+                if (m.w > 0.01 && distance(wp_s, m.xyz) <= 2.4) {
+                    match_near = true;
+                    break;
+                }
+            }
+        }
+        var law_near = false;
+        if (active_tg) {
+            let tg_s = eval_law_tg_sol(wp_s, true);
+            if (tg_s.y < 0.30 || tg_s.x < 0.20 || tg_s.x > 0.65) { law_near = true; }
+        }
+        var vox_near = false;
+        for (var vi = 0u; vi < vox_cnt_s; vi++) {
+            let vp = u.vox_pos[vi];
+            let va = u.vox_act[vi];
+            if (vp.w > 0.05 && abs(va.x) > 0.5 && abs(va.x) < 254.5 && abs(va.y) > 0.001 && distance(wp_s, vp.xyz) <= (vp.w * 1.45 + 8.5)) {
+                vox_near = true;
+                break;
+            }
+        }
+        if (n1 >= 10.0 && n2 >= 10.0 && n3 >= 10.0 && n4 >= 10.0 && n5 >= 10.0 && n6 >= 10.0 && !match_near && !vox_near && !law_near) {
+             return;
+        }
+    }
+
+    // --- 1-to-1 Bijection: Granular Wind Saltation, Blast Scour, Falling Sand & Lawmancer -G / -Chrono! ---
+    let sim_tick = select(floor(u.time * 60.0), u.pad2, u.pad2 > 0.5);
+    var grain_moved = false;
+    if (self_vol > 0.0) {
+        let src_off = claim_source(ip, win_min, sim_tick, active_tg);
+        if (any(src_off != vec3<i32>(0))) {
+            let src_sol = get_solid(ip, src_off, win_min);
+            next_id = -abs(src_sol.x);
+            next_vol = -0.5;
+            next_age = src_sol.z;
+            next_sleep = 0.0;
+            grain_moved = true;
+        }
+    } else {
+        let my_step = grain_desired_step(ip, win_min, sim_tick, active_tg);
+        if (any(my_step != vec3<i32>(0)) && step_in_window(ip, my_step, win_min)) {
+            let e_ip = (ip + my_step + vec3<i32>(160)) % 160;
+            if (get_solid(ip, my_step, win_min).y > 0.0) {
+                let win_off = claim_source(e_ip, win_min, sim_tick, active_tg);
+                if (all(win_off == -my_step)) {
+                    next_id = 0.0;
+                    next_vol = 0.5;
+                    next_age = 0.0;
+                    next_sleep = 0.0;
+                    grain_moved = true;
+                }
+            }
+        }
+    }
+
+    // Preserve geological cleavage code (`[10.05..15.95]` asleep <-> `0.01..0.99` fractional awake) on unmoved rigid rock!
+    var cleav_frac: f32 = 0.0;
+    if (self_sol.w > 10.01) {
+        cleav_frac = clamp((self_sol.w - 10.0) / 5.90, 0.01, 0.99);
+    } else if (self_sol.w > 0.005 && fract(self_sol.w) > 0.005) {
+        cleav_frac = clamp(fract(self_sol.w), 0.01, 0.99);
+    }
+    let keep_cleav = (cleav_frac > 0.005) && !grain_moved && (next_vol <= 0.0) && (next_id > 0.5);
+
+    if (!grain_moved && abs(next_vol - self_vol) < 0.001 && !wind_wake) {
+        let s_step = floor(next_sleep) + 1.0;
+        if (s_step >= 10.0) {
+            next_sleep = select(10.0, 10.0 + cleav_frac * 5.90, keep_cleav);
+        } else {
+            next_sleep = s_step + select(0.0, cleav_frac, keep_cleav);
+        }
+    } else {
+        next_sleep = select(0.0, cleav_frac, keep_cleav);
+    }
+    
+    if (next_vol <= 0.0 && next_id < 0.0 && next_sleep >= 4.0) {
+        next_id = abs(next_id);
+        next_sleep = 10.0;
+    }
+    
+    if ((next_vol > 0.0) == (self_vol > 0.0)) {
+        next_age = self_sol.z;
+    } else {
+        next_age = 0.0;
+    }
+
+
+    // --- 2.5 Reaction Matrix Lookup (Toughness-Scaled Kinetics, Locked in Sync with Liquid/Gas Passes!) ---
+    if (next_vol <= 0.0 && abs(next_id) > 0.5 && abs(next_id) != 255.0) {
+        let s_id_u = clamp(u32(round(abs(next_id))), 0u, 255u);
+        let s_tough = bitcast<f32>(registry_data[s_id_u * 8u + 6u]);
+        let rx_prob = clamp(1.25 / max(s_tough, 0.8), 0.12, 1.0);
+        let rx_hash_s = fract(sin(dot(vec3<f32>(ip), vec3<f32>(12.9898, 78.233, 37.719)) + floor(u.time * 60.0) * 1.17) * 43758.5453);
+        let neighbors = array<vec3<i32>, 6>(
+            vec3<i32>(1,0,0), vec3<i32>(-1,0,0),
+            vec3<i32>(0,1,0), vec3<i32>(0,-1,0),
+            vec3<i32>(0,0,1), vec3<i32>(0,0,-1)
+        );
+        for (var i = 0u; i < 6u; i++) {
+            let nd = neighbors[i];
+            if (!step_in_window(ip, nd, win_min)) { continue; }
+            let nip = (ip + nd + vec3<i32>(160)) % 160;
+            
+            // 1. Check solid
+            let n_sol = get_solid(ip, nd, win_min);
+            if (n_sol.y <= 0.0 && abs(n_sol.x) > 0.5) {
+                let rx = get_reaction(abs(next_id), 0u, abs(n_sol.x), 0u);
+                if (rx.x != abs(next_id)) {
+                    next_sleep = 0.0;
+                    if (rx_hash_s < rx_prob) {
+                        if (rx.x > 0.5 && rx.x < 256.0) { next_id = rx.x; } else { next_id = 0.0; next_vol = 2.2; }
+                    }
+                    break;
+                }
+            }
+            
+            // 2. Check liquid
+            let n_liq = textureLoad(liquid_texture, nip, 0);
+            if (n_liq.x > 0.5 && n_liq.y > 0.05) {
+                let rx = get_reaction(abs(next_id), 0u, n_liq.x, 256u);
+                if (rx.x != abs(next_id)) {
+                    next_sleep = 0.0;
+                    if (round(next_age) == 3.0 && rx.x == 515.0) {
+                        next_age = 0.0;
+                    } else if (rx_hash_s < rx_prob) {
+                        if (rx.x > 0.5 && rx.x < 256.0) { next_id = rx.x; } else { next_id = 0.0; next_vol = 2.2; }
+                    }
+                    break;
+                }
+            }
+            
+            // 3. Check gas
+            let n_gas = textureLoad(gas_texture, nip, 0);
+            if (n_gas.x > 0.5 && n_gas.y > 0.05) {
+                if (round(next_age) == 6.0 && n_gas.x == 3.0) {
+                    // Oil stain on non-flammable stone burns off as it feeds the flame!
+                    next_age = 0.0;
+                }
+                let rx = get_reaction(abs(next_id), 0u, n_gas.x, 512u);
+                if (rx.x != abs(next_id)) {
+                    next_sleep = 0.0;
+                    if (round(next_age) == 3.0 && rx.x == 515.0) {
+                        next_age = 0.0;
+                    } else if (rx_hash_s < rx_prob) {
+                        if (rx.x > 0.5 && rx.x < 256.0) { next_id = rx.x; } else { next_id = 0.0; next_vol = 2.2; }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // 3. Carve and Build natively on the GPU (Proper SDF Math; True Bedrock 255.0 & Abyssal Seal 18.0 are indestructible)
+    if (u.hit_pos.w > 0.5) {
+        let world_pos = get_world_pos(ip, u.cam_pos.xyz);
+        let dist = distance(world_pos, u.hit_pos.xyz);
+        
+        if (u.solid_params.x > 998.0 && next_id != 255.0 && abs(next_id) != 18.0) { // Carving (Intersection)
+            if (dist <= u.brush_radius + 8.0) {
+                let carve_val = u.brush_radius - dist;
+                if (carve_val > next_vol) {
+                    next_vol = carve_val;
+                    if (next_vol > 0.0) {
+                        next_id = 0.0;
+                    }
+                }
+            }
+        } else if (u.solid_params.x > 0.0 && next_id != 255.0 && abs(next_id) != 18.0) { // Spawning Rigid (Union)
+            if (dist <= u.brush_radius + 8.0) {
+                let build_val = dist - u.brush_radius;
+                if (build_val < next_vol) {
+                    next_vol = build_val;
+                    if (next_vol <= 0.0) {
+                        next_id = u.solid_params.x;
+                    }
+                }
+            }
+        } else if (u.solid_params.x < 0.0 && next_id != 255.0 && abs(next_id) != 18.0) { // Spawning CA (Discrete)
+            if (dist <= u.brush_radius) {
+                next_vol = -0.5;
+                next_id = u.solid_params.x;
+                next_sleep = 0.0;
+            }
+        }
+    }
+
+    // 3.2. Multi-Slot GPU Voxel Action Queue (Solids: Carve va.y < 0, Cohesive Pack va.y > 0 && va.x > 0, Granular Pour va.y > 0 && va.x < 0)
+    let vox_cnt = min(u32(round(u.match_info.z)), 64u);
+    if (vox_cnt > 0u) {
+        let world_pos = get_world_pos(ip, u.cam_pos.xyz);
+        for (var vi: u32 = 0u; vi < vox_cnt; vi = vi + 1u) {
+            let vp = u.vox_pos[vi];
+            let va = u.vox_act[vi];
+            if (vp.w > 0.05 && abs(va.x) > 0.5 && abs(va.x) < 254.5 && abs(va.y) > 0.001) {
+                let fdist = distance(world_pos, vp.xyz);
+                let sr = vp.w;
+                let is_gold_melt = abs(abs(va.x) - 5.0) < 0.2;
+                if (va.y < 0.0) {
+                    if (next_id != 255.0 && (abs(next_id) != 18.0 || is_gold_melt) && fdist <= sr * 1.45 + 8.0) {
+                        var carve_val = sr - fdist;
+                        if (va.z > 1.5 && !is_gold_melt) {
+                            let s_id_c = clamp(u32(round(abs(select(1.0, next_id, abs(next_id) > 0.5)))), 1u, 254u);
+                            let s_tough_c = bitcast<f32>(registry_data[s_id_c * 8u + 6u]);
+                            let s_tags_c = registry_data[s_id_c * 8u + 7u];
+                            let tough_mul = clamp(1.30 / sqrt(max(s_tough_c, 0.75)), 0.38, 1.38);
+                            let cleav_c = select(0.50, cleav_frac, cleav_frac > 0.005);
+                            let cleav_mul = 1.32 - 0.58 * cleav_c;
+                            let sr_eff = sr * tough_mul * cleav_mul;
+
+                            let det_ip = vec3<i32>(floor(world_pos - floor(world_pos / 64.0) * 64.0)) & vec3<i32>(63);
+                            let det = textureLoad(detail_texture, det_ip, 0);
+                            let dp = world_pos - vp.xyz;
+                            let is_brit_c = (s_tags_c & TAG_BRITTLE) != 0u;
+                            let is_sed_c = (s_id_c == 1u || s_id_c == 4u || s_id_c == 6u || s_id_c == 21u || s_id_c == 24u);
+                            let is_wood_c = (s_id_c == 3u || s_id_c == 28u || s_id_c == 30u);
+
+                            var eff_dist = fdist;
+                            if (is_sed_c) {
+                                // Flat-topped stepped horizontal sedimentary rock slabs!
+                                let dp_sed = vec3<f32>(dp.x * 0.86, dp.y * 1.28 + det.g * 0.55, dp.z * 0.86);
+                                eff_dist = length(dp_sed) + 0.36 * sin(world_pos.y * 2.1 + det.g * 3.0);
+                            } else if (is_brit_c) {
+                                // Conchoidal / octahedral crystal & obsidian wedge shatter!
+                                let oct_d = (abs(dp.x) + abs(dp.y) + abs(dp.z)) * 0.66;
+                                eff_dist = mix(fdist, oct_d, 0.45) - det.b * 0.16 * sr;
+                            } else if (is_wood_c) {
+                                // Vertical fibrous splinter elongation along Y!
+                                eff_dist = length(vec3<f32>(dp.x * 1.18, dp.y * 0.74, dp.z * 1.18)) - det.g * 0.22;
+                            } else {
+                                eff_dist = fdist - det.r * 0.14 * sr;
+                            }
+                            carve_val = sr_eff - eff_dist;
+                        }
+                        if (carve_val > next_vol) {
+                            next_vol = carve_val;
+                            if (next_vol > 0.0) { next_id = 0.0; }
+                            next_sleep = select(0.0, cleav_frac, next_vol <= 0.0 && cleav_frac > 0.005);
+                        }
+                    }
+                } else if (va.x > 0.0) {
+                    if (next_id != 255.0 && abs(next_id) != 18.0 && fdist <= sr + 8.0) {
+                        var build_val = fdist - sr;
+                        if (va.z > 1.5) {
+                            // Fractured SDF Chunk Weld: evaluate rotated polyhedral facet + crag SDF and smin-mix into the voxel surface plane!
+                            let dp = world_pos - vp.xyz;
+                            let ang_w = va.z * 2.39996 + (vp.x * 0.17 + vp.z * 0.31);
+                            let cw = cos(ang_w);
+                            let sw = sin(ang_w);
+                            let pr = vec3<f32>(dp.x * cw - dp.z * sw, dp.y * 1.18, dp.x * sw + dp.z * cw);
+                            let d_oct = (abs(pr.x) * 0.88 + abs(pr.y) * 0.96 + abs(pr.z) * 0.88) * 0.64 - sr * 0.96;
+                            let d_box = length(max(abs(pr) - vec3<f32>(sr * 0.74, sr * 0.64, sr * 0.76), vec3<f32>(0.0))) - sr * 0.14;
+                            let shape_mix = fract(va.z * 1.73);
+                            let d_poly = mix(d_box, d_oct, shape_mix);
+                            let crag_w = (sin(pr.x * 0.95 + va.z * 5.1) * cos(pr.y * 0.90 - va.z * 3.7) * sin(pr.z * 0.95 + va.z * 2.9)) * sr * 0.25;
+                            build_val = mix(fdist - sr, d_poly + crag_w, 0.74);
+                        }
+                        let k_weld = select(0.28, 0.44, va.z > 1.5);
+                        let h_weld = clamp(0.5 + 0.5 * (next_vol - build_val) / k_weld, 0.0, 1.0);
+                        let surf_mask = smoothstep(1.15, 0.0, abs(next_vol));
+                        let welded_vol = min(next_vol, build_val) - k_weld * h_weld * (1.0 - h_weld) * surf_mask;
+                        if (welded_vol < next_vol) {
+                            let was_empty = next_vol > 0.0;
+                            next_vol = max(-16.0, welded_vol);
+                            if (next_vol <= 0.0 && (was_empty || build_val < -0.18)) { next_id = va.x; }
+                            next_sleep = 0.0;
+                        }
+                    }
+                } else {
+                    if (abs(next_id) == 18.0 && is_gold_melt && fdist <= sr + 8.0) {
+                        // Pouring 24k Gold (-5.0) onto Abyssal Seal (18.0) smoothly melts the Seal's SDF!
+                        let carve_val = sr - fdist;
+                        if (carve_val > next_vol) {
+                            next_vol = carve_val;
+                            if (next_vol > 0.0) { next_id = 0.0; }
+                            next_sleep = 0.0;
+                        }
+                    } else if (next_vol > 0.0 && fdist <= sr) {
+                        next_vol = -0.5;
+                        next_id = va.x;
+                        next_sleep = 0.0;
+                    }
+                }
+            }
+        }
+    }
+
+
+    if (next_vol <= 0.0 && next_id != 255.0 && abs(next_id) != 18.0 && get_vel_sol(ip, zero_d, win_min).w >= 4.3) {
+        next_id = 0.0;
+        next_vol = 2.2;
+        next_age = 0.0;
+        next_sleep = 0.0;
+    }
+
+    if (next_vol <= 0.0 && abs(next_id) > 0.5 && next_id != 255.0 && abs(next_id) != 18.0 && abs(u.bh_pos[0].w) > 0.02) {
+        let wp_bh = get_world_pos(ip, u.cam_pos.xyz) + vec3<f32>(0.5);
+        for (var bks: u32 = 0u; bks < 4u; bks = bks + 1u) {
+            let bps = u.bh_pos[bks];
+            let rss = abs(bps.w);
+            if (rss > 0.02) {
+                let is_bh_s = u.bh_col[bks].w >= -0.5;
+                let d_bh = distance(wp_bh, bps.xyz);
+                if (is_bh_s && (next_id < -0.5 || abs(next_vol + 0.5) < 0.05) && d_bh <= rss * 2.15 + 0.85) {
+                    next_id = 0.0;
+                    next_vol = 2.2;
+                    next_age = 0.0;
+                    next_sleep = 0.0;
+                    break;
+                } else if (next_id > 0.5 && d_bh < rss * 24.0 + 9.5) {
+                    let is_gran_bh = (get_mat_tags(abs(next_id), 0u) & TAG_GRANULAR) != 0u;
+                    if (is_gran_bh) {
+                        let has_air = get_solid(ip, vec3<i32>(0, 1, 0), win_min).y > 0.0
+                                   || get_solid(ip, vec3<i32>(0, -1, 0), win_min).y > 0.0
+                                   || get_solid(ip, vec3<i32>(1, 0, 0), win_min).y > 0.0
+                                   || get_solid(ip, vec3<i32>(-1, 0, 0), win_min).y > 0.0
+                                   || get_solid(ip, vec3<i32>(0, 0, 1), win_min).y > 0.0
+                                   || get_solid(ip, vec3<i32>(0, 0, -1), win_min).y > 0.0;
+                        if (has_air) {
+                            next_id = -abs(next_id);
+                            next_vol = -0.5;
+                            next_sleep = 0.0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (abs(next_id) < 0.5 && next_vol <= 0.0) {
+        next_vol = 0.5;
+    }
+
+    let out_sol = vec4<f32>(next_id, next_vol, next_age, next_sleep);
+    if (any(abs(out_sol - self_sol) > vec4<f32>(0.0001))) {
+        output_buffer[idx] = out_sol;
+    }
+}
+"))

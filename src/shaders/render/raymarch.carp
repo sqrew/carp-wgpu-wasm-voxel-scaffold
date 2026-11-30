@@ -1,0 +1,1549 @@
+;; =============================================================================
+;; shaders/render/raymarch.carp — Primary Safe-Leap Voxel/Media/Entity Raymarcher & Post-Processing
+;; =============================================================================
+
+(def render-raymarch-wgsl "
+@fragment
+fn fs_main(in: VertexOutput) -> FragmentOutput {
+    let aspect = u.width / u.height;
+    let uv = (in.uv * 2.0 - 1.0) * vec2<f32>(aspect, 1.0);
+    
+    let ro = u.cam_pos.xyz;
+    let rd = normalize(u.cam_dir.xyz * 2.0 + uv.x * u.cam_right.xyz + uv.y * u.cam_up.xyz);
+    
+    let cx = round(u.cam_dir.w);
+    let cy = round(u.cam_right.w);
+    let cz = round(u.cam_up.w);
+    let box_min = vec3<f32>(cx - 2.0, cy - 2.0, cz - 2.0) * 32.0;
+    let box_max = box_min + 160.0;
+    
+    var t_near: f32 = 0.0;
+    var t_far: f32 = 0.0;
+    
+    // Create sky gradient based on ray direction Y component and orbiting sun Y height
+    let sun_h = u.sun_dir.y;
+    
+    // Day / Night interpolation factors
+    let day_factor = clamp(sun_h * 5.0 + 0.5, 0.0, 1.0);
+    let sunset_factor = clamp(1.0 - abs(sun_h) * 5.0, 0.0, 1.0);
+    
+    // Base sky colors (bright warm/cool horizon at rd.y = 0 -> deep azure/space zenith at rd.y = 1!)
+    let day_space = vec3<f32>(0.06, 0.15, 0.34);
+    let day_horizon = vec3<f32>(0.34, 0.54, 0.76);
+    
+    let sunset_space = vec3<f32>(0.06, 0.04, 0.14);
+    let sunset_horizon = vec3<f32>(0.68, 0.30, 0.13);
+    
+    let night_space = vec3<f32>(0.004, 0.007, 0.016);
+    let night_horizon = vec3<f32>(0.022, 0.032, 0.065);
+    
+    let space_color = mix(mix(night_space, sunset_space, sunset_factor), day_space, day_factor);
+    let horizon_color = mix(mix(night_horizon, sunset_horizon, sunset_factor), day_horizon, day_factor);
+    let sky_amb_col = mix(horizon_color, space_color, 0.35) * 0.55 + vec3<f32>(0.05, 0.065, 0.105);
+    let gnd_amb_col = sky_amb_col * vec3<f32>(0.48, 0.44, 0.40);
+    
+    let sky_dir_y = max(0.0, rd.y);
+    var color = mix(horizon_color, space_color, pow(sky_dir_y, 0.60));
+    
+    // Add orbiting sun
+    let light_dir = normalize(u.sun_dir.xyz);
+    let sun_cos = dot(rd, light_dir);
+    if (sun_h > -0.2 && sun_cos > 0.0) {
+        let sun_fade = clamp(sun_h * 5.0 + 1.0, 0.0, 1.0);
+        let sun_glow = pow(sun_cos, 120.0) * 1.5 * sun_fade;
+        let sun_disk = pow(sun_cos, 1200.0) * 4.0 * sun_fade;
+        color += vec3<f32>(1.0, 0.9, 0.7) * (sun_glow + sun_disk);
+    }
+
+    // Add orbiting moon in opposite direction
+    let moon_dir = -light_dir;
+    let moon_cos = dot(rd, moon_dir);
+    if (sun_h < 0.2 && moon_cos > 0.0) {
+        let moon_fade = clamp(-sun_h * 5.0 + 1.0, 0.0, 1.0);
+        let moon_glow = pow(moon_cos, 160.0) * 0.4 * moon_fade;
+        let moon_disk = pow(moon_cos, 2000.0) * 1.2 * moon_fade;
+        color += vec3<f32>(0.7, 0.8, 1.0) * (moon_glow + moon_disk);
+    }
+    
+    var hit: bool = false;
+    var t: f32 = 0.0;
+
+    if (intersect_box(ro, rd, box_min, box_max, &t_near, &t_far)) {
+        let t_start = max(t_near, 0.0);
+        t = t_start;
+        var ray_p = ro + rd * t_start;
+        var cur_rd = rd;
+        var hit_color = vec3<f32>(0.0);
+        var trans_rgb = vec3<f32>(1.0);
+        var in_scatter_rgb = vec3<f32>(0.0);
+
+        let start_liq_s = textureSampleLevel(liquid_texture, voxel_sampler, wrap_world_uvw(ray_p), 0.0);
+        var in_liq: bool = start_liq_s.g >= 0.26;
+        var meniscus_t: f32 = select(100000.0, t_start, in_liq);
+        var meniscus_p = ray_p;
+        var meniscus_rd = rd;
+        var meniscus_sigma = vec3<f32>(0.44, 0.12, 0.042);
+        var meniscus_caustic = vec3<f32>(0.80, 0.96, 1.0);
+        var meniscus_ior: f32 = 0.75;
+        var meniscus_sky: f32 = 0.0;
+        if (in_liq) {
+            let start_w = ray_p - floor(ray_p / 160.0) * 160.0;
+            let start_ip = vec3<i32>(clamp(start_w, vec3<f32>(0.0), vec3<f32>(159.0)));
+            let s_lid = max(1u, resolve_liquid_id(start_w, start_ip));
+            let smat = materials[s_lid + 256u];
+            let sopt = get_liquid_optics(s_lid, vec3<f32>(smat.r, smat.g, smat.b));
+            meniscus_sigma = sopt.sigma_ext;
+            meniscus_caustic = sopt.caustic_tint;
+            meniscus_ior = select(0.75, sopt.ior_eta, sopt.ior_eta > 0.01);
+            meniscus_sky = eval_sky_exposure(ray_p, vec3<f32>(0.0, 1.0, 0.0), box_max.y);
+        }
+        var pre_meniscus_trans = vec3<f32>(1.0);
+        var pre_meniscus_scatter = vec3<f32>(0.0);
+        var meniscus_refl_saved = vec3<f32>(0.0);
+        var meniscus_fres_saved: f32 = 0.0;
+        var clear_liq_path: f32 = 0.0;
+        var caustic_col_acc = meniscus_caustic;
+        var hit_sky_exp: f32 = 1.0;
+        var shell_steps: i32 = 0;
+        var safe_any_rem: f32 = 0.0;
+        var safe_gas_rem: f32 = 0.0;
+        var safe_ls_rem: f32 = 0.0;
+        var bh_mask: u32 = 0u;
+        var bh_min_ratio: f32 = 999.0;
+        var bh_captured: bool = false;
+        var bh_lens_t: f32 = 100000.0;
+        var bh_lens_p = ray_p;
+        var bh_lens_rd = rd;
+        var bh_lens_trans = vec3<f32>(1.0);
+        var bh_lens_scatter = vec3<f32>(0.0);
+        if (abs(u.bh_pos[0].w) > 0.02) {
+            for (var bk: u32 = 0u; bk < 4u; bk = bk + 1u) {
+                let bp = u.bh_pos[bk];
+                let rs_c = abs(bp.w);
+                if (rs_c > 0.02 && u.bh_col[bk].w >= -0.5) {
+                    let oc_b = bp.xyz - ro;
+                    let proj_b = dot(oc_b, rd);
+                    let r_inf = rs_c * 13.0 + 3.8;
+                    if (proj_b + r_inf > 0.0) {
+                        let perp2_b = max(0.0, dot(oc_b, oc_b) - proj_b * proj_b);
+                        if (perp2_b < r_inf * r_inf) {
+                            bh_mask = bh_mask | (1u << bk);
+                        }
+                    }
+                }
+            }
+        }
+        
+        for (var step = 0; step < 256; step = step + 1) {
+            if ((bh_mask == 0u && t > t_far - 0.55) || t > 142.0) {
+                break;
+            }
+            let p = ray_p;
+            if (step > 1 && (any(p < box_min + vec3<f32>(0.55)) || any(p > box_max - vec3<f32>(0.55)))) {
+                break;
+            }
+            let hit_eps = 0.008 + 0.00065 * t;
+            
+            // Clamp normalized coordinates slightly inside [0, 1] to avoid border interpolation artifacts
+            let wrapped_p = p - floor(p / 160.0) * 160.0;
+            let uvw = clamp(wrapped_p / 160.0, vec3<f32>(0.002), vec3<f32>(0.998));
+            
+            // Sample SDF value from green channel (G) and Refractive Index Offset Delta_n from blue channel (B)
+            let val = textureSampleLevel(solid_texture, voxel_sampler, uvw, 0.0);
+            let raw_dist = val.g * 0.5;
+            var dist = raw_dist;
+            let graze_floor = mix(0.012, 0.22, smoothstep(140.0, 196.0, f32(step)));
+
+            // 64^3 Euclidean safe-leap distances cached along the ray (|grad d| <= 1 -> ~90% fewer media_texture 3D taps!)
+            if (safe_ls_rem <= 0.15 || safe_gas_rem <= 0.04) {
+                let m_uvw = clamp((p - box_min) * (1.0 / 160.0), vec3<f32>(0.008), vec3<f32>(0.992));
+                let media_d = textureSampleLevel(media_texture, voxel_sampler, m_uvw, 0.0);
+                safe_any_rem = media_d.r;
+                safe_gas_rem = media_d.g;
+                safe_ls_rem  = media_d.b;
+            }
+            let skip_ls  = !in_liq && (safe_ls_rem > 0.15);
+            let skip_gas = safe_gas_rem > 0.04;
+            let can_leap = skip_ls && skip_gas && (val.g > 2.2);
+
+            var step_len = clamp(raw_dist, graze_floor, 0.85);
+            if (can_leap) {
+                var leap = min(val.g * 0.88, safe_any_rem);
+                let rem_box = (t_far - 0.62) - t;
+                if (rem_box > 0.85) {
+                    leap = min(leap, rem_box);
+                }
+                step_len = clamp(leap, 0.85, 24.0);
+            } else if (t < 28.0 && shell_steps < 20) {
+                if (raw_dist < 0.32 && raw_dist > -0.095) {
+                    shell_steps = shell_steps + 1;
+                    let shell_relax = smoothstep(10.0, 19.0, f32(shell_steps));
+                    dist = raw_dist + eval_subvoxel_crag_sdf(p, raw_dist, t) * (1.0 - shell_relax);
+                    let s_min = mix(0.026, 0.18, shell_relax);
+                    step_len = clamp(max(dist * mix(0.68, 1.0, shell_relax), s_min), s_min, 0.36);
+                } else if (raw_dist >= 0.32 && raw_dist < 0.68 && shell_steps < 14) {
+                    // Brake gently before entering the 0.32m shell so rays never vault straight past protruding teeth!
+                    step_len = clamp(max(0.20, raw_dist - 0.14), 0.026, 0.85);
+                }
+            }
+
+            if (bh_mask != 0u) {
+                for (var bk: u32 = 0u; bk < 4u; bk = bk + 1u) {
+                    if ((bh_mask & (1u << bk)) != 0u) {
+                        let bp = u.bh_pos[bk];
+                        let rs_s = abs(bp.w);
+                        let rb_s = length(p - bp.xyz);
+                        let r_disk_s = rs_s * 6.8 + 0.8;
+                        let r_inf_s = rs_s * 13.0 + 3.8;
+                        if (rb_s < r_disk_s) {
+                            // Analytical segment-plane & periapsis intersections remain exact at larger geodesic steps!
+                            let bh_step = clamp(max(0.14, rs_s * 0.22) + max(0.0, rb_s - rs_s * 1.55) * 0.42, 0.14, 1.35);
+                            step_len = min(step_len, bh_step);
+                        } else if (rb_s < r_inf_s) {
+                            let far_bh = clamp(1.20 + (rb_s - r_disk_s) * 0.65, 1.20, 5.2);
+                            step_len = min(step_len, far_bh);
+                        } else {
+                            step_len = min(step_len, max(0.85, rb_s - r_disk_s));
+                        }
+                    }
+                }
+            }
+
+            // 3D Eikonal Schlieren Ray-Bending in open air (strictly outside 1-voxel trilinear footprint of stained/piezo solids, skipped on lensed Black Hole geodesics!)
+            if (!skip_ls && bh_mask == 0u && t > 1.5 && raw_dist > 0.95 && abs(val.r) < 0.001 && abs(val.b) > 0.0025 && abs(val.b) < 0.065) {
+                let dn0 = val.b;
+                let eps_u = 1.0 / 160.0;
+                let sx = textureSampleLevel(solid_texture, voxel_sampler, clamp(uvw + vec3<f32>(eps_u, 0.0, 0.0), vec3<f32>(0.002), vec3<f32>(0.998)), 0.0);
+                let sy = textureSampleLevel(solid_texture, voxel_sampler, clamp(uvw + vec3<f32>(0.0, eps_u, 0.0), vec3<f32>(0.002), vec3<f32>(0.998)), 0.0);
+                let sz = textureSampleLevel(solid_texture, voxel_sampler, clamp(uvw + vec3<f32>(0.0, 0.0, eps_u), vec3<f32>(0.002), vec3<f32>(0.998)), 0.0);
+                let dnx = select(sx.b - dn0, 0.0, abs(sx.r) > 0.001 || abs(sx.b) >= 0.065 || abs(sx.b - dn0) > 0.022);
+                let dny = select(sy.b - dn0, 0.0, abs(sy.r) > 0.001 || abs(sy.b) >= 0.065 || abs(sy.b - dn0) > 0.022);
+                let dnz = select(sz.b - dn0, 0.0, abs(sz.r) > 0.001 || abs(sz.b) >= 0.065 || abs(sz.b - dn0) > 0.022);
+                let bend = vec3<f32>(dnx, dny, dnz) * (step_len * 0.18);
+                let tot_bend = clamp((cur_rd - rd) + bend, vec3<f32>(-0.008), vec3<f32>(0.008));
+                cur_rd = normalize(rd + tot_bend);
+            }
+            
+            // Accumulate Refractive Meniscus Liquids and Gases (skipped when 64^3 media EDT proves zero media in range!)
+            let ip_cell = vec3<i32>(clamp(wrapped_p, vec3<f32>(0.0), vec3<f32>(159.0)));
+
+            if (!skip_ls || in_liq) {
+            let liq_val = textureSampleLevel(liquid_texture, voxel_sampler, uvw, 0.0);
+            if (!in_liq && liq_val.g > 0.02) {
+                step_len = min(step_len, 0.16);
+            } else if (in_liq && liq_val.g < 0.45) {
+                step_len = min(step_len, 0.18);
+            }
+
+            // Liquid -> Air Exit (Underwater Looking Up: 48.6-deg Snell's Window + Total Internal Reflection!)
+            if (in_liq && liq_val.g < 0.20) {
+                var rip_u: f32 = 0.0;
+                let v_ex = textureSampleLevel(vel_texture, voxel_sampler, uvw, 0.0);
+                let raw_ln = sample_meniscus_normal(p, v_ex.xyz, length(v_ex.xyz), dist, t, &rip_u);
+                let under_n = select(-raw_ln, raw_ln, dot(cur_rd, -raw_ln) > 0.0);
+                let exit_r = refract(cur_rd, under_n, 1.333);
+                let ndv_u = max(dot(under_n, -cur_rd), 0.0);
+                let refl_u = reflect(cur_rd, under_n);
+                let u_gi = max(vec3<f32>(0.0), sample_gi_world(p + refl_u * 2.2) * 0.85 + vec3<f32>(0.02, 0.055, 0.085));
+                if (length(exit_r) < 0.01) {
+                    let tir_f = 0.64 + 0.24 * (0.5 + 0.5 * rip_u);
+                    in_scatter_rgb += trans_rgb * (u_gi * 1.28 + vec3<f32>(0.035, 0.085, 0.135)) * tir_f;
+                    trans_rgb *= (1.0 - tir_f);
+                } else {
+                    let tir_edge = pow(1.0 - ndv_u, 4.0) * 0.55;
+                    in_scatter_rgb += trans_rgb * u_gi * tir_edge;
+                    trans_rgb *= (1.0 - tir_edge);
+                    cur_rd = normalize(mix(cur_rd, exit_r, 0.45));
+                }
+                in_liq = false;
+            }
+
+            if (liq_val.g > 0.05) {
+                let liq_id_u = resolve_liquid_id(wrapped_p, ip_cell);
+                if (liq_id_u >= 1u) {
+                let mat = materials[liq_id_u + 256u];
+                let base_liq = vec3<f32>(mat.r, mat.g, mat.b);
+                let opt = get_liquid_optics(liq_id_u, base_liq);
+                let v_liq = textureSampleLevel(vel_texture, voxel_sampler, uvw, 0.0);
+                let l_spd = length(v_liq.xyz);
+                let is_lum_liq = (mat.tags & 2097152u) != 0u;
+
+                let l_gi = textureSampleLevel(light_texture, voxel_sampler, uvw, 0.0).rgb;
+                let sky_open = clamp((p.y - 8.0) / 20.0, 0.08, 1.0);
+                let l_amb = clamp(u.sun_dir.y * 3.0 + 0.35, 0.12, 1.0) * sky_open;
+                var l_flash = vec3<f32>(0.0);
+                var f_att_m: f32 = 0.0;
+                if (u.cam_pos.w > 0.5) {
+                    f_att_m = 1.0 / (1.0 + 0.05 * t + 0.012 * t * t);
+                    l_flash = vec3<f32>(1.0, 0.96, 0.88) * f_att_m * 2.2;
+                }
+                let light_env = max(vec3<f32>(0.0), vec3<f32>(l_amb) + l_gi + l_flash);
+
+                // Air -> Liquid Meniscus Crossing (fires once on surface entry!)
+                if (!in_liq && liq_val.g >= 0.26) {
+                    var rip_w: f32 = 0.0;
+                    let raw_ln = sample_meniscus_normal(p, v_liq.xyz, l_spd, dist, t, &rip_w);
+                    let liq_n = select(raw_ln, -raw_ln, dot(cur_rd, raw_ln) > 0.0);
+                    let m_sky = eval_sky_exposure(p, liq_n, box_max.y);
+                    let ndv = max(dot(liq_n, -cur_rd), 0.0);
+                    let fres = clamp(opt.r0 + (1.0 - opt.r0) * pow(1.0 - ndv, 5.0), 0.0, 0.96);
+
+                    let refl_d = reflect(cur_rd, liq_n);
+                    let gi_r1 = sample_gi_world(p + refl_d * 1.9);
+                    let gi_r2 = sample_gi_world(p + refl_d * 4.4);
+                    let sky_refl = mix(horizon_color, space_color, pow(max(0.0, refl_d.y), 0.60)) * m_sky;
+                    var refl_env = max(vec3<f32>(0.0), sky_refl + gi_r1 * 0.68 + gi_r2 * 0.42 + vec3<f32>(0.03, 0.04, 0.06) * l_amb * mix(0.25, 1.0, m_sky));
+
+                    // Sun + 3D Cave Radiance Cascade L1 + Player Headlamp wet meniscus specular glints
+                    let sun_vis_m = clamp(u.sun_dir.y * 4.0, 0.0, 1.0) * m_sky;
+                    let h_sun = normalize(-cur_rd + light_dir + vec3<f32>(0.0001));
+                    var spec_glint = vec3<f32>(1.0, 0.95, 0.84) * pow(max(dot(liq_n, h_sun), 0.0), opt.spec_power) * sun_vis_m * 2.4;
+                    let gi_pos_m = max(vec3<f32>(0.0), l_gi);
+                    let gi_peak_m = max(gi_pos_m.r, max(gi_pos_m.g, gi_pos_m.b));
+                    if (gi_peak_m > 0.03) {
+                        var dummy_lift_m = vec3<f32>(0.0);
+                        let m_sh1 = eval_gi_l1_world(p, liq_n, l_gi, &dummy_lift_m);
+                        if (m_sh1.w > 0.04) {
+                            let h_gi_m = normalize(-cur_rd + m_sh1.xyz + vec3<f32>(0.0001));
+                            let gi_tight = pow(max(dot(liq_n, h_gi_m), 0.0), max(24.0, opt.spec_power * 0.58));
+                            let gi_broad = pow(max(dot(liq_n, h_gi_m), 0.0), 14.0) * 0.16;
+                            spec_glint += gi_pos_m * (gi_tight * 1.65 + gi_broad) * clamp(m_sh1.w * 1.35, 0.15, 1.0);
+                        }
+                    }
+                    if (u.cam_pos.w > 0.5) {
+                        let lamp_m = normalize((u.cam_pos.xyz + u.cam_right.xyz * 0.42 + u.cam_up.xyz * 0.28) - p + vec3<f32>(0.0001));
+                        let h_lamp = normalize(-cur_rd + lamp_m + vec3<f32>(0.0001));
+                        let tight_s = pow(max(dot(liq_n, h_lamp), 0.0), opt.spec_power * 0.72);
+                        let broad_s = pow(max(dot(liq_n, h_lamp), 0.0), 18.0) * 0.14;
+                        spec_glint += vec3<f32>(1.0, 0.97, 0.90) * (tight_s * 1.95 + broad_s) * f_att_m;
+                    }
+
+                    if (liq_id_u == 12u) {
+                        // Mercury (12): Liquid-chrome T-1000 mirror reflectance!
+                        let chrome_tint = vec3<f32>(0.86, 0.90, 0.96);
+                        refl_env = (refl_env + light_env * 0.38) * chrome_tint;
+                        spec_glint *= chrome_tint * 1.45;
+                    } else if (opt.thin_film > 0.01) {
+                        // Thin-film rainbow interference on Crude Oil / Diesel / Kerosene / Ambrosia!
+                        let rainbow = 0.52 + 0.48 * cos(ndv * 15.0 + rip_w * 5.2 + vec3<f32>(0.0, 2.094, 4.188));
+                        refl_env *= mix(vec3<f32>(1.0), rainbow * 1.35, opt.thin_film);
+                        spec_glint *= mix(vec3<f32>(1.0), rainbow * 1.20, opt.thin_film * 0.65);
+                    }
+
+                    // Capillary shoreline meniscus rim where liquid laps against rock walls/ledges!
+                    var shore_foam = vec3<f32>(0.0);
+                    if (dist < 0.28 && liq_id_u != 2u && liq_id_u != 12u) {
+                        let rim_m = smoothstep(0.28, 0.02, dist) * (0.62 + 0.38 * rip_w);
+                        let foam_col = mix(vec3<f32>(0.90, 0.96, 1.0), base_liq + vec3<f32>(0.45), 0.35);
+                        shore_foam = foam_col * max(light_env, vec3<f32>(0.18)) * rim_m * 0.32;
+                    }
+
+                    var surf_refl = refl_env * fres + spec_glint + shore_foam;
+                    if (liq_id_u == 2u) {
+                        surf_refl *= 0.22;
+                    }
+
+                    if (meniscus_t > 99999.0) {
+                        pre_meniscus_trans = trans_rgb;
+                        pre_meniscus_scatter = in_scatter_rgb;
+                        meniscus_t = t;
+                        meniscus_sigma = opt.sigma_ext;
+                        meniscus_caustic = opt.caustic_tint;
+                        meniscus_ior = select(0.75, opt.ior_eta, opt.ior_eta > 0.01);
+                        meniscus_sky = m_sky;
+                        meniscus_refl_saved = surf_refl;
+                        meniscus_fres_saved = select(fres, 0.0, liq_id_u == 2u);
+                    }
+
+                    in_scatter_rgb += trans_rgb * surf_refl;
+                    if (liq_id_u != 2u) {
+                        trans_rgb *= (1.0 - fres);
+                    }
+
+                    if (opt.ior_eta > 0.01) {
+                        let refr_d = refract(cur_rd, liq_n, opt.ior_eta);
+                        if (length(refr_d) > 0.01) {
+                            cur_rd = normalize(mix(cur_rd, refr_d, 0.52));
+                        }
+                    }
+                    if (meniscus_t == t) {
+                        meniscus_p = p;
+                        meniscus_rd = cur_rd;
+                    }
+                    in_liq = true;
+                }
+
+                // Interior Volume Step: Chromatic Beer-Lambert Absorption + Emissive/Scatter!
+                let eff_step = max(0.008, step_len) * clamp(liq_val.g, 0.0, 1.20);
+                var ext_step = opt.sigma_ext;
+                var vol_radiance = opt.scatter_col * light_env;
+
+                if (is_lum_liq) {
+                    let base_glow = base_liq * max(1.0, mat.a * 0.65);
+                    let l_fade = smoothstep(34.0, 7.0, t);
+                    if (liq_id_u == 2u && l_fade > 0.01) {
+                        // Lava: dark cooling basaltic crust plates + white-hot magma fissures!
+                        let m_sp = sample_spectral_3d(p * 8.5 + vec3<f32>(u.time * 0.32, -u.time * 0.20, u.time * 0.26));
+                        let crust_thresh = 0.14 + clamp(l_spd * 0.25, 0.0, 0.38);
+                        let crust = smoothstep(crust_thresh, crust_thresh + 0.36, m_sp.b * 0.75 + m_sp.r * 0.45);
+                        let hot_seam = smoothstep(0.18, -0.10, abs(m_sp.b)) * (0.55 + 0.45 * clamp(m_sp.a + 0.5, 0.0, 1.0));
+                        let sculpted_lava = mix(base_glow, vec3<f32>(0.16, 0.045, 0.035), crust * 0.82)
+                                          + vec3<f32>(1.35, 0.78, 0.18) * (hot_seam * (0.55 + 0.30 * clamp(l_spd, 0.0, 1.5)));
+                        vol_radiance = mix(base_glow, sculpted_lava, l_fade);
+                    } else if (l_fade > 0.01) {
+                        let c_sp = sample_spectral_3d(p * 10.5 + vec3<f32>(0.0, u.time * 0.45, 0.0));
+                        let caustic = clamp(1.0 + (c_sp.b * 0.22 + c_sp.a * 0.16) * l_fade, 0.74, 1.30);
+                        vol_radiance = base_glow * caustic * select(0.55, 1.0, opt.ior_eta < 0.01);
+                    } else {
+                        vol_radiance = base_glow * select(0.55, 1.0, opt.ior_eta < 0.01);
+                    }
+                } else if (liq_id_u == 12u) {
+                    vol_radiance = opt.scatter_col * max(light_env, vec3<f32>(0.16));
+                }
+
+                // True aerated whitewater spray ONLY on broken air-mixed crests/waterfalls/waterspouts (liq_val.g < 0.68 && l_spd > 1.85), never clouding deep pools!
+                if (l_spd > 1.85 && liq_val.g < 0.68 && liq_id_u != 2u && liq_id_u != 12u) {
+                    let aer = smoothstep(0.68, 0.18, liq_val.g) * smoothstep(1.85, 4.2, l_spd);
+                    let bub = sample_spectral_3d(p * 9.5 + vec3<f32>(0.0, -u.time * 2.2, u.time * 0.85));
+                    let foam = aer * smoothstep(-0.10, 0.45, bub.r * 0.65 + bub.a * 0.55);
+                    let kneed_env = max(light_env / (vec3<f32>(1.0) + light_env * 0.65), vec3<f32>(0.26));
+                    let froth_tint = mix(base_liq, vec3<f32>(0.90, 0.96, 1.0), 0.60) * kneed_env;
+                    vol_radiance = mix(vol_radiance, froth_tint, foam * 0.72);
+                    ext_step += vec3<f32>(foam * 0.85);
+                }
+                if (liq_val.b > 0.04) {
+                    let arc_w = 0.65 + 0.35 * sin(u.time * 32.0 + dot(p, vec3<f32>(6.3, 9.1, 7.4)));
+                    vol_radiance += vec3<f32>(0.38, 0.88, 2.75) * (liq_val.b * arc_w);
+                }
+
+                if (opt.ior_eta > 0.01) {
+                    clear_liq_path += eff_step;
+                    caustic_col_acc = opt.caustic_tint;
+                }
+
+                let t_slab = exp(-ext_step * eff_step);
+                in_scatter_rgb += trans_rgb * vol_radiance * (vec3<f32>(1.0) - t_slab);
+                trans_rgb *= t_slab;
+                }
+            }
+            } // end if (!skip_ls || in_liq)
+
+            if (!skip_gas) {
+            let sp1 = sample_spectral_3d(p * 2.45 - vec3<f32>(0.0, u.time * 0.82, u.time * 0.32));
+            let c_gas = sample_curl_3d(p * 1.85 - vec3<f32>(0.0, u.time * 0.65, u.time * 0.24));
+            let p_gas = p + sp1.rgb * 0.84 + c_gas.rgb * 0.52;
+            let uvw_gas = wrap_world_uvw(p_gas);
+            let gas_val = textureSampleLevel(gas_texture, voxel_sampler, uvw_gas, 0.0);
+            if (gas_val.g > 0.032) {
+                var bh_gas_vac: f32 = 1.0;
+                if (bh_mask != 0u) {
+                    bh_gas_vac = 0.36;
+                    for (var bkg: u32 = 0u; bkg < 4u; bkg = bkg + 1u) {
+                        if ((bh_mask & (1u << bkg)) != 0u) {
+                            let bpg = u.bh_pos[bkg];
+                            let rsg = abs(bpg.w);
+                            bh_gas_vac = min(bh_gas_vac, smoothstep(rsg * 2.6 + 0.8, rsg * 9.5 + 3.5, length(p - bpg.xyz)) * 0.36);
+                        }
+                    }
+                }
+                let gid = resolve_gas_id(p_gas);
+                if (gid >= 1u && bh_gas_vac > 0.02) {
+                    let sp2 = sample_spectral_3d(p * 6.8 + vec3<f32>(u.time * 0.45, -u.time * 1.35, 0.0));
+                    let dens_mod = clamp(0.74 + 0.56 * (sp1.a * 0.60 + sp2.r * 0.40), 0.25, 1.48) * smoothstep(0.032, 0.36, gas_val.g) * bh_gas_vac;
+                    let mat = materials[gid + 512u];
+                    var gas_color = vec3<f32>(mat.r, mat.g, mat.b);
+                    var absorb = mat.density;
+                    let v_gas = textureSampleLevel(vel_texture, voxel_sampler, uvw_gas, 0.0);
+                    let g_spd = length(v_gas.xyz);
+                    let p_adv = p_gas - v_gas.xyz * 1.65;
+
+                    if (gid == 3u) {
+                        let flicker = sin(u.time * 15.0 + dot(p_adv, vec3<f32>(3.4, 2.6, 3.4))) * 0.15 + 0.85;
+                        let blowtorch = 1.0 + clamp(g_spd * 0.28, 0.0, 0.75);
+                        gas_color = vec3<f32>(mat.r, mat.g * flicker, mat.b + clamp(g_spd * 0.08, 0.0, 0.32)) * blowtorch;
+                        absorb = mat.density * flicker * (1.0 + clamp(g_spd * 0.18, 0.0, 0.45));
+                    } else if (gid == 4u || gid == 1u) {
+                        let billow = clamp(0.55 + 0.42 * (sp1.a * 0.55 + sp2.g * 0.45), 0.15, 1.05);
+                        let g_gi = max(vec3<f32>(0.0), textureSampleLevel(light_texture, voxel_sampler, uvw_gas, 0.0).rgb);
+                        var g_flash = vec3<f32>(0.0);
+                        if (u.cam_pos.w > 0.5) {
+                            let f_att = 1.0 / (1.0 + 0.05 * t + 0.012 * t * t);
+                            g_flash = vec3<f32>(0.9, 0.88, 0.82) * f_att * 1.1;
+                        }
+                        let wilson = smoothstep(1.6, 4.2, g_spd) * 0.28;
+                        let puff_shade = 0.72 + 0.36 * billow + wilson;
+                        let g_sky = clamp((p.y - 6.0) / 20.0, 0.08, 1.0);
+                        let g_amb_col = mix(vec3<f32>(0.08, 0.09, 0.12), sky_amb_col * 1.65, g_sky);
+                        let g_sun = vec3<f32>(1.0, 0.95, 0.85) * clamp(u.sun_dir.y * 3.2, 0.0, 0.85) * g_sky * (0.45 + 0.55 * billow);
+                        let g_gi_kneed = (g_gi * 1.30) / (vec3<f32>(1.0) + g_gi * 0.65);
+                        gas_color = (gas_color * puff_shade + vec3<f32>(wilson * 0.45)) * (g_amb_col + g_sun + g_gi_kneed + g_flash);
+                        absorb = mat.density * (0.65 + 0.75 * billow) * (1.0 + clamp(abs(v_gas.w) * 0.35, 0.0, 0.55));
+                    } else if (g_spd > 0.12) {
+                        let wisp = clamp(0.62 + 0.38 * (sp2.b * 0.6 + sp1.a * 0.4), 0.25, 1.05);
+                        let streak = smoothstep(0.12, 2.2, g_spd);
+                        gas_color *= mix(1.0, 0.82 + 0.36 * wisp, streak);
+                        absorb *= mix(1.0, (0.60 + 0.75 * wisp) * (1.0 + clamp(abs(v_gas.w) * 0.35, 0.0, 0.55)), streak);
+                    }
+                    let step_size = max(0.008, step_len);
+                    let alpha = clamp((1.0 - exp(-gas_val.g * step_size * absorb * dens_mod)) * 0.42, 0.0, 0.98);
+                    in_scatter_rgb += trans_rgb * gas_color * alpha;
+                    trans_rgb *= (1.0 - alpha);
+                }
+            }
+            } // end if (!skip_gas)
+
+            if (bh_mask != 0u) {
+                var hit_horizon = false;
+                for (var bk: u32 = 0u; bk < 4u; bk = bk + 1u) {
+                    if ((bh_mask & (1u << bk)) != 0u) {
+                        let bp = u.bh_pos[bk];
+                        let bc = u.bh_col[bk];
+                        let rs = abs(bp.w);
+                        let is_pinch = bp.w < 0.0;
+                        let rel_b = p - bp.xyz;
+                        let rb = length(rel_b);
+                        let r_inf = rs * 13.0 + 3.8;
+                        let cam_dist = length(ro - bp.xyz);
+
+                        if (rb < r_inf && rb > 0.02) {
+                            let u_rad = rel_b / rb;
+                            // Exact r_ph = 1.50 * rs Schwarzschild curvature: kappa(1.50*rs)*(1.50*rs) = (1.05/1.50)*(1 + 0.96/2.25) = 1.00!
+                            let cam_safe = smoothstep(rs * 1.15 + 0.30, rs * 2.6 + 1.55, cam_dist);
+                            let edge_w = smoothstep(r_inf, r_inf * 0.34, rb);
+                            let perp_in = cur_rd * dot(cur_rd, u_rad) - u_rad;
+                            let r2_safe = max(rb * rb, rs * rs * 0.68);
+                            let bend_k = (1.05 * rs / r2_safe) * (1.0 + 0.96 * (rs * rs) / r2_safe) * (edge_w * edge_w) * cam_safe;
+                            let next_rd = normalize(cur_rd + perp_in * min(bend_k * step_len, 0.56));
+                            cur_rd = next_rd;
+                            let p_next = p + next_rd * step_len;
+                            let rel_next = p_next - bp.xyz;
+
+                            // Exact segment closest-approach to the singularity along [p, p_next] (horizon break strictly at 1.03*rs so front disk at 1.32*rs is never clipped!)
+                            let proj_seg = dot(bp.xyz - p, next_rd);
+                            let seg_t = clamp(proj_seg, 0.0, step_len);
+                            let p_closest = p + next_rd * seg_t;
+                            let d_seg = length(p_closest - bp.xyz);
+                            if (cam_dist > rs * 1.15) {
+                                bh_min_ratio = min(bh_min_ratio, d_seg / max(rs, 0.12));
+                            }
+                            let hit_hor_seg = (cam_dist > rs * 1.15) && (d_seg <= rs * 1.03);
+
+                            let az = bc.w + u.time * 0.14;
+                            let n_disk = normalize(vec3<f32>(cos(az) * 0.268, 0.963, sin(az) * 0.268));
+                            let e1_d = normalize(vec3<f32>(n_disk.y, -n_disk.x, 0.0));
+                            let e2_d = cross(n_disk, e1_d);
+                            let disk_outer = rs * select(6.2, 8.5, is_pinch);
+                            let pinch_boost = select(1.0, 2.8, is_pinch);
+                            let tint_arc = max(bc.rgb, vec3<f32>(0.55, 0.35, 0.92));
+
+                            // 1. Watertight Analytical Geodesic-Plane Accretion Disk Crossing (0 step-aliasing, 0 Moire rings!)
+                            let h0 = dot(rel_b, n_disk);
+                            let h1 = dot(rel_next, n_disk);
+                            let crossed_plane = (h0 > 0.0 && h1 <= 0.0) || (h0 < 0.0 && h1 >= 0.0);
+                            if (crossed_plane) {
+                                let t_cross = step_len * abs(h0) / max(abs(h0 - h1), 0.00001);
+                                if (!hit_hor_seg || t_cross <= seg_t) {
+                                    let q_pl = rel_b + next_rd * t_cross;
+                                    let q_in_plane = q_pl - n_disk * dot(q_pl, n_disk);
+                                    let rho = length(q_in_plane);
+                                    if (rho > rs * 1.32 && rho < disk_outer) {
+                                        let r_ratio = rho / max(rs, 0.20);
+                                        let r_prof = smoothstep(rs * 1.32, rs * 1.66, rho)
+                                                   * exp(-max(0.0, rho - rs * 1.95) / (rs * 1.90))
+                                                   * smoothstep(disk_outer, disk_outer * 0.70, rho);
+                                        let phi_d = atan2(dot(q_in_plane, e2_d), dot(q_in_plane, e1_d));
+                                        let kep_spin = u.time * 4.8 * pow(max(r_ratio, 1.05), -1.35);
+                                        let wound_phi = phi_d - kep_spin + 3.1 * log(max(r_ratio, 1.0));
+                                        let c_sp1 = sample_curl_3d(vec3<f32>(cos(wound_phi) * r_ratio * 3.6, sin(wound_phi) * r_ratio * 3.6, r_ratio * 3.2 - u.time * 1.2));
+                                        let c_sp2 = sample_curl_3d(vec3<f32>(cos(wound_phi * 2.0 + 1.1) * r_ratio * 5.4, sin(wound_phi * 2.0 + 1.1) * r_ratio * 5.4, r_ratio * 4.8 + u.time * 1.6));
+                                        let soft_band = 0.80 + 0.20 * sin(r_ratio * 5.4 + c_sp1.r * 2.1);
+                                        let fil = clamp((0.64 + 0.62 * abs(c_sp1.g) + 0.38 * abs(c_sp2.b)) * soft_band, 0.28, 1.88);
+
+                                        // Relativistic Doppler Beaming (D^3) + Gargantua Blackbody Spectrum!
+                                        let v_orb = normalize(cross(n_disk, q_in_plane + e1_d * 0.0004));
+                                        let dop_cos = dot(v_orb, -next_rd);
+                                        let beta_los = 0.54 * dop_cos * sqrt(clamp(1.65 / max(r_ratio, 1.15), 0.20, 1.0));
+                                        let beam = clamp(pow(1.0 + beta_los, 3.2), 0.20, 4.2);
+                                        let isco_hot = exp(-max(0.0, r_ratio - 1.38) * 1.10);
+                                        let col_recede = mix(vec3<f32>(1.18, 0.25, 0.05), tint_arc * 0.72, smoothstep(3.5, 6.0, r_ratio) * 0.38);
+                                        let col_mid = vec3<f32>(1.72, 0.94, 0.35);
+                                        let col_approach = vec3<f32>(1.22, 1.38, 1.85);
+                                        let temp_t = clamp(beta_los * 1.25 + 0.48 + isco_hot * 0.42, 0.0, 1.0);
+                                        let disk_col = mix(mix(col_recede, col_mid, smoothstep(0.0, 0.56, temp_t)), col_approach, smoothstep(0.52, 1.0, temp_t));
+
+                                        let graze_boost = clamp(0.46 / max(abs(dot(next_rd, n_disk)), 0.18), 0.82, 2.20);
+                                        let disk_alpha = clamp(r_prof * fil * graze_boost * 0.82, 0.0, 0.95);
+                                        let disk_emit = disk_col * (disk_alpha * beam * pinch_boost * 1.48);
+                                        in_scatter_rgb += trans_rgb * disk_emit;
+                                        trans_rgb *= (1.0 - disk_alpha * 0.90);
+                                    }
+                                }
+                            } else if (abs(h0) < rs * 0.085 && abs(dot(next_rd, n_disk)) < 0.20) {
+                                // Shallow-angle equatorial corona bridge so 0-degree edge-on crossings never drop a 1px seam!
+                                let q0 = rel_b - n_disk * h0;
+                                let rho0 = length(q0);
+                                if (rho0 > rs * 1.34 && rho0 < disk_outer) {
+                                    let edge_fade = (1.0 - abs(h0) / (rs * 0.085)) * smoothstep(0.20, 0.04, abs(dot(next_rd, n_disk)));
+                                    let r_p0 = smoothstep(rs * 1.34, rs * 1.70, rho0) * exp(-max(0.0, rho0 - rs * 1.95) / (rs * 1.90));
+                                    let v_orb0 = normalize(cross(n_disk, q0 + e1_d * 0.0004));
+                                    let beam0 = clamp(pow(1.0 + 0.48 * dot(v_orb0, -next_rd), 3.0), 0.22, 3.6);
+                                    let c_a0 = clamp(edge_fade * r_p0 * (step_len / max(rs, 0.28)) * 0.95, 0.0, 0.65);
+                                    in_scatter_rgb += trans_rgb * vec3<f32>(1.62, 0.90, 0.36) * (c_a0 * beam0 * pinch_boost);
+                                    trans_rgb *= (1.0 - c_a0 * 0.78);
+                                }
+                            }
+
+                            // 2. Analytical Periapsis Photon-Sphere Ring + Post-Flyby Entity Lensing Anchor!
+                            let passed_periapsis = proj_seg > 0.0 && dot(bp.xyz - p_next, next_rd) <= 0.0;
+                            if (passed_periapsis) {
+                                if (!hit_hor_seg && d_seg > rs * 1.03 && d_seg < rs * 1.88) {
+                                    let ph_ring = exp(-pow((d_seg - rs * 1.48) / max(rs * 0.072, 0.022), 2.0));
+                                    let ph_col = mix(vec3<f32>(1.85, 1.35, 0.78), vec3<f32>(1.25, 1.45, 1.95), 0.35);
+                                    in_scatter_rgb += trans_rgb * ph_col * (ph_ring * 1.55 * pinch_boost);
+                                }
+                                if (bh_lens_t > 99999.0) {
+                                    bh_lens_t = t + seg_t;
+                                    bh_lens_p = p_closest;
+                                    bh_lens_rd = next_rd;
+                                    bh_lens_trans = trans_rgb;
+                                    bh_lens_scatter = in_scatter_rgb;
+                                }
+                            }
+
+                            // 3. Relativistic Polar Quasar Jets along +/- n_disk (subtle magnetic spine while feeding, blazing 5.5x during Pinch!)
+                            let abs_h = abs(h0);
+                            let jet_reach = rs * select(5.2, 14.0, is_pinch);
+                            if (abs_h > rs * 0.92 && abs_h < jet_reach) {
+                                let rho_j = length(rel_b - n_disk * h0);
+                                let jet_rad = rs * (0.14 + 0.055 * (abs_h / max(rs, 0.25)));
+                                if (rho_j < jet_rad * 2.1) {
+                                    let j_core = exp(-(rho_j * rho_j) / max(jet_rad * jet_rad, 0.0004));
+                                    let j_len = smoothstep(jet_reach, rs * 1.25, abs_h) * smoothstep(rs * 0.88, rs * 1.40, abs_h);
+                                    let j_curl = 0.65 + 0.45 * sample_curl_3d(p * 3.8 - n_disk * sign(h0) * (u.time * 9.5)).b;
+                                    let j_gain = select(0.26, 5.2, is_pinch);
+                                    let j_col = mix(tint_arc, vec3<f32>(0.82, 0.95, 1.58), 0.72);
+                                    in_scatter_rgb += trans_rgb * j_col * (j_core * j_len * j_curl * j_gain * step_len / max(rs, 0.30));
+                                }
+                            }
+
+                            // 4. Event Horizon Capture (pure [0,0,0] abyssal singularity behind foreground accretion plasma!)
+                            if (hit_hor_seg) {
+                                t = t + seg_t;
+                                hit_color = in_scatter_rgb;
+                                trans_rgb = vec3<f32>(0.0);
+                                hit_sky_exp = 0.0;
+                                bh_captured = true;
+                                hit = true;
+                                hit_horizon = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (hit_horizon) {
+                    break;
+                }
+            }
+
+            if (max(trans_rgb.r, max(trans_rgb.g, trans_rgb.b)) < 0.005) {
+                hit_color = in_scatter_rgb;
+                hit = true;
+                break;
+            }
+            
+            if (dist < hit_eps) {
+                // Hit! Calculate macro normal via symmetric 4-tap Tetrahedron SDF gradient (-33% 3D taps vs 6-tap!)
+                let eps = 0.5;
+                let k0 = vec3<f32>( 1.0, -1.0, -1.0);
+                let k1 = vec3<f32>(-1.0, -1.0,  1.0);
+                let k2 = vec3<f32>(-1.0,  1.0, -1.0);
+                let k3 = vec3<f32>( 1.0,  1.0,  1.0);
+                let n = k0 * textureSampleLevel(solid_texture, voxel_sampler, wrap_world_uvw(p + k0 * eps), 0.0).g +
+                        k1 * textureSampleLevel(solid_texture, voxel_sampler, wrap_world_uvw(p + k1 * eps), 0.0).g +
+                        k2 * textureSampleLevel(solid_texture, voxel_sampler, wrap_world_uvw(p + k2 * eps), 0.0).g +
+                        k3 * textureSampleLevel(solid_texture, voxel_sampler, wrap_world_uvw(p + k3 * eps), 0.0).g;
+                let raw_normal = normalize(n);
+                var normal = raw_normal;
+                
+                // Spectrally-warped 2x2x2 solid partition-of-unity material blend (erases 1x1x1 cube borders + 0% MAT_AIR!)
+                let smat_b = resolve_blended_solid_material(p, wrapped_p, raw_dist, raw_normal, t);
+                let raw_voxel = smat_b.dom_vox;
+                let mat_id_u = smat_b.dom_id;
+                let mat = materials[mat_id_u];
+                let base_color = smat_b.raw_base_color;
+
+                // Unpack light_texture: .rgb = GI block light (signed for Darklight!), .a = smoothed structural stress [0..1]
+                let light_sample = textureSampleLevel(light_texture, voxel_sampler, uvw, 0.0);
+                let inside_p = p - raw_normal * 0.45;
+                let inside_w = inside_p - floor(inside_p / 160.0) * 160.0;
+                let inside_uvw = clamp(inside_w / 160.0, vec3<f32>(0.002), vec3<f32>(0.998));
+                let stress_raw = max(light_sample.a, textureSampleLevel(light_texture, voxel_sampler, inside_uvw, 0.0).a);
+
+                let is_brittle = (mat.tags & 16384u) != 0u;
+                let is_indestructible = (mat.tags & 16777216u) != 0u;
+                let strain_lo = select(0.24, 0.17, is_brittle);
+                let strain_hi = select(0.90, 0.78, is_brittle);
+                let strain = select(smoothstep(strain_lo, strain_hi, stress_raw), 0.0, is_indestructible);
+
+                let detail_fade = smoothstep(62.0, 12.0, t);
+                var geom_normal = raw_normal;
+                let crag_n_weight = smat_b.crag_weight;
+                if (t < 28.0 && crag_n_weight > 0.01 && raw_dist > -0.095 && raw_dist < 0.32) {
+                    let eps_g = 0.075;
+                    let c0_g = eval_subvoxel_crag_sdf(p, raw_dist, t);
+                    let cx_g = eval_subvoxel_crag_sdf(p + vec3<f32>(eps_g, 0.0, 0.0), raw_dist + raw_normal.x * eps_g, t);
+                    let cy_g = eval_subvoxel_crag_sdf(p + vec3<f32>(0.0, eps_g, 0.0), raw_dist + raw_normal.y * eps_g, t);
+                    let cz_g = eval_subvoxel_crag_sdf(p + vec3<f32>(0.0, 0.0, eps_g), raw_dist + raw_normal.z * eps_g, t);
+                    let gn_raw = raw_normal * eps_g + vec3<f32>(cx_g - c0_g, cy_g - c0_g, cz_g - c0_g);
+                    let gn_len = length(gn_raw);
+                    if (gn_len > 0.0001) {
+                        geom_normal = normalize(mix(raw_normal, gn_raw / gn_len, crag_n_weight));
+                    }
+                }
+
+                let surf_imp = eval_surface_imperfection(p, geom_normal, mat_id_u, mat.tags, t);
+
+                var crack_core: f32 = 0.0;
+                var frac_bevel = vec3<f32>(0.0);
+                if (strain > 0.025 && t < 36.0) {
+                    let eff_strain = strain * smoothstep(36.0, 22.0, t);
+                    let frac = eval_fracture_3d(p, eff_strain, geom_normal, mat_id_u, mat.tags, mat.toughness, t);
+                    frac_bevel = frac.xyz;
+                    crack_core = frac.w;
+                }
+                let micro_bump_scale = mix(1.0, 0.65, crag_n_weight * smoothstep(28.0, 8.0, t));
+                normal = normalize(geom_normal + surf_imp.tangent_bump * micro_bump_scale + frac_bevel);
+                let surf_lift = clamp(-raw_dist * 2.0, 0.0, 0.24);
+                
+                // Overhead-rock SDF sky visibility: enclosed mountain caves & Citadel domes go genuinely dark even at y = 25..65!
+                let sky_exposure = eval_sky_exposure(p, raw_normal, box_max.y);
+                hit_sky_exp = sky_exposure;
+                let light_dir = normalize(u.sun_dir.xyz);
+                let sun_intensity = clamp(u.sun_dir.y * 4.0, 0.0, 1.0) * sky_exposure;
+                let diffuse = max(dot(normal, light_dir), 0.0);
+                
+                // Raymarched Shadows (strictly skipped on back-facing walls where diffuse == 0!)
+                var sha: f32 = 1.0;
+                if (sun_intensity > 0.002 && diffuse > 0.002) {
+                    let shadow_pos = p + raw_normal * (surf_lift + 0.09) + geom_normal * 0.03;
+                    sha = getShadow(shadow_pos, light_dir, 0.09, 40.0, 16.0);
+                }
+                
+                // Moon light (faint blue direct light at night on surface)
+                let moon_dir = -light_dir;
+                let moon_intensity = clamp(-u.sun_dir.y * 4.0, 0.0, 1.0) * 0.15 * sky_exposure;
+                let moon_diffuse = max(dot(normal, moon_dir), 0.0);
+                let moon_light = vec3<f32>(0.7, 0.8, 1.0) * moon_diffuse * moon_intensity;
+                
+                // Ambient Occlusion (macro AO + sub-voxel cleft + mineral-seam contact AO + structural fissures + micro crevices)
+                let shell_ao = mix(1.0, clamp(1.0 - surf_lift * 2.10, 0.58, 1.0), crag_n_weight);
+                let ao = getAO(p + raw_normal * surf_lift, raw_normal) * shell_ao * smat_b.seam_ao * mix(1.0, 0.10, crack_core) * mix(1.0, 0.52, surf_imp.micro_cavity);
+                
+                // Sky-Hemisphere + Ground-Bounce Ambient blended with moody deep-subterranean ambient
+                let hemi = clamp(normal.y * 0.5 + 0.5, 0.0, 1.0);
+                let cave_amb_col = mix(vec3<f32>(0.028, 0.032, 0.048), vec3<f32>(0.052, 0.062, 0.088), hemi);
+                let ambient = mix(cave_amb_col, mix(gnd_amb_col, sky_amb_col, hemi), sky_exposure) * ao;
+                let direct = vec3<f32>(1.0, 0.95, 0.85) * diffuse * sha * sun_intensity;
+
+                // Two-Scale Cellular Flood Cave GI (160^3 1m Near + 40^3 4m Macro) + Fused Lift & Gradient Relief!
+                var gi_lift_rgb = vec3<f32>(0.0);
+                let sh1_sample = eval_gi_l1_world(p, raw_normal, light_sample.rgb, &gi_lift_rgb);
+                let sh1_dir = sh1_sample.xyz;
+                let sh1_kappa = sh1_sample.w;
+                let sh1_len = sh1_kappa;
+
+                let pos_gi_base = max(vec3<f32>(0.0), light_sample.rgb * 0.42 + gi_lift_rgb * 0.58);
+                let neg_gi = min(vec3<f32>(0.0), min(light_sample.rgb, gi_lift_rgb));
+
+                let ndl_gi = clamp(dot(normal, sh1_dir) * 0.5 + 0.5, 0.0, 1.0);
+                let zh_pos = mix(1.0, 0.28 + 1.20 * (ndl_gi * ndl_gi * (2.0 - ndl_gi)), sh1_kappa * 0.90);
+                let ndl_dark = clamp(dot(normal, -sh1_dir) * 0.5 + 0.5, 0.0, 1.0);
+                let zh_neg = mix(1.0, 0.45 + 0.95 * ndl_dark, sh1_kappa * 0.80);
+                let block_light = pos_gi_base * zh_pos * mix(1.0, ao, 0.64) + neg_gi * zh_neg;
+                
+                // Player Ambient Glow (shoulder-offset lantern vector so micro-normals & fissure lips cast crisp raking relief!)
+                let lamp_vec = (u.cam_pos.xyz + u.cam_right.xyz * 0.42 + u.cam_up.xyz * 0.28) - p;
+                let lamp_dir = lamp_vec / max(length(lamp_vec), 0.001);
+                var player_glow = vec3<f32>(0.0);
+                if (u.cam_pos.w > 0.5) {
+                    let attenuation = 1.0 / (1.0 + 0.04 * t + 0.009 * t * t);
+                    let view_bevel = clamp(0.46 + 0.78 * max(dot(normal, lamp_dir), 0.0), 0.30, 1.24);
+                    player_glow = vec3<f32>(1.0, 0.96, 0.88) * attenuation * 2.6 * view_bevel;
+                }
+
+                var emissive = vec3<f32>(0.0);
+                let em_peak = max(smat_b.emissive_base.r, max(smat_b.emissive_base.g, smat_b.emissive_base.b));
+                if (em_peak > 0.001) {
+                    let v_rim = 1.0 - max(dot(normal, -cur_rd), 0.0);
+                    let lum_sculpt = clamp(0.68 + surf_imp.albedo_grain * 1.65 - surf_imp.micro_cavity * 0.55 + pow(v_rim, 2.4) * 0.36, 0.34, 1.32);
+                    emissive = smat_b.emissive_base * mix(1.0, lum_sculpt, clamp(detail_fade * 1.15, 0.0, 1.0));
+                    // Luminescent crystals/ores bleed intense inner light through stress fissures!
+                    emissive += smat_b.emissive_base * crack_core * (1.25 + 1.5 * strain);
+                    if (mat_id_u == 18u) {
+                        // Abyssal Seal (18): ancient pulsing 24k golden runic veins etched across dark violet stone!
+                        let rg = abs(fract(p.x * 0.28 + sin(p.z * 0.36) * 0.35) - 0.5) + abs(fract(p.z * 0.28 - cos(p.x * 0.36) * 0.35) - 0.5);
+                        let rvein = smoothstep(0.16, 0.03, abs(rg - 0.42)) * (0.70 + 0.30 * sin(u.time * 2.4 + p.x * 0.4 + p.z * 0.4));
+                        emissive += vec3<f32>(1.75, 1.22, 0.26) * rvein;
+                    }
+                } else if (strain > 0.72 && crack_core > 0.2) {
+                    // Critical-failure friction glint inside deep fissures right before rock snaps
+                    emissive += vec3<f32>(0.55, 0.20, 0.05) * pow(crack_core, 2.0) * smoothstep(0.72, 0.98, strain) * 0.55;
+                }
+                // Piezoelectric & Galvanic voltage glow along stressed Crystals / Gold veins!
+                if (smat_b.voltage_glow > 0.005) {
+                    emissive += vec3<f32>(0.35, 0.85, 2.45) * (smat_b.voltage_glow * (0.35 + 1.45 * crack_core));
+                }
+                emissive += smat_b.stain_emissive;
+
+                var stained_base = smat_b.stained_albedo;
+                let v_dot = max(dot(normal, -cur_rd), 0.0);
+                var stain_spec = smat_b.stain_spec_tint * pow(v_dot, 6.0);
+
+                stained_base = stained_base * clamp(1.0 + surf_imp.albedo_grain, 0.76, 1.22);
+                var caustic_add = vec3<f32>(0.0);
+                let gi_dir_e = length(pos_gi_base) * sh1_kappa;
+                let lamp_dir_e = length(player_glow) * 0.55;
+                let cave_l_dir = select(
+                    select(vec3<f32>(0.0, 1.0, 0.0), sh1_dir, sh1_len > 0.015),
+                    normalize(mix(lamp_dir, sh1_dir, clamp(gi_dir_e / max(gi_dir_e + lamp_dir_e, 0.001), 0.0, 1.0))),
+                    u.cam_pos.w > 0.5
+                );
+                if (clear_liq_path > 0.06) {
+                    // Wetten submerged rock & project Snell-refracted Hessian-Jacobian tricuspid caustic webs!
+                    stained_base *= mix(1.0, 0.72, clamp(clear_liq_path * 1.8, 0.0, 1.0));
+                    let c_light_dir = select(cave_l_dir, light_dir, sun_intensity > 0.12);
+                    let src_e = sun_intensity * 1.55 + min(length(pos_gi_base), 2.2) * (0.65 + 0.55 * sh1_kappa) + min(length(player_glow), 1.8) * 0.48;
+                    caustic_add = eval_underwater_caustics(p, normal, c_light_dir, clear_liq_path, meniscus_ior, caustic_col_acc, src_e, t);
+                }
+                let rock_albedo = mix(stained_base, stained_base * 0.07, crack_core * 0.94);
+                let total_light = max(vec3<f32>(0.0), direct + ambient + moon_light + block_light + player_glow + caustic_add);
+                var gold_spec = stain_spec * min(length(total_light), 2.0);
+                let spec_cave_dir = select(
+                    select(normal, sh1_dir, sh1_len > 0.015),
+                    normalize(mix(lamp_dir, sh1_dir, clamp(gi_dir_e / max(gi_dir_e + lamp_dir_e, 0.001), 0.0, 1.0))),
+                    u.cam_pos.w > 0.5
+                );
+                let spec_l_dir = select(spec_cave_dir, light_dir, sun_intensity > 0.15);
+                let raw_h = -cur_rd + spec_l_dir;
+                let h_vec = raw_h / max(length(raw_h), 0.001);
+                let gi_spec_tint = mix(vec3<f32>(0.92, 0.96, 1.0), clamp(pos_gi_base * 1.25, vec3<f32>(0.2), vec3<f32>(1.6)), clamp(sh1_kappa, 0.0, 0.75));
+                if (mat_id_u == 5u) {
+                    let n_dot_h = max(dot(normal, h_vec), 0.0);
+                    let spec_mod = 0.58 + 1.65 * surf_imp.spec_glint;
+                    let glint = pow(n_dot_h, 9.0) * spec_mod;
+                    gold_spec += vec3<f32>(1.45, 1.12, 0.28) * (glint * min(length(total_light), 2.4) + 0.08);
+                } else if (surf_imp.spec_glint > 0.002) {
+                    let micro_spec = surf_imp.spec_glint * pow(max(dot(normal, h_vec), 0.0), 14.0) * min(length(total_light), 2.2);
+                    gold_spec += mix(gi_spec_tint, base_color + vec3<f32>(0.32), 0.40) * micro_spec;
+                } else if (sh1_kappa > 0.18 && max(pos_gi_base.r, max(pos_gi_base.g, pos_gi_base.b)) > 0.08) {
+                    // Subtle raking cave sheen on damp rock / crystal walls facing strong directional cave lights!
+                    let damp_glint = pow(max(dot(normal, h_vec), 0.0), 22.0) * sh1_kappa * 0.18;
+                    gold_spec += pos_gi_base * damp_glint;
+                }
+                let solid_col = rock_albedo * total_light + emissive + gold_spec;
+                hit_color = solid_col * trans_rgb + in_scatter_rgb;
+                hit = true;
+                break;
+            }
+            
+            // Step forward along the Eikonal-bent ray & update conservative Euclidean media bounds!
+            ray_p = ray_p + cur_rd * step_len;
+            t = t + step_len;
+            safe_any_rem = safe_any_rem - step_len;
+            safe_gas_rem = safe_gas_rem - step_len;
+            safe_ls_rem  = safe_ls_rem - step_len;
+        }
+        
+        var bh_still_trapped = false;
+        if (!hit && bh_mask != 0u) {
+            for (var bkt: u32 = 0u; bkt < 4u; bkt = bkt + 1u) {
+                if ((bh_mask & (1u << bkt)) != 0u) {
+                    let bpt = u.bh_pos[bkt];
+                    let rst = abs(bpt.w);
+                    if (length(ray_p - bpt.xyz) < rst * 5.0 && length(ro - bpt.xyz) > rst * 1.15) {
+                        bh_still_trapped = true;
+                    }
+                }
+            }
+        }
+        if (!hit && (bh_min_ratio < 1.58 || bh_still_trapped)) {
+            hit = true;
+            bh_captured = true;
+            if (bh_lens_t < 99999.0) {
+                t = bh_lens_t;
+            }
+            hit_color = in_scatter_rgb;
+            trans_rgb = vec3<f32>(0.0);
+            hit_sky_exp = 0.0;
+        }
+
+        // Continue unhit rays seamlessly from L0 exit into the 640m (`4.0m` texel) L1 Toroidal Vista Clipmap!
+        if (!hit && !bh_captured && max(trans_rgb.r, max(trans_rgb.g, trans_rgb.b)) >= 0.005) {
+            let fcx = floor(u.cam_pos.x / 128.0);
+            let fcy = floor(u.cam_pos.y / 128.0);
+            let fcz = floor(u.cam_pos.z / 128.0);
+            let far_min = vec3<f32>(fcx - 2.0, fcy - 2.0, fcz - 2.0) * 128.0 + vec3<f32>(5.0);
+            let far_max = far_min + vec3<f32>(630.0);
+            var rem_near: f32 = 0.0;
+            var rem_far: f32 = 0.0;
+            if (intersect_box(ray_p, cur_rd, far_min, far_max, &rem_near, &rem_far)) {
+                var sf = max(rem_near, 0.35);
+                let sf_limit = min(rem_far, max(0.0, 306.0 - t));
+                for (var fstep = 0; fstep < 76; fstep = fstep + 1) {
+                    if (sf > sf_limit) { break; }
+                    let pf = ray_p + cur_rd * sf;
+                    let df = sample_far_sdf(pf);
+                    let f_eps = select(0.18 + 0.0038 * (t + sf), -0.32, sf < 2.2);
+                    if (df < f_eps) {
+                        var f_sky: f32 = 1.0;
+                        let far_col = shade_far_clipmap_hit(pf, cur_rd, t + sf, light_dir, sky_amb_col, gnd_amb_col, far_min, far_max, &f_sky);
+                        hit_color = far_col * trans_rgb + in_scatter_rgb;
+                        hit_sky_exp = f_sky;
+                        ray_p = pf;
+                        t = t + sf;
+                        hit = true;
+                        break;
+                    }
+                    sf = sf + clamp(df * 0.58, 0.72, 24.0);
+                }
+            }
+        }
+
+        var voxel_hit_t = t;
+        if (!hit) {
+            voxel_hit_t = 306.0;
+        }
+
+        if (u.entity_count > 0.5) {
+            var active_mask = vec4<u32>(0u);
+            var min_ent_t: f32 = voxel_hit_t;
+            var max_ent_t: f32 = t_start;
+            let refr_pad = select(0.0, 0.55, meniscus_t < voxel_hit_t);
+            let has_bh_seg = (bh_mask != 0u) && (bh_lens_t < voxel_hit_t);
+            let seg0_end = select(voxel_hit_t, min(voxel_hit_t, bh_lens_t + 0.65), has_bh_seg);
+            let ent_count = u32(u.entity_count);
+            for (var ei: u32 = 0u; ei < ent_count; ei = ei + 1u) {
+                let e = s_entities[ei];
+                var r_bound: f32 = e.extents_rad.w * 1.38 + 0.26 + refr_pad;
+                if (e.pos_type.w < -1.5) {
+                    r_bound = e.extents_rad.w + 1.15 + refr_pad;
+                } else if (e.pos_type.w > 4.5) {
+                    r_bound = e.extents_rad.w * 2.15 + 0.45 + refr_pad;
+                } else if (e.pos_type.w >= 1.5 && e.pos_type.w < 3.5) {
+                    r_bound = e.extents_rad.w + length(e.extents_rad.xyz) + 0.56 + refr_pad;
+                } else if (e.pos_type.w >= 0.5 && e.pos_type.w < 1.5) {
+                    r_bound = length(e.extents_rad.xyz) + 0.10 + refr_pad;
+                }
+                let r2 = r_bound * r_bound;
+                var hit_seg = false;
+
+                // Segment 0: Camera ray [t_start, seg0_end]
+                let oc0 = e.pos_type.xyz - ro;
+                let proj0 = dot(oc0, rd);
+                if (proj0 + r_bound > t_start && proj0 - r_bound < seg0_end) {
+                    let perp2_0 = dot(oc0, oc0) - proj0 * proj0;
+                    if (perp2_0 < r2) {
+                        let thc0 = sqrt(r2 - perp2_0);
+                        let t0 = max(t_start, proj0 - thc0);
+                        let t1 = min(seg0_end, proj0 + thc0);
+                        if (t0 <= t1) {
+                            hit_seg = true;
+                            min_ent_t = min(min_ent_t, t0);
+                            max_ent_t = max(max_ent_t, t1);
+                        }
+                    }
+                }
+
+                // Segment 1: Post-periapsis Black Hole lensed ray [bh_lens_t, voxel_hit_t] (zero global +3.8m bloat!)
+                if (has_bh_seg) {
+                    let oc1 = e.pos_type.xyz - bh_lens_p;
+                    let proj1 = dot(oc1, bh_lens_rd);
+                    let r_lens = r_bound + 0.35;
+                    let r2_lens = r_lens * r_lens;
+                    let seg1_len = voxel_hit_t - bh_lens_t;
+                    if (proj1 + r_lens > -0.35 && proj1 - r_lens < seg1_len) {
+                        let perp2_1 = dot(oc1, oc1) - proj1 * proj1;
+                        if (perp2_1 < r2_lens) {
+                            let thc1 = sqrt(r2_lens - perp2_1);
+                            let t0_l = max(bh_lens_t, bh_lens_t + proj1 - thc1);
+                            let t1_l = min(voxel_hit_t, bh_lens_t + proj1 + thc1);
+                            if (t0_l <= t1_l) {
+                                hit_seg = true;
+                                min_ent_t = min(min_ent_t, t0_l);
+                                max_ent_t = max(max_ent_t, t1_l);
+                            }
+                        }
+                    }
+                }
+
+                if (hit_seg) {
+                    if (ei < 32u) {
+                        active_mask.x = active_mask.x | (1u << ei);
+                    } else if (ei < 64u) {
+                        active_mask.y = active_mask.y | (1u << (ei - 32u));
+                    } else if (ei < 96u) {
+                        active_mask.z = active_mask.z | (1u << (ei - 64u));
+                    } else if (ei < 127u) {
+                        active_mask.w = active_mask.w | (1u << (ei - 96u));
+                    } else {
+                        active_mask.w = active_mask.w | 0x80000000u;
+                    }
+                }
+            }
+
+            if (any(active_mask != vec4<u32>(0u))) {
+                var ent_t = min_ent_t;
+                var ent_hit = false;
+                var final_ent_color = vec3<f32>(0.0);
+                var hit_ent_normal = vec3<f32>(0.0, 1.0, 0.0);
+                var hit_ent_gi_e: f32 = 0.0;
+
+                for (var step = 0; step < 48; step = step + 1) {
+                    if (ent_t > max_ent_t) { break; }
+                    let p_base_e = select(ro + rd * ent_t, bh_lens_p + bh_lens_rd * (ent_t - bh_lens_t), bh_mask != 0u && ent_t > bh_lens_t);
+                    let p = select(p_base_e, meniscus_p + meniscus_rd * (ent_t - meniscus_t), ent_t > meniscus_t);
+
+                    var ent_c = vec3<f32>(0.0);
+                    var ent_kind: f32 = 0.0;
+                    var ent_fill: f32 = 0.0;
+                    var ent_center = vec3<f32>(0.0);
+                    var ent_pod = vec3<f32>(0.0);
+                    var ent_rad: f32 = 0.5;
+                    let dist = map_entities_full(p, active_mask, &ent_c, &ent_kind, &ent_fill, &ent_center, &ent_pod, &ent_rad);
+                    if (dist < 0.008) {
+                        let eps = select(0.012, 0.085, ent_kind < -1.5);
+                        let n = vec3<f32>(
+                            map_entities_dist(p + vec3<f32>(eps, 0.0, 0.0), active_mask) - map_entities_dist(p - vec3<f32>(eps, 0.0, 0.0), active_mask),
+                            map_entities_dist(p + vec3<f32>(0.0, eps, 0.0), active_mask) - map_entities_dist(p - vec3<f32>(0.0, eps, 0.0), active_mask),
+                            map_entities_dist(p + vec3<f32>(0.0, 0.0, eps), active_mask) - map_entities_dist(p - vec3<f32>(0.0, 0.0, eps), active_mask)
+                        );
+                        let normal = normalize(n);
+                        hit_ent_normal = normal;
+                        let e_wrap = p - floor(p / 160.0) * 160.0;
+                        let e_uvw = clamp(e_wrap / 160.0, vec3<f32>(0.002), vec3<f32>(0.998));
+                        let e_gi_raw = textureSampleLevel(light_texture, voxel_sampler, e_uvw, 0.0).rgb;
+                        var dummy_lift_e = vec3<f32>(0.0);
+                        let e_sh1 = eval_gi_l1_world(p, normal, e_gi_raw, &dummy_lift_e);
+                        let e_sh1_dir = e_sh1.xyz;
+                        let e_sh1_len = e_sh1.w;
+                        let e_ndl = clamp(dot(normal, e_sh1_dir) * 0.5 + 0.5, 0.0, 1.0);
+                        let e_zh = mix(1.0, 0.32 + 1.15 * e_ndl, e_sh1.w * 0.85);
+                        let e_gi = max(vec3<f32>(0.0), e_gi_raw) * e_zh + min(vec3<f32>(0.0), e_gi_raw);
+                        hit_ent_gi_e = min(length(max(vec3<f32>(0.0), e_gi)), 1.8);
+                        let e_probe_n = normalize(vec3<f32>(normal.x * 0.35, max(normal.y, 0.45), normal.z * 0.35));
+                        let e_sky = eval_sky_exposure(p, e_probe_n, box_max.y);
+                        hit_sky_exp = e_sky;
+                        let light_dir = normalize(u.sun_dir.xyz);
+                        let sun_intensity = clamp(u.sun_dir.y * 4.0, 0.0, 1.0) * e_sky;
+                        let diffuse = max(dot(normal, light_dir), 0.0);
+                        let e_hemi = clamp(normal.y * 0.5 + 0.5, 0.0, 1.0);
+                        let e_cave_amb = mix(vec3<f32>(0.032, 0.036, 0.054), vec3<f32>(0.058, 0.068, 0.096), e_hemi);
+                        let ambient = mix(e_cave_amb, mix(gnd_amb_col, sky_amb_col, e_hemi), e_sky);
+                        let e_moon = vec3<f32>(0.7, 0.8, 1.0) * max(dot(normal, -light_dir), 0.0) * clamp(-u.sun_dir.y * 4.0, 0.0, 1.0) * 0.15 * e_sky;
+                        let direct = vec3<f32>(1.0, 0.95, 0.85) * diffuse * sun_intensity;
+                        var e_flash = vec3<f32>(0.0);
+                        if (u.cam_pos.w > 0.5) {
+                            let f_att = 1.0 / (1.0 + 0.04 * ent_t + 0.009 * ent_t * ent_t);
+                            e_flash = vec3<f32>(1.0, 0.96, 0.88) * f_att * 2.4 * max(dot(normal, -rd), 0.15);
+                        }
+                        let lit_env = direct + ambient + e_moon + e_gi + e_flash;
+
+                        if (ent_kind < -1.5) {
+                            // 6-DOF Detached 3D Voxel Monolith: multi-material 2x2x2 brick resolve + body-locked spectral grain + local brick AO + soft sun shadow!
+                            let p_rel_m = p - ent_center;
+                            let q2_m = clamp(dot(ent_pod, ent_pod), 0.0, 1.0);
+                            let qw_m = sqrt(max(0.0, 1.0 - q2_m));
+                            let t_pm = 2.0 * cross(-ent_pod, p_rel_m);
+                            let p_rot_m = p_rel_m + qw_m * t_pm + cross(-ent_pod, t_pm);
+                            let t_nm = 2.0 * cross(-ent_pod, normal);
+                            let n_rot_m = normalize(normal + qw_m * t_nm + cross(-ent_pod, t_nm));
+                            let pb_m = p_rot_m + ent_c;
+
+                            let m_samp = resolve_monolith_mat(pb_m, n_rot_m, ent_fill);
+                            let m_ao = eval_monolith_ao(pb_m, n_rot_m, ent_fill);
+                            let sp_m = sample_spectral_3d(pb_m * 0.72);
+                            let grain_m = clamp(1.0 + sp_m.a * 0.16 + sp_m.r * 0.08, 0.80, 1.20);
+
+                            var m_sha: f32 = 1.0;
+                            if (sun_intensity > 0.002 && diffuse > 0.001) {
+                                m_sha = getShadow(p + normal * 0.38, light_dir, 0.25, 48.0, 10.0);
+                            }
+                            let mono_lit = max(vec3<f32>(0.0), direct * m_sha + (ambient + e_moon) * m_ao + e_gi + e_flash);
+                            var mono_spec = vec3<f32>(0.0);
+                            let m_id_u = m_samp.dom_id;
+                            if (m_id_u == 5u || m_id_u == 8u || m_id_u == 9u || m_id_u == 14u || m_id_u == 15u) {
+                                let refl_m = reflect(rd, normal);
+                                let cave_m_dir = select(normalize(-rd + vec3<f32>(0.2, 0.7, 0.2)), e_sh1_dir, e_sh1_len > 0.015);
+                                let spec_dir = select(cave_m_dir, light_dir, sun_intensity > 0.08);
+                                let sp_pow = pow(max(dot(refl_m, spec_dir), 0.0), select(22.0, 14.0, m_id_u == 5u));
+                                let sp_tint = select(vec3<f32>(0.65, 0.75, 0.88), vec3<f32>(1.35, 1.05, 0.26), m_id_u == 5u);
+                                mono_spec = sp_tint * sp_pow * min(length(mono_lit), 2.2) * 0.55;
+                            }
+                            var mono_rgb = m_samp.albedo * grain_m * mono_lit + m_samp.emissive + mono_spec;
+                            if (hit && (voxel_hit_t - ent_t) < 0.36) {
+                                let d_rock_sm = textureSampleLevel(solid_texture, voxel_sampler, e_uvw, 0.0).g * 0.5;
+                                let sm_w = smoothstep(0.22, -0.04, d_rock_sm) * smoothstep(0.36, 0.04, voxel_hit_t - ent_t);
+                                mono_rgb = mix(mono_rgb, hit_color, sm_w * 0.65);
+                            }
+                            final_ent_color = mono_rgb;
+                        } else if (ent_kind >= 7.5) {
+                            // Geometric Lawmancer Shading (8.0..13.5): Inner Sphere (Law color) + Orbiting Torus & Crown +/- (Polarity color), split 50/50 for Dual Lawmancers!
+                            let p_rel = p - ent_center;
+                            let s = max(ent_rad, 0.48);
+                            let flen = length(vec2<f32>(ent_pod.x, ent_pod.z));
+                            let m_fwd = select(normalize(vec3<f32>(ro.x - ent_center.x, 0.0, ro.z - ent_center.z) + vec3<f32>(0.001, 0.0, 0.001)),
+                                               vec3<f32>(ent_pod.x / flen, 0.0, ent_pod.z / flen), flen > 0.05);
+                            let m_side = vec3<f32>(-m_fwd.z, 0.0, m_fwd.x);
+                            let pol = ent_pod.y;
+                            let cast_surge = clamp(-ent_fill, 0.0, 1.0);
+                            let hit_f = clamp(ent_fill, 0.0, 1.0);
+
+                            let law_enc = max(0.0, ent_kind - 8.0);
+                            let law_a = u32(clamp(floor(law_enc + 0.01), 0.0, 5.0));
+                            let law_b = u32(clamp(round(fract(law_enc + 0.005) * 10.0), 0.0, 5.0));
+                            let side_coord = dot(p_rel, m_side);
+                            let active_law = select(law_a, law_b, side_coord >= 0.0);
+
+                            let sph_col = get_law_sphere_col(active_law);
+                            let tor_col = get_law_torus_col(active_law, pol);
+
+                            let ndv_l = max(dot(normal, -rd), 0.0);
+                            let fres_l = pow(1.0 - ndv_l, 2.4);
+                            let refl_l = reflect(rd, normal);
+                            let spec_l = pow(max(dot(refl_l, normalize(-rd + vec3<f32>(0.2, 0.7, 0.2))), 0.0), 28.0);
+
+                            let bob = 0.06 * s * sin(u.time * 2.8);
+                            let p_core = p_rel - vec3<f32>(0.0, 0.16 * s + bob, 0.0);
+                            var law_rgb = vec3<f32>(0.0);
+
+                            if (p_rel.y > 0.90 * s) {
+                                // Literal + or - Crown Sign above the Lawmancer!
+                                law_rgb = tor_col * (1.55 + 1.10 * fres_l + 1.35 * cast_surge) + vec3<f32>(0.35) * spec_l;
+                                if (active_law == 4u && pol < 0.0) {
+                                    // Photomancer -Umbral Void sign gets a sharp ultraviolet eclipse rim!
+                                    law_rgb = vec3<f32>(0.02, 0.01, 0.05) + vec3<f32>(1.35, 0.35, 2.25) * pow(1.0 - ndv_l, 1.6);
+                                }
+                            } else if (length(p_core) < 0.56 * s) {
+                                // Inner Sphere: Law Color Core with geometric latitude/longitude harmonic bands + Torus Fresnel rim!
+                                let lat_band = 0.85 + 0.22 * sin(p_core.y * 22.0 - u.time * 4.0 * pol);
+                                law_rgb = sph_col * lat_band * (lit_env * 0.75 + vec3<f32>(0.52))
+                                        + tor_col * fres_l * (0.65 + 0.85 * cast_surge)
+                                        + vec3<f32>(0.9, 0.95, 1.0) * spec_l * 0.65;
+                            } else {
+                                // Orbiting Torus Ring: Polarity Color (+ or -) with scrolling phase-wave around the ring!
+                                let ring_ang = atan2(p_core.z, p_core.x);
+                                let ring_wave = 0.78 + 0.32 * sin(ring_ang * 6.0 - u.time * 7.5 * sign(pol + 0.001));
+                                law_rgb = tor_col * ring_wave * (1.15 + 0.95 * cast_surge)
+                                        + sph_col * fres_l * 0.55
+                                        + vec3<f32>(0.8) * spec_l * 0.45;
+                                if (active_law == 4u && pol < 0.0) {
+                                    law_rgb = vec3<f32>(0.015, 0.008, 0.035) + vec3<f32>(1.15, 0.28, 1.95) * fres_l * 1.4;
+                                }
+                            }
+
+                            // Crisp 50/50 bisecting seam down the middle for Dual Lawmancers!
+                            if (law_a != law_b) {
+                                let seam = smoothstep(0.032 * s, 0.006 * s, abs(side_coord));
+                                law_rgb = mix(law_rgb, vec3<f32>(2.4, 2.4, 2.6), seam * 0.75);
+                            }
+
+                            law_rgb = mix(law_rgb, vec3<f32>(2.85, 0.42, 0.35), hit_f * 0.82);
+                            final_ent_color = law_rgb;
+                        } else if (ent_kind > 4.5) {
+                            // Phase-Bender Warlock Shading (5.0 = Solidmancer, 6.0 = Liquidmancer, 7.0 = Gasmancer)
+                            let p_rel = p - ent_center;
+                            let s = max(ent_rad, 0.48);
+                            let flen = length(vec2<f32>(ent_pod.x, ent_pod.z));
+                            let m_fwd = select(normalize(vec3<f32>(ro.x - ent_center.x, 0.0, ro.z - ent_center.z) + vec3<f32>(0.001, 0.0, 0.001)),
+                                               vec3<f32>(ent_pod.x / flen, 0.0, ent_pod.z / flen), flen > 0.05);
+                            let m_side = vec3<f32>(-m_fwd.z, 0.0, m_fwd.x);
+                            let peak_m = max(ent_c.r, max(ent_c.g, ent_c.b));
+                            let norm_c = ent_c / max(peak_m, 0.04);
+                            let elem_tint = mix(vec3<f32>(0.58, 0.68, 0.96), norm_c, clamp(peak_m * 3.2, 0.30, 1.0));
+                            let elem_hdr = max(ent_c, elem_tint * 1.45);
+                            let cast_surge = clamp(-ent_fill, 0.0, 1.0);
+                            let hit_f = clamp(ent_fill, 0.0, 1.0);
+
+                            let ndv_m = max(dot(normal, -rd), 0.0);
+                            let fres_m = pow(1.0 - ndv_m, 2.5);
+                            let hem_glow = smoothstep(-0.72 * s, -1.16 * s, p_rel.y);
+                            let sleeve_glow = smoothstep(0.32 * s, 0.56 * s, dot(p_rel, m_fwd)) * smoothstep(0.55 * s, 0.08 * s, abs(p_rel.y - 0.24 * s));
+                            var warlock_rgb = vec3<f32>(0.0);
+
+                            if (ent_kind < 5.5) {
+                                // SOLIDMANCER (Lithomancer): Chiseled dark basalt/obsidian armor plates + glowing mineral fault-line seams on shoulder pauldrons!
+                                let rock_facet = 0.80 + 0.30 * abs(sin(p_rel.x * 13.0) * cos(p_rel.z * 13.0)) * cos(p_rel.y * 8.0);
+                                let pauldron_glow = smoothstep(0.42 * s, 0.64 * s, abs(dot(p_rel, m_side))) * smoothstep(0.15 * s, 0.48 * s, p_rel.y);
+                                let vein_seam = smoothstep(0.82, 0.96, abs(sin(p_rel.y * 14.0 + p_rel.x * 9.0)));
+                                warlock_rgb = vec3<f32>(0.075, 0.068, 0.064) * rock_facet * (lit_env + vec3<f32>(0.11, 0.10, 0.09))
+                                            + elem_hdr * fres_m * (0.45 + 0.75 * cast_surge)
+                                            + elem_hdr * (hem_glow * 0.45 + sleeve_glow * (0.50 + 0.95 * cast_surge) + pauldron_glow * (0.55 + 0.45 * vein_seam));
+                            } else if (ent_kind < 6.5) {
+                                // LIQUIDMANCER (Hydromancer): Glossy wet abyssal sea-silk + scrolling bioluminescent caustic wave-bands + wet specular sheen!
+                                let caustic_wave = 0.5 + 0.5 * sin(p_rel.y * 16.0 - u.time * 5.2 + sin(p_rel.x * 10.0 + p_rel.z * 10.0));
+                                let wet_spec = pow(max(dot(normal, normalize(-rd + vec3<f32>(0.0, 0.65, 0.0))), 0.0), 18.0);
+                                let collar_glow = smoothstep(0.42 * s, 0.78 * s, p_rel.y) * smoothstep(0.10 * s, -0.25 * s, dot(p_rel, m_fwd));
+                                warlock_rgb = vec3<f32>(0.038, 0.072, 0.115) * (0.82 + 0.28 * caustic_wave) * (lit_env + vec3<f32>(0.08, 0.12, 0.18))
+                                            + elem_hdr * fres_m * (0.55 + 0.80 * cast_surge)
+                                            + elem_hdr * (hem_glow * 0.62 + sleeve_glow * (0.52 + 0.95 * cast_surge) + collar_glow * 0.48 + caustic_wave * 0.18)
+                                            + (elem_tint * 0.55 + vec3<f32>(0.50, 0.62, 0.72)) * wet_spec * 0.75;
+                            } else {
+                                // GASMANCER (Aeromancer): Swirling tempest-shroud + fast-scrolling helical wind-streaks + blazing cyclone vortex tail!
+                                let wind_streak = 0.5 + 0.5 * sin(p_rel.y * 19.0 + (p_rel.x - p_rel.z) * 11.0 - u.time * 7.5);
+                                let vortex_tail = smoothstep(-0.28 * s, -1.16 * s, p_rel.y);
+                                warlock_rgb = vec3<f32>(0.062, 0.055, 0.110) * (0.78 + 0.34 * wind_streak) * (lit_env + vec3<f32>(0.12, 0.11, 0.18))
+                                            + elem_hdr * fres_m * (0.68 + 0.95 * cast_surge)
+                                            + elem_hdr * (vortex_tail * (0.78 + 0.45 * wind_streak) + sleeve_glow * (0.55 + 0.95 * cast_surge));
+                            }
+
+                            // Floating Phase-Specific Crown above the hood
+                            if (p_rel.y > 1.02 * s) {
+                                warlock_rgb = elem_hdr * (1.30 + 0.90 * fres_m + 1.15 * cast_surge) + elem_tint * lit_env * 0.45;
+                            } else {
+                                // Deep recessed hood void + twin blazing elemental warlock eyes!
+                                let cav_c = ent_center + m_fwd * (0.30 * s) + vec3<f32>(0.0, 0.70 * s, 0.0);
+                                let in_hood = smoothstep(0.34 * s, 0.16 * s, length(p - cav_c));
+                                warlock_rgb = mix(warlock_rgb, vec3<f32>(0.008, 0.006, 0.014), in_hood * 0.96);
+
+                                let eye_c = ent_center + m_fwd * (0.16 * s) + vec3<f32>(0.0, 0.72 * s, 0.0);
+                                let me1 = eye_c + m_side * (0.115 * s);
+                                let me2 = eye_c - m_side * (0.115 * s);
+                                let t_me1 = max(dot(me1 - p, rd), 0.0);
+                                let t_me2 = max(dot(me2 - p, rd), 0.0);
+                                let d_meye = min(length((me1 - p) - rd * t_me1), length((me2 - p) - rd * t_me2));
+                                let eye_glow = smoothstep(0.068 * s, 0.022 * s, d_meye) * smoothstep(-0.15, 0.25, dot(m_fwd, -rd));
+                                warlock_rgb = warlock_rgb + (elem_hdr * (2.6 + 1.8 * cast_surge) + vec3<f32>(0.45, 0.42, 0.38)) * eye_glow;
+                            }
+
+                            warlock_rgb = mix(warlock_rgb, vec3<f32>(2.85, 0.42, 0.35), hit_f * 0.82);
+                            final_ent_color = warlock_rgb;
+                        } else if (ent_kind > 3.5) {
+                            // Armored Subterranean Maw-Tick / Cave Hopper: mineral carapace + dorsal spikes + glowing maw + predator eyespots!
+                            let p_rel = p - ent_center;
+                            let coil_f = clamp(-ent_fill, 0.0, 1.0);
+                            let hit_f = clamp(ent_fill, 0.0, 1.0);
+                            let grain = 0.82 + 0.32 * fract(sin(dot(floor(p_rel * 9.5), vec3<f32>(12.9898, 78.233, 37.719))) * 43758.5453);
+                            let ndv_h = max(dot(normal, -rd), 0.0);
+                            let fres_h = pow(1.0 - ndv_h, 2.5);
+                            let peak_h = max(ent_c.r, max(ent_c.g, ent_c.b));
+                            let base_tint = ent_c / max(peak_h, 1.0);
+                            let spine_crest = smoothstep(ent_rad * 0.34, ent_rad * 0.68, p_rel.y);
+                            var hop_rgb = base_tint * grain * lit_env + base_tint * fres_h * (0.20 + 0.35 * spine_crest);
+                            if (peak_h > 1.05) {
+                                hop_rgb = hop_rgb + ent_c * (0.36 + 0.32 * fres_h + 0.45 * spine_crest) * grain;
+                            }
+                            // Dorsal spine tips flare when coiled for a pounce or in Blood-Frenzy!
+                            hop_rgb = hop_rgb + mix(base_tint, vec3<f32>(2.45, 0.28, 0.12), 0.65) * spine_crest * coil_f * 0.85;
+
+                            let has_fwd = length(ent_pod) > 0.08;
+                            let h_fwd = select(normalize(ro - ent_center + vec3<f32>(0.001)), normalize(ent_pod), has_fwd);
+                            let h_side = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), h_fwd) + vec3<f32>(0.001, 0.0, 0.001));
+                            let h_up = normalize(cross(h_fwd, h_side));
+
+                            // Recessed predator maw cavity + glowing elemental/crimson gullet
+                            let maw_c = ent_center + h_fwd * (ent_rad * 0.72) - h_up * (ent_rad * 0.16);
+                            let in_maw = smoothstep(ent_rad * 0.38, ent_rad * 0.16, length(p - maw_c));
+                            let maw_glow = mix(ent_c * 0.65, vec3<f32>(2.20, 0.22, 0.08), 0.45 + 0.55 * coil_f);
+                            hop_rgb = mix(hop_rgb, vec3<f32>(0.02, 0.01, 0.015) + maw_glow * (0.35 + 0.85 * coil_f), in_maw * 0.92);
+
+                            // Fierce twin predator eyespots above the maw
+                            let e_surf = ent_center + h_fwd * (ent_rad * 0.82) + h_up * (ent_rad * mix(0.22, 0.12, coil_f));
+                            let he1 = e_surf + h_side * (ent_rad * 0.32);
+                            let he2 = e_surf - h_side * (ent_rad * 0.32);
+                            let de = min(length(p - he1), length(p - he2));
+                            let front_vis = smoothstep(-0.05, 0.40, dot(normal, h_fwd));
+                            let socket_m = smoothstep(ent_rad * 0.20, ent_rad * 0.12, de) * front_vis;
+                            let iris_m = smoothstep(ent_rad * 0.135, ent_rad * 0.05, de) * front_vis;
+                            hop_rgb = mix(hop_rgb, vec3<f32>(0.03, 0.015, 0.02), socket_m * 0.90);
+                            hop_rgb = mix(hop_rgb, vec3<f32>(2.65, 0.26, 0.10) * (1.0 + 0.85 * coil_f), iris_m);
+
+                            hop_rgb = mix(hop_rgb, vec3<f32>(2.75, 0.38, 0.32), hit_f * 0.82);
+                            final_ent_color = hop_rgb;
+                        } else if (ent_kind >= 1.5) {
+                            // Translucent Ditto-Amoeba: refracted cave background + wet Fresnel rim + glowing stomach vacuole + eyespots!
+                            let far_y_bg = ro.y + rd.y * min(t_far, 88.0);
+                            let bg_sky_vis = clamp((max(ro.y, far_y_bg) - 6.0) / 18.0, 0.0, 1.0);
+                            let fallback_bg = (color * bg_sky_vis) * trans_rgb + in_scatter_rgb;
+                            let bg_behind = select(fallback_bg, hit_color, hit);
+
+                            let ndv = max(dot(normal, -rd), 0.0);
+                            let fresnel = pow(1.0 - ndv, 2.35);
+                            let refl = reflect(rd, normal);
+                            let view_l = normalize(-rd + vec3<f32>(0.25, 0.68, 0.20));
+                            let spec = pow(max(dot(refl, view_l), 0.0), 34.0);
+
+                            let peak_c = max(ent_c.r, max(ent_c.g, ent_c.b));
+                            let is_lum = peak_c > 1.05;
+                            let tint = ent_c / max(peak_c, 1.0);
+                            let fill_amt = select(clamp(ent_fill, 0.0, 1.0), 0.85, ent_kind >= 2.5);
+
+                            let vac_center = ent_center + ent_pod * select(0.16, 0.0, ent_kind >= 2.5);
+                            let to_vac = vac_center - p;
+                            let proj_t = max(dot(to_vac, rd), 0.0);
+                            let vac_d = length(to_vac - rd * proj_t);
+                            let vac_r = ent_rad * mix(0.22, 0.66, fill_amt);
+                            let vac_core = smoothstep(vac_r, vac_r * 0.18, vac_d) * mix(0.20, 0.94, fill_amt);
+
+                            let has_pod = length(ent_pod) > 0.14;
+                            let raw_fwd = select(normalize(ro - ent_center + vec3<f32>(0.001)), normalize(ent_pod), has_pod);
+                            let side_ax = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), raw_fwd) + vec3<f32>(0.001, 0.0, 0.001));
+                            let up_ax = normalize(cross(raw_fwd, side_ax));
+                            let eye_base = ent_center + raw_fwd * (ent_rad * 0.58) + up_ax * (ent_rad * 0.20);
+                            let eye1 = eye_base + side_ax * (ent_rad * 0.23);
+                            let eye2 = eye_base - side_ax * (ent_rad * 0.23);
+                            let t_e1 = max(dot(eye1 - p, rd), 0.0);
+                            let t_e2 = max(dot(eye2 - p, rd), 0.0);
+                            let d_eye = min(length((eye1 - p) - rd * t_e1), length((eye2 - p) - rd * t_e2));
+                            let eye_mask = smoothstep(ent_rad * 0.115, ent_rad * 0.045, d_eye) * select(1.0, 0.0, ent_kind >= 2.5);
+
+                            let refracted_bg = bg_behind * mix(vec3<f32>(0.92, 0.96, 1.0), tint * 1.15 + vec3<f32>(0.12), 0.56);
+                            let lum_rim = select(0.0, (peak_c - 0.85) * 0.55, is_lum);
+                            let jelly_skin = tint * (lit_env * 0.88 + vec3<f32>(0.08, 0.11, 0.15))
+                                           + tint * fresnel * (0.58 + lum_rim)
+                                           + vec3<f32>(0.92, 0.97, 1.0) * spec * 0.58;
+                            let vac_col = select(tint * (lit_env * 1.18 + vec3<f32>(0.08)), ent_c * 1.22, is_lum);
+
+                            var amoeba_rgb = mix(refracted_bg, jelly_skin, clamp(0.38 + 0.46 * fresnel, 0.0, 0.86));
+                            amoeba_rgb = mix(amoeba_rgb, vac_col, vac_core);
+                            amoeba_rgb = mix(amoeba_rgb, vec3<f32>(0.03, 0.02, 0.06), eye_mask * 0.90);
+                            final_ent_color = amoeba_rgb;
+                        } else if (ent_fill >= 1.5) {
+                            // Rotating Fractured SDF Chunk: body-locked 3D mineral grain + cleaved facet bevel highlights + rock-seam blend!
+                            let p_rel_c = p - ent_center;
+                            let q2_c = clamp(dot(ent_pod, ent_pod), 0.0, 1.0);
+                            let qw_c = sqrt(max(0.0, 1.0 - q2_c));
+                            let t_qc = 2.0 * cross(-ent_pod, p_rel_c);
+                            let p_rot_c = p_rel_c + qw_c * t_qc + cross(-ent_pod, t_qc);
+                            let c_grain = 0.84 + 0.28 * sin(p_rot_c.x * 6.5 + fract(ent_fill) * 19.0) * cos(p_rot_c.y * 6.5) * sin(p_rot_c.z * 6.5);
+                            let ndv_c = max(dot(normal, -rd), 0.0);
+                            let fres_c = pow(1.0 - ndv_c, 2.4);
+                            let refl_c = reflect(rd, normal);
+                            let spec_c = pow(max(dot(refl_c, normalize(-rd + vec3<f32>(0.2, 0.7, 0.2))), 0.0), 22.0);
+                            let peak_ec = max(ent_c.r, max(ent_c.g, ent_c.b));
+                            var chunk_rgb = vec3<f32>(0.0);
+                            if (peak_ec > 1.05) {
+                                chunk_rgb = ent_c * c_grain * (0.68 + 0.55 * ndv_c + 0.45 * fres_c) + vec3<f32>(0.65) * spec_c;
+                            } else {
+                                chunk_rgb = ent_c * c_grain * lit_env + ent_c * fres_c * 0.28 + vec3<f32>(0.35, 0.34, 0.32) * spec_c * 0.42;
+                            }
+                            if (hit && (voxel_hit_t - ent_t) < 0.42) {
+                                let d_rock_seam = textureSampleLevel(solid_texture, voxel_sampler, e_uvw, 0.0).g * 0.5;
+                                let seam_blend = smoothstep(0.24, -0.04, d_rock_seam) * smoothstep(0.42, 0.04, voxel_hit_t - ent_t);
+                                chunk_rgb = mix(chunk_rgb, hit_color, seam_blend * 0.78);
+                            }
+                            final_ent_color = chunk_rgb;
+                        } else if (max(ent_c.r, max(ent_c.g, ent_c.b)) > 1.05) {
+                            // Self-emissive incandescent ember (lit match head / glowing fluid orb!)
+                            let rim = 0.72 + 0.55 * max(dot(normal, -rd), 0.0);
+                            final_ent_color = ent_c * rim;
+                        } else {
+                            final_ent_color = ent_c * lit_env;
+                        }
+                        ent_hit = true;
+                        break;
+                    }
+                    ent_t = ent_t + clamp(dist, 0.012, 16.0);
+                }
+                if (ent_hit) {
+                    hit = true;
+                    bh_captured = false;
+                    t = ent_t;
+                    if (bh_mask != 0u && ent_t > bh_lens_t && ent_t <= meniscus_t) {
+                        // Orbiting boulder / creature on the far side of the Black Hole: composite behind the foreground Accretion Disk!
+                        hit_color = final_ent_color * bh_lens_trans + bh_lens_scatter;
+                    } else if (ent_t <= meniscus_t) {
+                        // Dry / above-waterline half of floating log or boulder (with dark capillary wet collar near meniscus_t!)
+                        let wet_ring = smoothstep(0.14, 0.0, meniscus_t - ent_t);
+                        let above_col = final_ent_color * mix(1.0, 0.70, wet_ring);
+                        hit_color = above_col * pre_meniscus_trans + pre_meniscus_scatter;
+                    } else {
+                        // Submerged half below the meniscus: Beer-Lambert depth absorption + Snell-projected tricuspid caustics + surface Fresnel reflection!
+                        let sub_d = ent_t - meniscus_t;
+                        let sub_trans = exp(-meniscus_sigma * sub_d);
+                        let p_sub = meniscus_p + meniscus_rd * sub_d;
+                        var e_caustic_rgb = vec3<f32>(0.0);
+                        if (meniscus_sigma.x < 5.0) {
+                            let e_sun_i = clamp(u.sun_dir.y * 4.0, 0.0, 1.0) * meniscus_sky;
+                            let e_lamp_d = normalize((u.cam_pos.xyz + u.cam_right.xyz * 0.42 + u.cam_up.xyz * 0.28) - p_sub + vec3<f32>(0.0001));
+                            let e_c_dir = select(select(vec3<f32>(0.0, 1.0, 0.0), e_lamp_d, u.cam_pos.w > 0.5), light_dir, e_sun_i > 0.12);
+                            let e_src = e_sun_i * 1.45 + hit_ent_gi_e * 0.78 + select(0.0, 0.85 / (1.0 + 0.04 * ent_t + 0.009 * ent_t * ent_t), u.cam_pos.w > 0.5);
+                            e_caustic_rgb = eval_underwater_caustics(p_sub, hit_ent_normal, e_c_dir, sub_d, meniscus_ior, meniscus_caustic, e_src, ent_t);
+                        }
+                        let wet_sub_col = final_ent_color * 0.78 + e_caustic_rgb * 0.72;
+                        hit_color = (wet_sub_col * sub_trans) * pre_meniscus_trans * (1.0 - meniscus_fres_saved)
+                                  + pre_meniscus_scatter + pre_meniscus_trans * meniscus_refl_saved;
+                    }
+                }
+            }
+        }
+        
+        if (hit) {
+            if (bh_captured) {
+                // Keep the Event Horizon stark [0,0,0] abyssal black behind foreground Accretion Disk plasma!
+                let clip_fade = smoothstep(210.0, 304.0, t);
+                let base_haze = mix(horizon_color, space_color, pow(max(0.0, rd.y), 0.60));
+                color = mix(hit_color, base_haze * clamp((ro.y - 4.0) / 20.0, 0.0, 1.0), clip_fade);
+            } else {
+                // Smooth 2-stage exponential aerial-perspective haze out to 306m (Euclidean fog_dist so coiled Black Hole rays never paint a dark ring on nearby cave walls!)
+                let fog_dist = select(t, distance(ro, ray_p), bh_mask != 0u);
+                let fog_y = select(ro.y + rd.y * t, ray_p.y, bh_mask != 0u);
+                let haze_d = max(0.0, fog_dist - 14.0);
+                let fog_factor = clamp((1.0 - exp(-0.000042 * haze_d * haze_d)) * 0.72 + smoothstep(215.0, 304.0, fog_dist), 0.0, 1.0);
+                let depth_fade = clamp((fog_y - 4.0) / 20.0, 0.0, 1.0) * hit_sky_exp;
+                let base_haze = mix(horizon_color, space_color, pow(max(0.0, cur_rd.y), 0.60));
+                let mie_sun = vec3<f32>(0.55, 0.40, 0.22) * pow(max(dot(cur_rd, light_dir), 0.0), 8.0) * clamp(sun_h * 4.0 + 0.4, 0.0, 1.0);
+                let cave_mist = vec3<f32>(0.004, 0.006, 0.010) * clamp((fog_y + 16.0) / 40.0, 0.0, 1.0);
+                let fog_color = mix(cave_mist, base_haze + mie_sun, depth_fade);
+                color = mix(hit_color, fog_color, fog_factor);
+            }
+        } else {
+            var sky_miss_col = color;
+            var cave_sky_gate: f32 = 1.0;
+            if (bh_mask != 0u) {
+                // Gravitationally lens the sky gradient, horizon, Sun, and Moon along the deflected exit geodesic cur_rd!
+                sky_miss_col = mix(horizon_color, space_color, pow(max(0.0, cur_rd.y), 0.60));
+                let b_sun_cos = dot(cur_rd, light_dir);
+                if (sun_h > -0.2 && b_sun_cos > 0.0) {
+                    let s_fade = clamp(sun_h * 5.0 + 1.0, 0.0, 1.0);
+                    sky_miss_col += vec3<f32>(1.0, 0.9, 0.7) * (pow(b_sun_cos, 120.0) * 1.5 + pow(b_sun_cos, 1200.0) * 4.0) * s_fade;
+                }
+                let b_moon_cos = dot(cur_rd, moon_dir);
+                if (sun_h < 0.2 && b_moon_cos > 0.0) {
+                    let m_fade = clamp(-sun_h * 5.0 + 1.0, 0.0, 1.0);
+                    sky_miss_col += vec3<f32>(0.7, 0.8, 1.0) * (pow(b_moon_cos, 160.0) * 0.4 + pow(b_moon_cos, 2000.0) * 1.2) * m_fade;
+                }
+                let stalled_inside = all(ray_p > box_min + vec3<f32>(1.5)) && all(ray_p < box_max - vec3<f32>(1.5));
+                if (stalled_inside) {
+                    cave_sky_gate = eval_sky_exposure(ray_p, normalize(vec3<f32>(cur_rd.x * 0.25, max(cur_rd.y, 0.35), cur_rd.z * 0.25)), box_max.y);
+                }
+            }
+            let far_y = ro.y + cur_rd.y * 304.0;
+            let bg_sky_vis = clamp((max(ro.y, far_y) - 6.0) / 18.0, 0.0, 1.0) * cave_sky_gate;
+            let miss_bg = mix(vec3<f32>(0.005, 0.007, 0.012), sky_miss_col, cave_sky_gate) * max(bg_sky_vis, (1.0 - cave_sky_gate));
+            color = miss_bg * trans_rgb + in_scatter_rgb;
+        }
+
+        // Lawmancer 3D Personal Forcefield Bubble (r = 2.75m) & Radiating Spherical Wavefront Shell + Wall-Slice Ring!
+        let max_shell_t = select(304.0, t, hit);
+        let p_surface = ro + rd * max_shell_t;
+        for (var mk: u32 = 0u; mk < 4u; mk = mk + 1u) {
+            let raw_m = u.mancer_mat[mk].x;
+            if (raw_m >= 768.5 && u.mancer_pos[mk].w > 0.1) {
+                let m_c = u.mancer_pos[mk].xyz;
+                let pol_m = u.mancer_mat[mk].w;
+                var la: u32 = 0u;
+                var lb: u32 = 0u;
+                if (raw_m >= 779.5) {
+                    let pair_u = u32(clamp(round(raw_m - 780.0), 0.0, 35.0));
+                    la = min(pair_u / 6u, 5u);
+                    lb = min(pair_u % 6u, 5u);
+                } else {
+                    la = u32(clamp(round(raw_m - 769.0), 0.0, 5.0));
+                    lb = la;
+                }
+                let to_cam_xz = normalize(vec3<f32>(ro.x - m_c.x, 0.0, ro.z - m_c.z) + vec3<f32>(0.001, 0.0, 0.001));
+                let l_side = vec3<f32>(-to_cam_xz.z, 0.0, to_cam_xz.x);
+
+                // 1. Personal +/- Forcefield Shell (r = 2.75m)
+                let r_ff: f32 = 2.75;
+                let oc_f = ro - m_c;
+                let b_f = dot(oc_f, rd);
+                let c_f = dot(oc_f, oc_f) - r_ff * r_ff;
+                let disc_f = b_f * b_f - c_f;
+                if (disc_f > 0.0) {
+                    let sq_f = sqrt(disc_f);
+                    let tf = select(-b_f - sq_f, -b_f + sq_f, -b_f - sq_f < 0.05);
+                    if (tf > 0.05 && tf < max_shell_t) {
+                        let pf = ro + rd * tf;
+                        let nf = (pf - m_c) / r_ff;
+                        let side_f = select(la, lb, dot(pf - m_c, l_side) >= 0.0);
+                        let f_col = get_law_torus_col(side_f, pol_m);
+                        let rim_f = pow(1.0 - abs(dot(nf, rd)), 3.0);
+                        let hex_rip = 0.72 + 0.28 * sin(pf.y * 9.0 - u.time * 6.0 * pol_m);
+                        if (side_f == 4u && pol_m < 0.0) {
+                            color = mix(color, vec3<f32>(0.01, 0.005, 0.025), clamp(0.18 + rim_f * 0.65, 0.0, 0.78));
+                            color += vec3<f32>(0.85, 0.20, 1.55) * rim_f * 0.45;
+                        } else {
+                            color += f_col * rim_f * hex_rip * 0.42;
+                        }
+                    }
+                }
+
+                // 2. Expanding Spherical Law Wavefront (u.mancer_mat[mk].z = signed radius)
+                let wave_signed = u.mancer_mat[mk].z;
+                let wave_r = abs(wave_signed);
+                if (wave_r > 0.25) {
+                    let w_pol = sign(wave_signed);
+                    let fade_w = clamp(1.0 - wave_r / 17.0, 0.0, 1.0);
+                    let c_w = dot(oc_f, oc_f) - wave_r * wave_r;
+                    let disc_w = b_f * b_f - c_w;
+                    if (disc_w > 0.0) {
+                        let sq_w = sqrt(disc_w);
+                        let tw0 = -b_f - sq_w;
+                        let tw1 = -b_f + sq_w;
+                        if (tw0 > 0.05 && tw0 < max_shell_t) {
+                            let pw = ro + rd * tw0;
+                            let nw = (pw - m_c) / max(wave_r, 0.1);
+                            let side_w = select(la, lb, dot(pw - m_c, l_side) >= 0.0);
+                            let w_col = get_law_torus_col(side_w, w_pol);
+                            let rim_w = 0.22 + 0.95 * pow(1.0 - abs(dot(nw, rd)), 2.2);
+                            if (side_w == 4u && w_pol < 0.0) {
+                                color = mix(color, vec3<f32>(0.005, 0.002, 0.015), clamp(rim_w * fade_w * 0.85, 0.0, 0.88));
+                            } else {
+                                color += w_col * rim_w * fade_w * 0.68;
+                            }
+                        } else if (tw1 > 0.05 && tw1 < max_shell_t) {
+                            // Inside the expanding wavefront sphere looking outward!
+                            let pw = ro + rd * tw1;
+                            let nw = (pw - m_c) / max(wave_r, 0.1);
+                            let side_w = select(la, lb, dot(pw - m_c, l_side) >= 0.0);
+                            let w_col = get_law_torus_col(side_w, w_pol);
+                            let rim_w = 0.18 + 0.75 * pow(1.0 - abs(dot(nw, rd)), 2.0);
+                            color += w_col * rim_w * fade_w * 0.48;
+                        }
+                    }
+                    // Crisp glowing ring where the expanding spherical wavefront slices cave walls/floors!
+                    if (hit) {
+                        let d_slice = abs(length(p_surface - m_c) - wave_r);
+                        if (d_slice < 0.55) {
+                            let side_s = select(la, lb, dot(p_surface - m_c, l_side) >= 0.0);
+                            let s_col = get_law_torus_col(side_s, w_pol);
+                            let ring_i = smoothstep(0.55, 0.04, d_slice) * fade_w;
+                            if (side_s == 4u && w_pol < 0.0) {
+                                color = mix(color, vec3<f32>(0.01, 0.0, 0.03), ring_i * 0.92);
+                                color += vec3<f32>(1.1, 0.25, 1.8) * smoothstep(0.18, 0.02, d_slice) * fade_w;
+                            } else {
+                                color += s_col * ring_i * 1.35;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    
+    var final_depth: f32 = 1.0;
+    if (hit) {
+        let p_hit = ro + rd * t;
+        let clip = u.view_proj * vec4<f32>(p_hit, 1.0);
+        if (clip.w > 0.0001) {
+            final_depth = clamp(clip.z / clip.w, 0.0, 1.0);
+        }
+    }
+    
+    var dummy: f32 = 0.0;
+    if (u.width < -999.0) {
+        dummy = textureSampleLevel(liquid_texture, voxel_sampler, vec3<f32>(0.0), 0.0).r +
+                textureSampleLevel(gas_texture, voxel_sampler, vec3<f32>(0.0), 0.0).r +
+                textureSampleLevel(vel_texture, voxel_sampler, vec3<f32>(0.0), 0.0).r +
+                textureSampleLevel(detail_texture, detail_sampler, vec3<f32>(0.0), 0.0).r +
+                textureSampleLevel(curl_texture, detail_sampler, vec3<f32>(0.0), 0.0).r +
+                textureSampleLevel(far_solid_texture, detail_sampler, vec3<f32>(0.0), 0.0).r +
+                textureSampleLevel(rigid_brick_texture, voxel_sampler, vec3<f32>(0.0), 0.0).r;
+    }
+    var out: FragmentOutput;
+    out.color = vec4<f32>(tonemap_pbr_neutral(color) + dummy * 0.000001, 1.0);
+    out.depth = final_depth;
+    return out;
+}
+")

@@ -1,0 +1,296 @@
+;; ---------------------------------------------------------------------------
+;; Billboard Render Shader: Vertex Pulling with Camera-facing Quad Expansion
+;; Premultiplied alpha blending: additive glow for sparks/magic, soft alpha for dust/smoke
+;; ---------------------------------------------------------------------------
+(def particle-render-wgsl
+  "struct Particle {
+    pos: vec3<f32>,
+    life: f32,
+    vel: vec3<f32>,
+    max_life_type: f32,
+}
+
+struct Uniforms {
+    view_proj: mat4x4<f32>,
+    cam_right: vec4<f32>,
+    cam_up:    vec4<f32>,
+    cam_pos:   vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> particles: array<Particle>;
+
+struct VertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) ptype: u32,
+    @location(2) t: f32,
+}
+
+fn liq_visual(lidx: u32) -> vec4<f32> {
+    switch (lidx) {
+        case 1u:  { return vec4<f32>(0.18, 0.64, 1.00, 0.0); } // Water
+        case 2u:  { return vec4<f32>(1.00, 0.42, 0.08, 1.0); } // Lava (luminescent)
+        case 3u:  { return vec4<f32>(0.22, 1.00, 0.32, 1.0); } // Acid (luminescent)
+        case 4u:  { return vec4<f32>(0.22, 0.18, 0.14, 0.0); } // Oil
+        case 5u:  { return vec4<f32>(0.80, 0.06, 0.08, 0.0); } // Blood
+        case 6u:  { return vec4<f32>(1.00, 0.85, 0.24, 1.0); } // Ambrosia (luminescent)
+        case 7u:  { return vec4<f32>(0.98, 0.18, 0.74, 1.0); } // Volatile Gel (luminescent)
+        case 8u:  { return vec4<f32>(0.38, 0.85, 0.14, 0.0); } // Toxic Sludge
+        case 9u:  { return vec4<f32>(0.44, 0.25, 0.09, 0.0); } // Diesel
+        case 10u: { return vec4<f32>(0.88, 0.62, 0.14, 0.0); } // Kerosene
+        case 11u: { return vec4<f32>(0.96, 0.86, 0.42, 0.0); } // Naphtha
+        case 12u: { return vec4<f32>(0.82, 0.86, 0.92, 0.0); } // Mercury
+        case 13u: { return vec4<f32>(0.76, 0.68, 0.96, 0.0); } // Lye
+        case 14u: { return vec4<f32>(0.98, 0.92, 0.60, 1.0); } // Nitroglycerin (luminescent)
+        default:  { return vec4<f32>(0.45, 0.92, 1.00, 1.0); } // Liquid Nitrogen (luminescent)
+    }
+}
+
+fn gas_visual(gidx: u32) -> vec4<f32> {
+    switch (gidx) {
+        case 1u:  { return vec4<f32>(0.78, 0.82, 0.88, 0.0); } // Steam
+        case 2u:  { return vec4<f32>(0.45, 0.92, 0.15, 0.0); } // Toxic Gas
+        case 3u:  { return vec4<f32>(1.00, 0.68, 0.18, 1.0); } // Fire (luminescent)
+        case 4u:  { return vec4<f32>(0.24, 0.24, 0.27, 0.0); } // Smoke
+        case 5u:  { return vec4<f32>(0.25, 0.88, 0.18, 0.0); } // Acid Vapor
+        case 6u:  { return vec4<f32>(0.82, 0.72, 0.58, 0.0); } // Methane
+        case 7u:  { return vec4<f32>(1.00, 0.35, 0.05, 1.0); } // Napalm Vapor
+        case 8u:  { return vec4<f32>(0.52, 0.86, 0.32, 0.0); } // Spore Cloud
+        case 9u:  { return vec4<f32>(0.74, 0.90, 1.00, 0.0); } // Hydrogen
+        case 10u: { return vec4<f32>(0.92, 0.72, 0.38, 0.0); } // Butane
+        case 11u: { return vec4<f32>(0.68, 0.95, 0.22, 0.0); } // Chlorine
+        case 12u: { return vec4<f32>(0.42, 1.00, 0.55, 1.0); } // Radon (luminescent)
+        default:  { return vec4<f32>(0.98, 0.94, 0.78, 1.0); } // Acetylene (luminescent)
+    }
+}
+
+fn solid_visual(sidx: u32) -> vec4<f32> {
+    switch (sidx) {
+        case 1u:  { return vec4<f32>(0.55, 0.55, 0.56, 0.0); } // Stone
+        case 2u:  { return vec4<f32>(0.24, 0.62, 0.28, 0.0); } // Soil
+        case 3u:  { return vec4<f32>(0.56, 0.34, 0.17, 0.0); } // Wood
+        case 4u:  { return vec4<f32>(0.16, 0.16, 0.18, 0.0); } // Coal
+        case 5u:  { return vec4<f32>(0.98, 0.78, 0.18, 0.0); } // Gold
+        case 6u:  { return vec4<f32>(0.88, 0.82, 0.60, 0.0); } // Sand
+        case 7u:  { return vec4<f32>(0.30, 0.30, 0.36, 0.0); } // Gunpowder
+        case 8u:  { return vec4<f32>(0.62, 0.84, 0.98, 0.0); } // Ice
+        case 9u:  { return vec4<f32>(0.90, 0.92, 0.98, 0.0); } // Glass
+        case 10u: { return vec4<f32>(0.32, 0.92, 0.42, 0.0); } // Slime
+        case 11u: { return vec4<f32>(0.92, 0.90, 0.24, 0.0); } // Sponge
+        case 12u: { return vec4<f32>(0.92, 0.88, 0.84, 0.0); } // C4
+        case 13u: { return vec4<f32>(0.38, 0.96, 0.34, 1.0); } // Spore Pod (luminescent)
+        case 14u: { return vec4<f32>(0.15, 0.90, 1.00, 1.0); } // Crystal (luminescent)
+        case 15u: { return vec4<f32>(0.76, 0.28, 1.00, 1.0); } // Amethyst (luminescent)
+        case 16u: { return vec4<f32>(0.22, 0.16, 0.34, 0.0); } // Obsidian
+        case 17u: { return vec4<f32>(0.60, 1.00, 0.20, 1.0); } // Rad-Ore (luminescent)
+        case 18u: { return vec4<f32>(0.14, 0.22, 0.28, 1.0); } // Abyssal Seal
+        case 19u: { return vec4<f32>(0.10, 0.09, 0.12, 0.0); } // Bitumen
+        case 20u: { return vec4<f32>(0.86, 0.89, 0.95, 0.0); } // Sodium
+        case 21u: { return vec4<f32>(0.95, 0.94, 0.98, 0.0); } // Salt
+        case 22u: { return vec4<f32>(0.96, 0.78, 0.86, 0.0); } // Soap
+        case 23u: { return vec4<f32>(0.95, 0.88, 0.12, 0.0); } // Sulfur
+        case 24u: { return vec4<f32>(0.38, 0.42, 0.48, 0.0); } // Carbide
+        case 25u: { return vec4<f32>(0.96, 0.98, 0.70, 1.0); } // Phosphorus (luminescent)
+        case 26u: { return vec4<f32>(0.18, 0.70, 0.28, 0.0); } // Moss
+        case 27u: { return vec4<f32>(0.24, 0.56, 0.20, 0.0); } // Vine
+        case 28u: { return vec4<f32>(0.66, 0.24, 0.58, 0.0); } // Fungus
+        case 29u: { return vec4<f32>(1.00, 0.58, 0.24, 1.0); } // Glow-Bulb (luminescent)
+        case 30u: { return vec4<f32>(0.30, 0.78, 0.24, 0.0); } // Foliage
+        default:  { return vec4<f32>(0.54, 0.16, 0.18, 0.0); } // Thorn-Briar
+    }
+}
+
+@vertex fn vs_main(@builtin(vertex_index) vi: u32) -> VertexOutput {
+    var out: VertexOutput;
+    let particle_idx = vi / 6u;
+    let corner_idx = vi % 6u;
+
+    if (particle_idx >= 262144u) {
+        out.clip_position = vec4<f32>(100.0, 100.0, 100.0, 1.0);
+        return out;
+    }
+
+    let p = particles[particle_idx];
+
+    // Dead particle: discard offscreen
+    if (p.life <= 0.0) {
+        out.clip_position = vec4<f32>(100.0, 100.0, 100.0, 1.0);
+        return out;
+    }
+
+    let unpacked = unpack2x16float(bitcast<u32>(p.max_life_type));
+    let max_life = unpacked.x;
+    let ptype = u32(unpacked.y + 0.5);
+
+    if (max_life <= 0.0) {
+        out.clip_position = vec4<f32>(100.0, 100.0, 100.0, 1.0);
+        return out;
+    }
+
+    let t = clamp(p.life / max_life, 0.0, 1.0);
+
+    // Quad corners and UVs: 2 triangles (0, 1, 2) and (3, 4, 5)
+    var offset = vec2<f32>(-1.0, -1.0);
+    var uv = vec2<f32>(0.0, 0.0);
+    if (corner_idx == 1u) { offset = vec2<f32>( 1.0, -1.0); uv = vec2<f32>(1.0, 0.0); }
+    else if (corner_idx == 2u) { offset = vec2<f32>(-1.0,  1.0); uv = vec2<f32>(0.0, 1.0); }
+    else if (corner_idx == 3u) { offset = vec2<f32>(-1.0,  1.0); uv = vec2<f32>(0.0, 1.0); }
+    else if (corner_idx == 4u) { offset = vec2<f32>( 1.0, -1.0); uv = vec2<f32>(1.0, 0.0); }
+    else if (corner_idx == 5u) { offset = vec2<f32>( 1.0,  1.0); uv = vec2<f32>(1.0, 1.0); }
+
+    // World size per particle type
+    var size: f32 = 0.06;
+    if (ptype == 0u) {
+        // Sparks: snappy sparks that start small and taper
+        size = mix(0.02, 0.06, t);
+    } else if (ptype == 1u) {
+        // Dust: puffs expand from 0.07 to 0.18 as they billow
+        size = mix(0.18, 0.07, t);
+    } else if (ptype == 2u) {
+        // Debris: chunky pebbles
+        size = 0.07;
+    } else if (ptype == 3u) {
+        // Smoke: expands into large clouds
+        size = mix(0.30, 0.09, t);
+    } else if (ptype >= 101u && ptype <= 132u) {
+        // Liquid Squirt droplets: plump pressurized globules that taper slightly
+        size = mix(0.065, 0.115, t);
+    } else if (ptype >= 201u && ptype <= 232u) {
+        // Gas Bellows puffs: start tight at nozzle and billow into fat clouds
+        size = mix(0.38, 0.10, t);
+    } else if (ptype >= 301u && ptype <= 390u) {
+        // Big Succ / Bellows droplets: shrink cleanly as they funnel into the nozzle
+        size = mix(0.035, 0.115, t);
+    } else if (ptype >= 401u && ptype <= 432u) {
+        // Solid Sack clods / grains: chunky solid fragments
+        size = mix(0.085, 0.135, t);
+    } else if (ptype >= 501u && ptype <= 532u) {
+        // Solid Sack dredged chunks: funnel cleanly from mined rock into the Sack!
+        size = mix(0.04, 0.13, t);
+    } else {
+        // Magic: medium glowing motes
+        size = mix(0.04, 0.08, t);
+    }
+
+    // Billboarding: expand perpendicular to view vector along camera right & up
+    let world_pos = p.pos + (u.cam_right.xyz * offset.x + u.cam_up.xyz * offset.y) * size;
+
+    out.clip_position = u.view_proj * vec4<f32>(world_pos, 1.0);
+    out.uv = uv;
+    out.ptype = ptype;
+    out.t = t;
+    return out;
+}
+
+fn tonemap_glow(color_in: vec3<f32>) -> vec3<f32> {
+    let start_comp: f32 = 0.72;
+    let desat: f32 = 0.18;
+    var c = max(color_in, vec3<f32>(0.0));
+    let peak = max(c.r, max(c.g, c.b));
+    if (peak < start_comp) { return c; }
+    let d = 1.0 - start_comp;
+    let new_peak = 1.0 - (d * d) / (peak + d - start_comp);
+    c = c * (new_peak / max(peak, 0.0001));
+    let g = 1.0 - 1.0 / (desat * (peak - new_peak) + 1.0);
+    return mix(c, vec3<f32>(new_peak), g);
+}
+
+fn pack_luminous_premul(raw_rgb: vec3<f32>, body_a: f32) -> vec4<f32> {
+    let tm = tonemap_glow(raw_rgb * 0.85) * 1.05;
+    let peak = max(tm.r, max(tm.g, tm.b));
+    let halo_a = peak * mix(0.28, 0.84, clamp(peak, 0.0, 1.0));
+    let out_a = clamp(max(body_a, halo_a), 0.0, 0.95);
+    return vec4<f32>(tm, out_a);
+}
+
+@fragment fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    let uv_c = in.uv - vec2<f32>(0.5);
+    let d_raw = length(uv_c);
+    if (d_raw >= 0.5) { discard; }
+
+    var d = d_raw;
+    if (in.ptype == 1u || in.ptype == 3u || (in.ptype >= 201u && in.ptype <= 232u)) {
+        let ang_p = atan2(uv_c.y, uv_c.x);
+        let wisp = 1.0 + 0.13 * sin(ang_p * 3.0 + in.t * 4.2) * cos(ang_p * 5.0 - in.t * 2.8);
+        d = d_raw * wisp;
+        if (d >= 0.5) { discard; }
+    }
+
+    let radial = clamp(1.0 - d * 2.0, 0.0, 1.0);
+    let soft_rad = radial * radial * (3.0 - 2.0 * radial);
+    let core = radial * radial * soft_rad;
+
+    if (in.ptype == 0u) {
+        // 0: Sparks - burning ember with self-attenuating luminous glow
+        let r = mix(0.4, 1.0, in.t);
+        let g = mix(0.05, 0.95, in.t * in.t);
+        let b = mix(0.0, 0.45, in.t * in.t * in.t);
+        let rgb = vec3<f32>(r, g, b) * (core * 2.0);
+        return pack_luminous_premul(rgb, 0.0) * soft_rad;
+    } else if (in.ptype == 1u) {
+        // 1: Dust - soft earthy sandstone puff (premultiplied alpha)
+        let alpha = in.t * soft_rad * 0.52;
+        let rgb = mix(vec3<f32>(0.42, 0.38, 0.33), vec3<f32>(0.74, 0.67, 0.56), in.t);
+        return vec4<f32>(rgb * alpha, alpha);
+    } else if (in.ptype == 2u) {
+        // 2: Debris - slate rock chip
+        let alpha = smoothstep(0.4, 0.5, 1.0 - d * 2.0);
+        let rgb = mix(vec3<f32>(0.24, 0.23, 0.22), vec3<f32>(0.52, 0.50, 0.47), in.t);
+        return vec4<f32>(rgb * alpha, alpha);
+    } else if (in.ptype == 3u) {
+        // 3: Smoke - soft rising translucent vapor
+        let alpha = in.t * soft_rad * 0.38;
+        let rgb = mix(vec3<f32>(0.22, 0.22, 0.24), vec3<f32>(0.58, 0.58, 0.60), in.t);
+        return vec4<f32>(rgb * alpha, alpha);
+    } else if (in.ptype >= 101u && in.ptype <= 132u) {
+        // Liquid Squirt Droplet
+        let vis = liq_visual(in.ptype - 100u);
+        let spec = pow(clamp(1.0 - length(in.uv - vec2<f32>(0.36, 0.64)) * 3.0, 0.0, 1.0), 3.0) * 0.35;
+        if (vis.w > 0.5) {
+            let rgb = (vis.rgb + vec3<f32>(spec)) * (core * 2.1);
+            return pack_luminous_premul(rgb, clamp(core * 0.45, 0.0, 0.85)) * soft_rad;
+        }
+        let alpha = clamp(smoothstep(0.05, 0.42, radial) * (0.35 + 0.6 * in.t), 0.0, 0.92);
+        let rgb = vis.rgb * (0.75 + 0.35 * radial) + vec3<f32>(spec);
+        return vec4<f32>(rgb * alpha, alpha);
+    } else if (in.ptype >= 201u && in.ptype <= 232u) {
+        // Gas Bellows Puff / Flamethrower Tongue
+        let vis = gas_visual(in.ptype - 200u);
+        if (vis.w > 0.5) {
+            let rgb = vis.rgb * (core * 2.1 * in.t);
+            return pack_luminous_premul(rgb, 0.0) * soft_rad;
+        }
+        let alpha = in.t * soft_rad * 0.46;
+        return vec4<f32>(vis.rgb * alpha, alpha);
+    } else if (in.ptype >= 301u && in.ptype <= 390u) {
+        // Big Succ / Bellows Siphon Streak (301..349 Liquids, 351..390 Gases)
+        let vis = select(gas_visual(in.ptype - 350u), liq_visual(in.ptype - 300u), in.ptype < 350u);
+        let spec = pow(radial, 3.0) * 0.3;
+        if (vis.w > 0.5) {
+            let rgb = (vis.rgb + vec3<f32>(spec)) * (core * 2.2);
+            return pack_luminous_premul(rgb, clamp(core * 0.35, 0.0, 0.80)) * soft_rad;
+        }
+        let alpha = clamp(soft_rad * 0.85, 0.0, 0.9);
+        let rgb = vis.rgb + vec3<f32>(spec);
+        return vec4<f32>(rgb * alpha, alpha);
+    } else if ((in.ptype >= 401u && in.ptype <= 432u) || (in.ptype >= 501u && in.ptype <= 532u)) {
+        // Solid Sack Chunk (401..432 Pack/Pour, 501..532 Dredge Scoop)
+        let sidx = select(in.ptype - 500u, in.ptype - 400u, in.ptype < 500u);
+        let vis = solid_visual(sidx);
+        let shade = 0.68 + 0.38 * clamp(1.0 - length(in.uv - vec2<f32>(0.35, 0.65)) * 1.6, 0.0, 1.0);
+        if (vis.w > 0.5) {
+            let rgb = vis.rgb * (core * 2.0 + 0.35);
+            return pack_luminous_premul(rgb, smoothstep(0.22, 0.44, radial) * 0.65) * soft_rad;
+        }
+        let alpha = smoothstep(0.22, 0.44, radial);
+        let rgb = vis.rgb * shade;
+        return vec4<f32>(rgb * alpha, alpha);
+    } else {
+        // 4: Magic - electric cyan/magenta plasma with self-attenuating luminous glow
+        let c = mix(vec3<f32>(0.85, 0.15, 0.95), vec3<f32>(0.12, 0.92, 1.0), in.t);
+        let rgb = c * (core * 2.5);
+        return pack_luminous_premul(rgb, 0.0) * soft_rad;
+    }
+}
+")
+

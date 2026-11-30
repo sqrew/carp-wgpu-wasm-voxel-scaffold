@@ -1,0 +1,563 @@
+;; =============================================================================
+;; shaders/render/entities_sdf.carp — Analytical Creature, Mancer, Hopper, Shard & 6-DOF Monolith SDFs
+;; =============================================================================
+
+(def render-entities-sdf-wgsl "
+fn smin_poly(a: f32, b: f32, k: f32) -> f32 {
+    let h = clamp(0.5 + 0.5 * (b - a) / max(k, 0.001), 0.0, 1.0);
+    return mix(b, a, h) - k * h * (1.0 - h);
+}
+
+// 6 Lawmancer Color Sets:
+// 0 = Thermo (Molten Amber sphere | - Cryo Cyan / + Solar Orange torus)
+// 1 = Baro   (Abyssal Teal sphere | - Vacuum Indigo / + Shockwave Mint torus)
+// 2 = Gravi  (Event-Horizon Plum sphere | - Zero-G Magenta / + 4G Crush Crimson torus)
+// 3 = Chrono (Clockwork Brass sphere | - Stasis Amber / + Surge Emerald torus)
+// 4 = Photo  (Prismatic Chrome sphere | - Umbral Void / + Solar White-Gold torus)
+// 5 = Electro(Cobalt-Copper sphere | - Cathode Electric Blue / + Anode Volt-Yellow torus)
+fn get_law_sphere_col(law_id: u32) -> vec3<f32> {
+    switch (law_id) {
+        case 0u: { return vec3<f32>(1.15, 0.36, 0.08); }
+        case 1u: { return vec3<f32>(0.08, 0.52, 0.64); }
+        case 2u: { return vec3<f32>(0.36, 0.08, 0.62); }
+        case 3u: { return vec3<f32>(1.05, 0.78, 0.22); }
+        case 4u: { return vec3<f32>(1.32, 1.35, 1.42); }
+        default: { return vec3<f32>(0.14, 0.56, 1.22); }
+    }
+}
+
+fn get_law_torus_col(law_id: u32, pol: f32) -> vec3<f32> {
+    let pos = pol >= 0.0;
+    switch (law_id) {
+        case 0u: { return select(vec3<f32>(0.16, 0.95, 1.85), vec3<f32>(2.30, 0.68, 0.14), pos); }
+        case 1u: { return select(vec3<f32>(0.24, 0.30, 1.70), vec3<f32>(0.32, 1.95, 1.38), pos); }
+        case 2u: { return select(vec3<f32>(1.85, 0.32, 1.95), vec3<f32>(2.20, 0.14, 0.34), pos); }
+        case 3u: { return select(vec3<f32>(1.65, 0.58, 0.10), vec3<f32>(0.26, 2.05, 0.86), pos); }
+        case 4u: { return select(vec3<f32>(0.02, 0.01, 0.05), vec3<f32>(2.55, 2.38, 1.75), pos); }
+        default: { return select(vec3<f32>(0.18, 1.25, 2.25), vec3<f32>(1.95, 2.35, 0.18), pos); }
+    }
+}
+
+// Levitating Hooded Phase-Bender Warlock & Geometric Lawmancer SDF:
+// mkind == 5.0: Solidmancer (Lithomancer) — Chiseled monolith cloak + floating tectonic shoulder pauldrons + 4-spire diamond crown
+// mkind == 6.0: Liquidmancer (Hydromancer) — Undulating amphora/jellyfish bell skirt + high-crested wave collar + twin-ring droplet chalice crown
+// mkind == 7.0: Gasmancer (Aeromancer) — Inverted cyclone/djinn-vortex body tapering to a corkscrewing tornado tail + spinning twin-gyroscope crown
+// mkind >= 8.0: Lawmancer (Thermo/Baro/Gravi/Chrono/Photo/Electro) — Floating Inner Sphere + Precessing Torus + literal + or - Crown Sign!
+fn eval_mancer_sdf(p_local: vec3<f32>, fwd_raw: vec3<f32>, rad: f32, mkind: f32, time: f32) -> f32 {
+    let s = max(rad, 0.48);
+    let flen = length(vec2<f32>(fwd_raw.x, fwd_raw.z));
+    let fwd = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(fwd_raw.x / flen, 0.0, fwd_raw.z / flen), flen > 0.05);
+    let side = vec3<f32>(-fwd.z, 0.0, fwd.x);
+
+    if (mkind >= 7.5) {
+        let bob = 0.06 * s * sin(time * 2.8);
+        let p_core = p_local - vec3<f32>(0.0, 0.16 * s + bob, 0.0);
+        let d_sphere = length(p_core) - 0.45 * s;
+
+        let t_ang = time * 2.4;
+        let n_ring = normalize(vec3<f32>(0.38 * cos(t_ang), 1.0, 0.38 * sin(t_ang)));
+        let r_y = dot(p_core, n_ring);
+        let r_plane = length(p_core - n_ring * r_y);
+        let d_torus = length(vec2<f32>(r_plane - 0.78 * s, r_y)) - 0.088 * s;
+
+        let pol = fwd_raw.y;
+        let p_sign = p_local - vec3<f32>(0.0, 1.18 * s + bob, 0.0);
+        let sx = dot(p_sign, side);
+        let sy = p_sign.y;
+        let sz = dot(p_sign, fwd);
+        let q_h = abs(vec3<f32>(sx, sy, sz)) - vec3<f32>(0.29 * s, 0.068 * s, 0.068 * s);
+        let d_hbar = length(max(q_h, vec3<f32>(0.0))) + min(max(q_h.x, max(q_h.y, q_h.z)), 0.0) - 0.014 * s;
+        var d_sign = d_hbar;
+        if (pol >= 0.0) {
+            let q_v = abs(vec3<f32>(sx, sy, sz)) - vec3<f32>(0.068 * s, 0.29 * s, 0.068 * s);
+            let d_vbar = length(max(q_v, vec3<f32>(0.0))) + min(max(q_v.x, max(q_v.y, q_v.z)), 0.0) - 0.014 * s;
+            d_sign = min(d_hbar, d_vbar);
+        }
+        return min(min(d_sphere, d_torus), d_sign) * 0.85;
+    }
+
+    let h_cloak = clamp((p_local.y - (-1.18 * s)) / (1.62 * s), 0.0, 1.0);
+    let q_spine = vec3<f32>(0.0, clamp(p_local.y, -1.18 * s, 0.44 * s), 0.0);
+    var d_cloak = 1000.0;
+    var d_crown = 1000.0;
+    let pc = p_local - vec3<f32>(0.0, 1.24 * s + 0.05 * s * sin(time * 3.2), 0.0);
+
+    if (mkind < 5.5) {
+        // SOLIDMANCER (Lithomancer): Broad faceted monolith cloak + twin floating tectonic shoulder pauldrons + jagged 4-point obelisk crown!
+        let flute = (abs(sin(p_local.x * 9.5)) + abs(sin(p_local.z * 9.5)) - 1.0) * 0.032 * s;
+        let r_prof = s * mix(0.68, 0.45, h_cloak) + flute;
+        d_cloak = (length(p_local - q_spine) - r_prof) * 0.84;
+
+        let p_sh = vec3<f32>(abs(dot(p_local, side)) - 0.56 * s,
+                             p_local.y - (0.44 * s + 0.03 * s * sin(time * 2.4)),
+                             dot(p_local, fwd) - 0.03 * s);
+        let q_sh = abs(p_sh) - vec3<f32>(0.15 * s, 0.23 * s, 0.19 * s);
+        let d_pauldron = (length(max(q_sh, vec3<f32>(0.0))) + min(max(q_sh.x, max(q_sh.y, q_sh.z)), 0.0) - 0.025 * s) * 0.86;
+        d_cloak = smin_poly(d_cloak, d_pauldron, 0.09 * s);
+
+        let q_oct = vec2<f32>((abs(pc.x) + abs(pc.z)) * 0.78 - 0.36 * s,
+                              pc.y - 0.055 * s * abs(sin(pc.x * 7.0) - sin(pc.z * 7.0)));
+        d_crown = (length(q_oct) - 0.082 * s) * 0.82;
+    } else if (mkind < 6.5) {
+        // LIQUIDMANCER (Hydromancer): Flowing pelagic amphora bell-skirt + high-crested wave collar + bobbing droplet-chalice crown!
+        let wave_r = s * (mix(0.73, 0.37, h_cloak) - 0.11 * sin(h_cloak * 3.14159) + 0.055 * sin(h_cloak * 9.42 - time * 4.6));
+        let ripple = (1.0 - h_cloak) * 0.05 * s * sin(p_local.x * 10.0 + p_local.z * 10.0 - time * 5.2);
+        d_cloak = (length(p_local - q_spine) - (wave_r + ripple)) * 0.82;
+
+        let p_col = p_local - (-fwd * (0.14 * s) + vec3<f32>(0.0, 0.64 * s, 0.0));
+        let d_collar = max(abs(length(p_col.xz) - 0.47 * s) - 0.065 * s,
+                           max(abs(p_col.y) - 0.22 * s, dot(p_local, fwd) - 0.06 * s)) * 0.84;
+        d_cloak = smin_poly(d_cloak, d_collar, 0.12 * s);
+
+        let q_ring = vec2<f32>(length(pc.xz) - 0.40 * s, pc.y - 0.04 * s * sin(pc.x * 7.5 + time * 3.8));
+        let d_drop = length(pc - vec3<f32>(0.0, 0.11 * s + 0.04 * s * cos(time * 4.2), 0.0)) - 0.115 * s;
+        d_crown = smin_poly((length(q_ring) - 0.068 * s) * 0.85, d_drop, 0.08 * s);
+    } else {
+        // GASMANCER (Aeromancer): Inverted cyclone / djinn-vortex mantle tapering to a corkscrewing tornado tail + spinning twin-gyroscope crown!
+        let swirl = h_cloak * 5.2 - time * 4.8;
+        let tail_sway = (1.0 - h_cloak) * 0.16 * s;
+        let q_vortex = vec3<f32>(cos(swirl) * tail_sway, clamp(p_local.y, -1.20 * s, 0.44 * s), sin(swirl) * tail_sway);
+        let r_vort = s * (mix(0.13, 0.60, pow(h_cloak, 0.62)) + 0.055 * sin(h_cloak * 12.0 - time * 6.5));
+        d_cloak = (length(p_local - q_vortex) - r_vort) * 0.80;
+
+        let c_ang = time * 4.5;
+        let c_tilt1 = pc.y + (pc.x * cos(c_ang) + pc.z * sin(c_ang)) * 0.28;
+        let c_tilt2 = pc.y - (pc.x * sin(c_ang) - pc.z * cos(c_ang)) * 0.28;
+        let d_r1 = length(vec2<f32>(length(pc.xz) - 0.42 * s, c_tilt1)) - 0.062 * s;
+        let d_r2 = length(vec2<f32>(length(pc.xz) - 0.30 * s, c_tilt2)) - 0.052 * s;
+        d_crown = min(d_r1, d_r2) * 0.82;
+    }
+
+    let c_hood = fwd * (0.08 * s) + vec3<f32>(0.0, 0.74 * s, 0.0);
+    let d_hood = length(p_local - c_hood) - 0.44 * s;
+    var d_body = smin_poly(d_cloak, d_hood, 0.24 * s);
+
+    let c_cav = fwd * (0.37 * s) + vec3<f32>(0.0, 0.70 * s, 0.0);
+    let d_cav = length(p_local - c_cav) - 0.30 * s;
+    d_body = max(d_body, -d_cav);
+
+    let arm_bob = 0.045 * s * sin(time * 3.4);
+    let p_arm_sym = vec3<f32>(abs(dot(p_local, side)), p_local.y, dot(p_local, fwd));
+    let a_seg = clamp((p_arm_sym.z - 0.02 * s) / (0.58 * s), 0.0, 1.0);
+    let a_pt = vec3<f32>(mix(0.45 * s, 0.56 * s, a_seg), mix(0.36 * s, 0.22 * s + arm_bob, a_seg), a_seg * 0.58 * s);
+    let d_arms = length(p_arm_sym - a_pt) - mix(0.20 * s, 0.13 * s, a_seg);
+    d_body = smin_poly(d_body, d_arms, 0.14 * s);
+
+    return min(d_body, d_crown);
+}
+
+// Armored Subterranean Maw-Tick / Cave Hopper SDF: hunched carapace, 3 dorsal mineral spikes, muscular hind-haunches, & recessed maw!
+fn eval_hopper_sdf(p_local: vec3<f32>, fwd_raw: vec3<f32>, rad: f32, fill_val: f32, time: f32) -> f32 {
+    let r = max(rad, 0.36);
+    let d_bound = length(p_local) - r * 1.24;
+    if (d_bound > 0.32) {
+        return d_bound;
+    }
+    let f_len = length(fwd_raw.xz);
+    let fwd = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(fwd_raw.x / f_len, 0.0, fwd_raw.z / f_len), f_len > 0.01);
+    let side = vec3<f32>(-fwd.z, 0.0, fwd.x);
+    let px = dot(p_local, side);
+    let py = p_local.y;
+    let pz = dot(p_local, fwd);
+
+    // Coiled Pounce Windup / Blood-Frenzy squash (fill_val < 0.0 squashes carapace flat against rock like a loaded spring!)
+    let coil_t = clamp(-fill_val, 0.0, 1.0);
+    let py_c = (py + 0.14 * r * coil_t) * mix(1.16, 1.52, coil_t);
+
+    // Forward-leaning armored carapace shell
+    let q_shell = vec3<f32>(px * mix(0.96, 0.84, coil_t), py_c, pz * 0.86 - 0.04 * r);
+    var d_body = length(q_shell) - r * 0.92;
+
+    // Muscular spring-loaded bilateral hind-haunches on flanks
+    let p_leg = vec3<f32>(abs(px) - r * mix(0.56, 0.66, coil_t), py + r * mix(0.16, 0.04, coil_t), pz + r * 0.24);
+    let d_haunch = length(vec3<f32>(p_leg.x * 1.15, p_leg.y * 0.92, p_leg.z * 0.82)) - r * 0.44;
+    d_body = smin_poly(d_body, d_haunch, r * 0.24);
+
+    // 3 jagged dorsal mineral ridges/spikes along the spine (flare taller when coiled/frenzied!)
+    let sp_h = r * mix(0.24, 0.34, coil_t);
+    let sp1 = length(vec3<f32>(px * 1.8, py - r * mix(0.54, 0.42, coil_t), (pz - r * 0.22) * 1.4)) - sp_h;
+    let sp2 = length(vec3<f32>(px * 1.7, py - r * mix(0.60, 0.48, coil_t), (pz + r * 0.08) * 1.4)) - sp_h * 1.08;
+    let sp3 = length(vec3<f32>(px * 1.8, py - r * mix(0.50, 0.38, coil_t), (pz + r * 0.36) * 1.4)) - sp_h * 0.92;
+    let d_spikes = min(sp1, min(sp2, sp3));
+    d_body = smin_poly(d_body, d_spikes, r * 0.14);
+
+    // Jagged recessed predator maw under the front eyespots
+    let p_maw = vec3<f32>(px * 0.78, (py + r * 0.16) * 1.45, pz - r * 0.84);
+    let d_maw = length(p_maw) - r * mix(0.32, 0.38, coil_t);
+    d_body = max(d_body, -d_maw);
+
+    return d_body;
+}
+
+// Rotating Fractured 3D SDF Chunk (Polyhedral Slabs, Octahedral Crystal Shards, & Craggy Boulders with 3D Noise Variations)
+fn eval_chunk_sdf(p_local: vec3<f32>, q_xyz: vec3<f32>, rad: f32, seed_val: f32) -> f32 {
+    if (seed_val < 1.5) {
+        return length(p_local) - rad;
+    }
+    let r = max(rad, 0.12);
+    let d_bound = length(p_local) - r * 1.36;
+    if (d_bound > 0.28) {
+        return d_bound;
+    }
+    // Reconstruct unit quaternion from hemisphere-packed q_xyz (qw >= 0) and rotate p_local into chunk body space
+    let q2 = clamp(dot(q_xyz, q_xyz), 0.0, 1.0);
+    let qw = sqrt(max(0.0, 1.0 - q2));
+    let t_q = 2.0 * cross(-q_xyz, p_local);
+    let p_rot = p_local + qw * t_q + cross(-q_xyz, t_q);
+
+    let arch = floor(seed_val);
+    let frac = fract(seed_val);
+    let ax = vec3<f32>(
+        mix(0.72, 1.22, fract(frac * 3.73)),
+        mix(0.64, 1.18, fract(frac * 7.19)),
+        mix(0.74, 1.24, fract(frac * 11.41))
+    );
+    // Low-frequency domain warp so facets skew into broad asymmetrical wedges & lobes
+    let np = p_rot / r * 1.15 + vec3<f32>(frac * 17.3, frac * 31.7, frac * 47.1);
+    let p_warp = p_rot + vec3<f32>(sin(np.y * 0.95), cos(np.z * 0.95), sin(np.x * 0.95)) * (r * 0.13);
+    let p_aniso = p_warp / ax;
+
+    var d_base = length(p_aniso) - r * 0.94;
+    if (arch < 2.5) {
+        // Archetype 2: Stratified Sedimentary / Cleaved Block Slab (beveled anisotropic box + strata shear plane)
+        let q_b = abs(p_warp) - r * ax * 0.76;
+        let d_box = length(max(q_b, vec3<f32>(0.0))) + min(max(q_b.x, max(q_b.y, q_b.z)), 0.0) - r * 0.08;
+        let d_bevel = (abs(p_aniso.x) * 0.62 + abs(p_aniso.y) * 0.56 + abs(p_aniso.z) * 0.55) - r * 0.90;
+        d_base = max(d_box, d_bevel);
+    } else if (arch < 3.5) {
+        // Archetype 3: Polyhedral Crystal / Glacial Shard (chiseled octahedron + hexagonal prism cleavage)
+        let d_oct = (abs(p_aniso.x) + abs(p_aniso.y) * 0.88 + abs(p_aniso.z) - r * 1.32) * 0.57735;
+        let d_sph = length(p_aniso) - r * 1.08;
+        d_base = max(d_oct, d_sph);
+    } else {
+        // Archetype 4: Craggy Multi-Facet Boulder / Splinter (dodecahedral cleavage planes + spheroid core)
+        let d1 = abs(p_aniso.x + p_aniso.y) + abs(p_aniso.z);
+        let d2 = abs(p_aniso.y + p_aniso.z) + abs(p_aniso.x);
+        let d3 = abs(p_aniso.z - p_aniso.x) + abs(p_aniso.y);
+        let d_poly = max(d1, max(d2, d3)) * 0.52 - r * 0.88;
+        d_base = mix(d_poly, length(p_aniso) - r * 0.92, 0.38);
+    }
+
+    // Broad, low-frequency, high-amplitude geological swell (zero spiny high-frequency ripples)
+    let crag = (sin(np.x + cos(np.y * 0.85)) * cos(np.z + sin(np.x * 0.80))
+              + 0.38 * sin((np.x - np.y + np.z) * 1.35)) * r * 0.24;
+    return (d_base + crag) * 0.82;
+}
+
+// 6-DOF Detached 3D Voxel Monolith SDF (`rigid_brick_texture`: 16 slots of `32x32x32` `rgba16float`)
+fn eval_monolith_sdf(p_local: vec3<f32>, q_xyz: vec3<f32>, bound_r: f32, com_brick: vec3<f32>, slot_f: f32) -> f32 {
+    let d_sph = length(p_local) - (bound_r + 1.15);
+    if (d_sph > 0.45) {
+        return d_sph;
+    }
+    let q2 = clamp(dot(q_xyz, q_xyz), 0.0, 1.0);
+    let qw = sqrt(max(0.0, 1.0 - q2));
+    let t_q = 2.0 * cross(-q_xyz, p_local);
+    let p_rot = p_local + qw * t_q + cross(-q_xyz, t_q);
+    let pb = p_rot + com_brick;
+
+    let q_box = abs(pb - vec3<f32>(16.0)) - vec3<f32>(14.8);
+    let d_box = length(max(q_box, vec3<f32>(0.0)));
+    if (d_box > 0.35) {
+        return d_box + 0.25;
+    }
+
+    let slot_z = clamp(floor(slot_f + 0.5), 0.0, 15.0) * 32.0;
+    let clamped_pb = clamp(pb, vec3<f32>(0.55), vec3<f32>(31.45));
+    let brick_uvw = vec3<f32>(
+        clamped_pb.x * (1.0 / 32.0),
+        clamped_pb.y * (1.0 / 32.0),
+        (slot_z + clamped_pb.z) * (1.0 / 512.0)
+    );
+    let raw_g = textureSampleLevel(rigid_brick_texture, voxel_sampler, brick_uvw, 0.0).g;
+    return raw_g * select(0.82, 0.62, raw_g < 2.2);
+}
+
+fn map_entities_dist(p: vec3<f32>, active_mask: vec4<u32>) -> f32 {
+    var rigid_d = 10000.0;
+    var chunk_d = 10000.0;
+    var amoeba_d = 10000.0;
+    let count = u32(u.entity_count);
+    var has_jiggle = false;
+    var jiggle = 0.0;
+    var m0: u32 = active_mask.x;
+    var m1: u32 = active_mask.y;
+    var m2: u32 = active_mask.z;
+    var m3: u32 = active_mask.w & 0x7fffffffu;
+    var tail_i: u32 = select(count, 127u, (active_mask.w & 0x80000000u) != 0u);
+    loop {
+        var i: u32 = 0u;
+        if (m0 != 0u) {
+            i = firstTrailingBit(m0);
+            m0 = m0 & (m0 - 1u);
+        } else if (m1 != 0u) {
+            i = 32u + firstTrailingBit(m1);
+            m1 = m1 & (m1 - 1u);
+        } else if (m2 != 0u) {
+            i = 64u + firstTrailingBit(m2);
+            m2 = m2 & (m2 - 1u);
+        } else if (m3 != 0u) {
+            i = 96u + firstTrailingBit(m3);
+            m3 = m3 & (m3 - 1u);
+        } else if (tail_i < count) {
+            i = tail_i;
+            tail_i = tail_i + 1u;
+        } else {
+            break;
+        }
+        let e = s_entities[i];
+        let p_local = p - e.pos_type.xyz;
+        if (e.pos_type.w < -1.5) {
+            let d = eval_monolith_sdf(p_local, e.extents_rad.xyz, e.extents_rad.w, e.color.xyz, e.color.a);
+            if (d < rigid_d) { rigid_d = d; }
+        } else if (e.pos_type.w < 0.5) {
+            let d = eval_chunk_sdf(p_local, e.extents_rad.xyz, e.extents_rad.w, e.color.a);
+            if (d < rigid_d) { rigid_d = d; }
+            if (e.color.a >= 1.5) {
+                chunk_d = smin_poly(chunk_d, d, 0.22);
+            }
+        } else if (e.pos_type.w < 1.5) {
+            let q = abs(p_local) - e.extents_rad.xyz;
+            let d = length(max(q, vec3<f32>(0.0))) + min(max(q.x, max(q.y, q.z)), 0.0);
+            if (d < rigid_d) { rigid_d = d; }
+        } else if (e.pos_type.w > 4.5) {
+            let d = eval_mancer_sdf(p_local, e.extents_rad.xyz, e.extents_rad.w, e.pos_type.w, u.time);
+            if (d < rigid_d) { rigid_d = d; }
+        } else if (e.pos_type.w > 3.5) {
+            let d = eval_hopper_sdf(p_local, e.extents_rad.xyz, e.extents_rad.w, e.color.a, u.time);
+            if (d < rigid_d) { rigid_d = d; }
+        } else {
+            if (!has_jiggle) {
+                jiggle = 0.022 * sin(p.x * 7.2 + u.time * 5.2) * cos(p.y * 7.2 - u.time * 4.3) * sin(p.z * 7.2 + u.time * 4.7);
+                has_jiggle = true;
+            }
+            let r = e.extents_rad.w;
+            let pod = e.extents_rad.xyz;
+            var d = 10000.0;
+            if (e.pos_type.w < 2.5) {
+                let d0 = length(p_local) - r;
+                let d1 = length(p_local - pod * 0.52) - r * 0.66;
+                let d2 = length(p_local - pod) - r * 0.54;
+                d = smin_poly(d0, smin_poly(d1, d2, r * 0.58), r * 0.68) + jiggle;
+            } else {
+                let split_t = clamp(e.color.a, 0.0, 1.0);
+                let lobe_r = r * mix(0.84, 0.68, split_t);
+                let k_pinch = r * mix(0.85, 0.14, split_t);
+                let dl = length(p_local + pod) - lobe_r;
+                let dr = length(p_local - pod) - lobe_r;
+                d = smin_poly(dl, dr, k_pinch) + jiggle * 1.35;
+            }
+            amoeba_d = smin_poly(amoeba_d, d, 0.34);
+        }
+    }
+    if (chunk_d < 0.28) {
+        let c_wrap = p - floor(p / 160.0) * 160.0;
+        let c_uvw = clamp(c_wrap / 160.0, vec3<f32>(0.002), vec3<f32>(0.998));
+        let d_rock_c = textureSampleLevel(solid_texture, voxel_sampler, c_uvw, 0.0).g * 0.5;
+        let h_cw = clamp(0.5 + 0.5 * (d_rock_c - chunk_d) / 0.26, 0.0, 1.0);
+        let c_fillet = 0.26 * h_cw * (1.0 - h_cw) * smoothstep(0.28, 0.02, chunk_d);
+        rigid_d = min(rigid_d, chunk_d - c_fillet * 1.05);
+    }
+    if (amoeba_d < 0.36) {
+        let m_wrap = p - floor(p / 160.0) * 160.0;
+        let m_uvw = clamp(m_wrap / 160.0, vec3<f32>(0.002), vec3<f32>(0.998));
+        let d_rock = textureSampleLevel(solid_texture, voxel_sampler, m_uvw, 0.0).g * 0.5;
+        let h_men = clamp(0.5 + 0.5 * (d_rock - amoeba_d) / 0.34, 0.0, 1.0);
+        let fillet = 0.34 * h_men * (1.0 - h_men) * smoothstep(0.35, 0.05, amoeba_d);
+        amoeba_d = amoeba_d - fillet * 1.15;
+    }
+    return min(rigid_d, amoeba_d);
+}
+
+fn map_entities_full(
+    p: vec3<f32>,
+    active_mask: vec4<u32>,
+    out_color: ptr<function, vec3<f32>>,
+    out_kind: ptr<function, f32>,
+    out_fill: ptr<function, f32>,
+    out_center: ptr<function, vec3<f32>>,
+    out_pod: ptr<function, vec3<f32>>,
+    out_rad: ptr<function, f32>
+) -> f32 {
+    var rigid_d = 10000.0;
+    var rigid_col = vec3<f32>(0.0);
+    var rigid_kind = 0.0;
+    var rigid_fill = 0.0;
+    var rigid_center = vec3<f32>(0.0);
+    var rigid_pod = vec3<f32>(0.0);
+    var rigid_rad = 0.5;
+    var chunk_d = 10000.0;
+
+    var amoeba_d = 10000.0;
+    var amoeba_col = vec3<f32>(0.48, 0.88, 0.98);
+    var best_amoeba_d = 10000.0;
+    var best_kind = 2.0;
+    var best_fill = 0.0;
+    var best_center = vec3<f32>(0.0);
+    var best_pod = vec3<f32>(0.0);
+    var best_rad = 0.5;
+
+    let count = u32(u.entity_count);
+    var has_jiggle = false;
+    var jiggle = 0.0;
+    var m0: u32 = active_mask.x;
+    var m1: u32 = active_mask.y;
+    var m2: u32 = active_mask.z;
+    var m3: u32 = active_mask.w & 0x7fffffffu;
+    var tail_i: u32 = select(count, 127u, (active_mask.w & 0x80000000u) != 0u);
+    loop {
+        var i: u32 = 0u;
+        if (m0 != 0u) {
+            i = firstTrailingBit(m0);
+            m0 = m0 & (m0 - 1u);
+        } else if (m1 != 0u) {
+            i = 32u + firstTrailingBit(m1);
+            m1 = m1 & (m1 - 1u);
+        } else if (m2 != 0u) {
+            i = 64u + firstTrailingBit(m2);
+            m2 = m2 & (m2 - 1u);
+        } else if (m3 != 0u) {
+            i = 96u + firstTrailingBit(m3);
+            m3 = m3 & (m3 - 1u);
+        } else if (tail_i < count) {
+            i = tail_i;
+            tail_i = tail_i + 1u;
+        } else {
+            break;
+        }
+        let e = s_entities[i];
+        let p_local = p - e.pos_type.xyz;
+        if (e.pos_type.w < -1.5) {
+            let d = eval_monolith_sdf(p_local, e.extents_rad.xyz, e.extents_rad.w, e.color.xyz, e.color.a);
+            if (d < rigid_d) {
+                rigid_d = d;
+                rigid_col = e.color.xyz;
+                rigid_kind = -2.0;
+                rigid_fill = e.color.a;
+                rigid_center = e.pos_type.xyz;
+                rigid_pod = e.extents_rad.xyz;
+                rigid_rad = e.extents_rad.w;
+            }
+        } else if (e.pos_type.w < 0.5) {
+            let d = eval_chunk_sdf(p_local, e.extents_rad.xyz, e.extents_rad.w, e.color.a);
+            if (e.color.a >= 1.5) {
+                chunk_d = smin_poly(chunk_d, d, 0.22);
+            }
+            if (d < rigid_d) {
+                rigid_d = d;
+                rigid_col = e.color.rgb;
+                rigid_kind = 0.0;
+                rigid_fill = e.color.a;
+                rigid_center = e.pos_type.xyz;
+                rigid_pod = e.extents_rad.xyz;
+                rigid_rad = e.extents_rad.w;
+            }
+        } else if (e.pos_type.w < 1.5) {
+            let q = abs(p_local) - e.extents_rad.xyz;
+            let d = length(max(q, vec3<f32>(0.0))) + min(max(q.x, max(q.y, q.z)), 0.0);
+            if (d < rigid_d) {
+                rigid_d = d;
+                rigid_col = e.color.rgb;
+                rigid_kind = 1.0;
+                rigid_fill = 0.0;
+            }
+        } else if (e.pos_type.w > 4.5) {
+            let d = eval_mancer_sdf(p_local, e.extents_rad.xyz, e.extents_rad.w, e.pos_type.w, u.time);
+            if (d < rigid_d) {
+                rigid_d = d;
+                rigid_col = e.color.rgb;
+                rigid_kind = e.pos_type.w;
+                rigid_fill = e.color.a;
+                rigid_center = e.pos_type.xyz;
+                rigid_pod = e.extents_rad.xyz;
+                rigid_rad = e.extents_rad.w;
+            }
+        } else if (e.pos_type.w > 3.5) {
+            let d = eval_hopper_sdf(p_local, e.extents_rad.xyz, e.extents_rad.w, e.color.a, u.time);
+            if (d < rigid_d) {
+                rigid_d = d;
+                rigid_col = e.color.rgb;
+                rigid_kind = 4.0;
+                rigid_fill = e.color.a;
+                rigid_center = e.pos_type.xyz;
+                rigid_pod = e.extents_rad.xyz;
+                rigid_rad = e.extents_rad.w;
+            }
+        } else {
+            if (!has_jiggle) {
+                jiggle = 0.022 * sin(p.x * 7.2 + u.time * 5.2) * cos(p.y * 7.2 - u.time * 4.3) * sin(p.z * 7.2 + u.time * 4.7);
+                has_jiggle = true;
+            }
+            let r = e.extents_rad.w;
+            let pod = e.extents_rad.xyz;
+            var d = 10000.0;
+            if (e.pos_type.w < 2.5) {
+                let d0 = length(p_local) - r;
+                let d1 = length(p_local - pod * 0.52) - r * 0.66;
+                let d2 = length(p_local - pod) - r * 0.54;
+                d = smin_poly(d0, smin_poly(d1, d2, r * 0.58), r * 0.68) + jiggle;
+            } else {
+                let split_t = clamp(e.color.a, 0.0, 1.0);
+                let lobe_r = r * mix(0.84, 0.68, split_t);
+                let k_pinch = r * mix(0.85, 0.14, split_t);
+                let dl = length(p_local + pod) - lobe_r;
+                let dr = length(p_local - pod) - lobe_r;
+                d = smin_poly(dl, dr, k_pinch) + jiggle * 1.35;
+            }
+            if (amoeba_d > 9000.0) {
+                amoeba_d = d;
+                amoeba_col = e.color.rgb;
+            } else {
+                let h = clamp(0.5 + 0.5 * (d - amoeba_d) / 0.34, 0.0, 1.0);
+                amoeba_col = mix(e.color.rgb, amoeba_col, h);
+                amoeba_d = mix(d, amoeba_d, h) - 0.34 * h * (1.0 - h);
+            }
+            if (d < best_amoeba_d) {
+                best_amoeba_d = d;
+                best_kind = e.pos_type.w;
+                best_fill = e.color.a;
+                best_center = e.pos_type.xyz;
+                best_pod = pod;
+                best_rad = r;
+            }
+        }
+    }
+
+    if (chunk_d < 0.28) {
+        let c_wrap = p - floor(p / 160.0) * 160.0;
+        let c_uvw = clamp(c_wrap / 160.0, vec3<f32>(0.002), vec3<f32>(0.998));
+        let d_rock_c = textureSampleLevel(solid_texture, voxel_sampler, c_uvw, 0.0).g * 0.5;
+        let h_cw = clamp(0.5 + 0.5 * (d_rock_c - chunk_d) / 0.26, 0.0, 1.0);
+        let c_fillet = 0.26 * h_cw * (1.0 - h_cw) * smoothstep(0.28, 0.02, chunk_d);
+        rigid_d = min(rigid_d, chunk_d - c_fillet * 1.05);
+    }
+
+    if (amoeba_d < 0.36) {
+        let m_wrap = p - floor(p / 160.0) * 160.0;
+        let m_uvw = clamp(m_wrap / 160.0, vec3<f32>(0.002), vec3<f32>(0.998));
+        let d_rock = textureSampleLevel(solid_texture, voxel_sampler, m_uvw, 0.0).g * 0.5;
+        let h_men = clamp(0.5 + 0.5 * (d_rock - amoeba_d) / 0.34, 0.0, 1.0);
+        let fillet = 0.34 * h_men * (1.0 - h_men) * smoothstep(0.35, 0.05, amoeba_d);
+        amoeba_d = amoeba_d - fillet * 1.15;
+    }
+
+    if (amoeba_d < rigid_d) {
+        *out_color = amoeba_col;
+        *out_kind = best_kind;
+        *out_fill = best_fill;
+        *out_center = best_center;
+        *out_pod = best_pod;
+        *out_rad = best_rad;
+        return amoeba_d;
+    } else {
+        *out_color = rigid_col;
+        *out_kind = rigid_kind;
+        *out_fill = rigid_fill;
+        *out_center = rigid_center;
+        *out_pod = rigid_pod;
+        *out_rad = rigid_rad;
+        return rigid_d;
+    }
+}
+
+")

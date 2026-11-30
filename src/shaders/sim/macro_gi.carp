@@ -1,0 +1,295 @@
+;; =============================================================================
+;; shaders/sim/macro_gi.carp — 40^3 Macro-GI Flood & 160^3 f16 Light Composite
+;; =============================================================================
+
+;; Two-Scale Cellular Flood Cave GI (Polaris wave64 / L2-Resident):
+;;   - Near Scale (160^3, 1m): isotropic 6-face + 2-diagonal flood inside field-sim (0 extra dispatches)
+;;   - Macro Scale (40^3, 4m = 8x8x8 per 32m chunk, 1,000 workgroups, 1.0 MB in RX 580 2 MB L2):
+;;     2 flood steps/frame (~75m cavern reach at ~480 m/s) + bilateral SDF 160^3 f16 composite!
+;; =============================================================================
+
+(def macro-gi-common-wgsl
+  (String.append wgsl-uniforms-struct "
+fn is_slot_unstreamed_u(ip: vec3<i32>, sp: vec4<f32>, wm: vec4<f32>) -> bool {
+    if (sp.y < 0.5) { return false; }
+    let slot = u32((ip.x / 32) + (ip.y / 32) * 5 + (ip.z / 32) * 25);
+    let w_idx = slot / 21u;
+    let b_idx = slot % 21u;
+    var wf: f32 = 0.0;
+    switch (w_idx) {
+        case 0u: { wf = sp.z; }
+        case 1u: { wf = sp.w; }
+        case 2u: { wf = wm.x; }
+        case 3u: { wf = wm.y; }
+        case 4u: { wf = wm.z; }
+        default: { wf = wm.w; }
+    }
+    return ((u32(round(wf)) >> b_idx) & 1u) != 0u;
+}
+
+fn positive_mod_mgi(n: i32, m: i32) -> i32 {
+    let r = n % m;
+    if (r < 0) { return r + m; }
+    return r;
+}
+
+fn get_win_min_mgi(u_cd: vec4<f32>, u_cr: vec4<f32>, u_cu: vec4<f32>) -> vec3<i32> {
+    let cx = i32(round(u_cd.w)) - 2;
+    let cy = i32(round(u_cr.w)) - 2;
+    let cz = i32(round(u_cu.w)) - 2;
+    return vec3<i32>(
+        positive_mod_mgi(cx, 5) * 32,
+        positive_mod_mgi(cy, 5) * 32,
+        positive_mod_mgi(cz, 5) * 32
+    );
+}
+"))
+
+;; Pass MGI-1: 40^3 (4m Chunk-Aligned Toroidal) Macro Cellular Flood Step
+;; Dispatch: 1,000 workgroups (@workgroup_size(64) = 64,000 cells, 1.0 MB buffer fits in RX 580 L2!)
+;; Element [64000] stores vec4(cx, cy, cz, 1.0) to auto-zero newly wrapped 32m slabs on boundary shifts!
+(def macro-gi-step-wgsl
+  (String.append &macro-gi-common-wgsl "
+@group(0) @binding(0) var<storage, read>       macro_in:      array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> macro_out:     array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read>       light_buf:     array<vec4<f32>>;
+@group(0) @binding(3) var<uniform>             u:             Uniforms;
+@group(0) @binding(4) var solid_texture:       texture_3d<f32>;
+@group(0) @binding(5) var gas_texture:         texture_3d<f32>;
+
+fn chunk_in_prev_win(q: vec3<i32>, prev_c: vec4<f32>) -> bool {
+    if (prev_c.w < 0.5) { return false; }
+    let pc = vec3<i32>(i32(round(prev_c.x)), i32(round(prev_c.y)), i32(round(prev_c.z)));
+    return abs(q.x - pc.x) <= 2 && abs(q.y - pc.y) <= 2 && abs(q.z - pc.z) <= 2;
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
+    let m_idx = global_id.x;
+    if (m_idx >= 64000u) { return; }
+
+    let cx = i32(round(u.cam_dir.w));
+    let cy = i32(round(u.cam_right.w));
+    let cz = i32(round(u.cam_up.w));
+    if (m_idx == 0u) {
+        macro_out[64000u] = vec4<f32>(f32(cx), f32(cy), f32(cz), 1.0);
+    }
+
+    let mx = i32(m_idx % 40u);
+    let my = i32((m_idx / 40u) % 40u);
+    let mz = i32(m_idx / 1600u);
+    let ip40 = vec3<i32>(mx, my, mz);
+    let ip_base = ip40 * 4;
+
+    if (is_slot_unstreamed_u(ip_base, u.solid_params, u.win_mask)) {
+        macro_out[m_idx] = vec4<f32>(0.0, 0.0, 0.0, -4.0);
+        return;
+    }
+
+    let prev_c = macro_in[64000u];
+    let wm160 = get_win_min_mgi(u.cam_dir, u.cam_right, u.cam_up);
+    let wm40 = wm160 >> vec3<u32>(2u);
+    let lp40 = (ip40 - wm40 + vec3<i32>(40)) % vec3<i32>(40);
+    let off_c = vec3<i32>(cx - 2, cy - 2, cz - 2);
+    let my_q = off_c + (lp40 >> vec3<u32>(3u));
+
+    // 1. Stratified 2x2x2 Parity-Alternating Pool of 1m light_buf + Exact 3D Solid EDT Openness
+    let p_off = i32(u32(floor(u.time * 60.0)) & 1u);
+    var sum_pos = vec3<f32>(0.0);
+    var peak_pos = vec3<f32>(0.0);
+    var sum_neg = vec3<f32>(0.0);
+    var peak_neg = vec3<f32>(0.0);
+    var max_sdf: f32 = -16.0;
+    var air_taps: f32 = 0.0;
+    var gas_sum: f32 = 0.0;
+
+    for (var dz: i32 = 0; dz < 2; dz = dz + 1) {
+        let vz = ip_base.z + dz * 2 + p_off;
+        for (var dy: i32 = 0; dy < 2; dy = dy + 1) {
+            let vy = ip_base.y + dy * 2 + p_off;
+            for (var dx: i32 = 0; dx < 2; dx = dx + 1) {
+                let vx = ip_base.x + dx * 2 + p_off;
+                let vip = vec3<i32>(vx, vy, vz);
+                let v_idx = u32(vx) + u32(vy) * 160u + u32(vz) * 25600u;
+                let lv = light_buf[v_idx].rgb;
+                let lp_v = max(vec3<f32>(0.0), lv);
+                let ln_v = min(vec3<f32>(0.0), lv);
+                sum_pos = sum_pos + lp_v;
+                peak_pos = max(peak_pos, lp_v);
+                sum_neg = sum_neg + ln_v;
+                peak_neg = min(peak_neg, ln_v);
+
+                let sd = textureLoad(solid_texture, vip, 0).g;
+                max_sdf = max(max_sdf, sd);
+                if (sd > -0.15) {
+                    air_taps = air_taps + 1.0;
+                }
+                let gt = textureLoad(gas_texture, vip, 0);
+                if (gt.r > 0.5 && gt.g > 0.05) {
+                    gas_sum = gas_sum + gt.g;
+                }
+            }
+        }
+    }
+
+    // Solid rock barrier: completely sealed 4x4x4 rock blocks stop macro GI cold!
+    if (max_sdf <= -0.45) {
+        macro_out[m_idx] = vec4<f32>(0.0, 0.0, 0.0, max_sdf);
+        return;
+    }
+
+    let open = clamp((max_sdf + 0.45) * 0.48, 0.0, 1.0) * clamp(air_taps * 0.25 + 0.25, 0.0, 1.0);
+    let smoke_trans = clamp(1.0 - gas_sum * 0.035, 0.65, 1.0);
+
+    let seed_pos = mix(sum_pos * 0.125, peak_pos, 0.52) * 0.62;
+    let seed_neg = mix(sum_neg * 0.125, peak_neg, 0.52) * 0.62;
+
+    var next_pos = seed_pos;
+    var next_neg = seed_neg;
+
+    if (chunk_in_prev_win(my_q, prev_c)) {
+        let self_prev = macro_in[m_idx].rgb;
+        next_pos = max(next_pos, max(vec3<f32>(0.0), self_prev * 0.90 - vec3<f32>(0.003)));
+        next_neg = min(next_neg, min(vec3<f32>(0.0), self_prev * 0.90 + vec3<f32>(0.003)));
+    }
+
+    // 2. 6-Face 4m Neighbor Flood (* 0.918 - 0.0035 -> ~72m cavern reach!)
+    let dirs6 = array<vec3<i32>, 6>(
+        vec3<i32>(1, 0, 0), vec3<i32>(-1, 0, 0),
+        vec3<i32>(0, 1, 0), vec3<i32>(0, -1, 0),
+        vec3<i32>(0, 0, 1), vec3<i32>(0, 0, -1)
+    );
+    for (var i: u32 = 0u; i < 6u; i = i + 1u) {
+        let nd = dirs6[i];
+        let nlp = lp40 + nd;
+        if (any(nlp < vec3<i32>(0)) || any(nlp >= vec3<i32>(40))) { continue; }
+        let nq = off_c + (nlp >> vec3<u32>(3u));
+        if (!chunk_in_prev_win(nq, prev_c)) { continue; }
+        let nip40 = (ip40 + nd + vec3<i32>(40)) % vec3<i32>(40);
+        if (is_slot_unstreamed_u(nip40 * 4, u.solid_params, u.win_mask)) { continue; }
+        let n_idx = u32(nip40.x) + u32(nip40.y) * 40u + u32(nip40.z) * 1600u;
+        let nv = macro_in[n_idx];
+        if (nv.w <= -0.45) { continue; }
+        let n_open = clamp((nv.w + 0.45) * 0.55, 0.0, 1.0);
+        let atten = 0.918 * open * n_open * smoke_trans;
+        next_pos = max(next_pos, max(vec3<f32>(0.0), nv.rgb * atten - vec3<f32>(0.0035)));
+        next_neg = min(next_neg, min(vec3<f32>(0.0), nv.rgb * atten + vec3<f32>(0.0035)));
+    }
+
+    // 3. 2 Rotating Body-Diagonal 4m Neighbors (eliminates octahedral boxiness in big caverns!)
+    if (max_sdf > 1.2) {
+        let diag_axes = array<vec3<i32>, 4>(
+            vec3<i32>(1, 1, 1),
+            vec3<i32>(1, 1, -1),
+            vec3<i32>(1, -1, 1),
+            vec3<i32>(-1, 1, 1)
+        );
+        let d_ax = diag_axes[(u32(floor(u.time * 60.0)) + 1u) & 3u];
+        for (var ds: i32 = -1; ds <= 1; ds = ds + 2) {
+            let dd = d_ax * ds;
+            let nlp = lp40 + dd;
+            if (any(nlp < vec3<i32>(0)) || any(nlp >= vec3<i32>(40))) { continue; }
+            let nq = off_c + (nlp >> vec3<u32>(3u));
+            if (!chunk_in_prev_win(nq, prev_c)) { continue; }
+            let nip40 = (ip40 + dd + vec3<i32>(40)) % vec3<i32>(40);
+            if (is_slot_unstreamed_u(nip40 * 4, u.solid_params, u.win_mask)) { continue; }
+            let n_idx = u32(nip40.x) + u32(nip40.y) * 40u + u32(nip40.z) * 1600u;
+            let nv = macro_in[n_idx];
+            if (nv.w <= 0.25) { continue; }
+            let atten_d = 0.858 * open * smoke_trans;
+            next_pos = max(next_pos, max(vec3<f32>(0.0), nv.rgb * atten_d - vec3<f32>(0.006)));
+            next_neg = min(next_neg, min(vec3<f32>(0.0), nv.rgb * atten_d + vec3<f32>(0.006)));
+        }
+    }
+
+    let out_rgb = clamp(next_pos + next_neg, vec3<f32>(-8.0), vec3<f32>(16.0));
+    macro_out[m_idx] = vec4<f32>(out_rgb, max_sdf);
+}
+"))
+
+;; Pass MGI-2: Full-Res 160^3 Bilateral Near + Macro GI Composite & rgba16f Pack
+;; Deep solid rock (>1.15m interior) early-exits immediately with 0 macro fetches!
+;; Dispatch: 64,000 workgroups (@workgroup_size(64) = 4,096,000 voxels, 100% X-coalesced!)
+(def pack-light-macro-wgsl
+  (String.append &macro-gi-common-wgsl "
+@group(0) @binding(0) var<storage, read>       light_buf:      array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read>       macro_gi:       array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> light_half_out: array<vec2<u32>>;
+@group(0) @binding(3) var<uniform>             u:              Uniforms;
+@group(0) @binding(4) var solid_texture:       texture_3d<f32>;
+
+@compute @workgroup_size(64)
+fn main(
+    @builtin(workgroup_id)        wg_id:    vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>
+) {
+    if (wg_id.x >= 64000u) { return; }
+    let bx = wg_id.x % 40u;
+    let by = (wg_id.x / 40u) % 40u;
+    let bz = wg_id.x / 1600u;
+    let ip = vec3<i32>(
+        i32(bx * 4u + (local_id.x & 3u)),
+        i32(by * 4u + ((local_id.x >> 2u) & 3u)),
+        i32(bz * 4u + (local_id.x >> 4u))
+    );
+    let idx = u32(ip.x) + u32(ip.y) * 160u + u32(ip.z) * 25600u;
+
+    if (is_slot_unstreamed_u(ip, u.solid_params, u.win_mask)) {
+        light_half_out[idx] = vec2<u32>(0u, 0u);
+        return;
+    }
+
+    let near_v = light_buf[idx];
+    let sol_sdf = textureLoad(solid_texture, ip, 0).g;
+    let near_peak = max(abs(near_v.r), max(abs(near_v.g), abs(near_v.b)));
+
+    // Fast early-exit inside deep non-luminescent cave rock (~60% of volume -> 0 macro taps!)
+    if (sol_sdf <= -1.15 && near_peak < 0.01) {
+        let p2 = pack2x16float(vec2<f32>(0.0, near_v.w));
+        light_half_out[idx] = vec2<u32>(0u, p2);
+        return;
+    }
+
+    let wm160 = get_win_min_mgi(u.cam_dir, u.cam_right, u.cam_up);
+    let wm40 = wm160 >> vec3<u32>(2u);
+    let lp160 = (ip - wm160 + vec3<i32>(160)) % vec3<i32>(160);
+    let mf = clamp((vec3<f32>(lp160) + vec3<f32>(0.5)) * 0.25 - vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(39.0));
+    let m0 = min(vec3<i32>(floor(mf)), vec3<i32>(38));
+    let f = clamp(mf - vec3<f32>(m0), vec3<f32>(0.0), vec3<f32>(1.0));
+
+    var mac_sum = vec3<f32>(0.0);
+    var w_sum: f32 = 0.0;
+    for (var cz: i32 = 0; cz < 2; cz = cz + 1) {
+        let wz = select(1.0 - f.z, f.z, cz == 1);
+        let mz = (wm40.z + m0.z + cz) % 40;
+        for (var cy: i32 = 0; cy < 2; cy = cy + 1) {
+            let wy = select(1.0 - f.y, f.y, cy == 1);
+            let my = (wm40.y + m0.y + cy) % 40;
+            for (var cx: i32 = 0; cx < 2; cx = cx + 1) {
+                let wx = select(1.0 - f.x, f.x, cx == 1);
+                let mx = (wm40.x + m0.x + cx) % 40;
+                let mc = macro_gi[u32(mx) + u32(my) * 40u + u32(mz) * 1600u];
+                let w_sdf = smoothstep(-0.65, 0.45, mc.w);
+                let wt = wx * wy * wz * (0.002 + w_sdf);
+                mac_sum = mac_sum + mc.rgb * wt;
+                w_sum = w_sum + wt;
+            }
+        }
+    }
+
+    let mac_rgb = select(vec3<f32>(0.0), mac_sum / w_sum, w_sum > 0.015);
+    let wall_gate = smoothstep(-0.42, 0.95, sol_sdf);
+    let mac_pos = max(vec3<f32>(0.0), mac_rgb) * wall_gate;
+    let mac_neg = min(vec3<f32>(0.0), mac_rgb) * wall_gate;
+
+    let near_pos = max(vec3<f32>(0.0), near_v.rgb);
+    let near_neg = min(vec3<f32>(0.0), near_v.rgb);
+    let out_pos = max(near_pos, mac_pos) + min(near_pos, mac_pos) * 0.22;
+    let out_neg = min(near_neg, mac_neg);
+    let out_rgb = clamp(out_pos + out_neg, vec3<f32>(-8.0), vec3<f32>(16.0));
+
+    let p1 = pack2x16float(out_rgb.xy);
+    let p2 = pack2x16float(vec2<f32>(out_rgb.z, near_v.w));
+    light_half_out[idx] = vec2<u32>(p1, p2);
+}
+"))

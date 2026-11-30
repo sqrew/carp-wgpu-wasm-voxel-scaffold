@@ -1,0 +1,1159 @@
+;; =============================================================================
+;; shaders/sim/field.carp — Temperature, Pressure, Charge & Near-GI Field Solver
+;; =============================================================================
+
+(def field-sim-wgsl
+  (String.append &wgsl-tag-constants "
+@group(0) @binding(0) var<storage, read>       field_in: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> field_out: array<vec4<f32>>;
+@group(0) @binding(2) var<uniform>             u: Uniforms;
+@group(0) @binding(3) var<storage, read_write> solid_buffer: array<vec4<f32>>; // read/write so we can break things!
+@group(0) @binding(4) var<storage, read>       registry_data: array<u32>;
+@group(0) @binding(5) var solid_texture:       texture_3d<f32>;
+@group(0) @binding(6) var liquid_texture:      texture_3d<f32>;
+@group(0) @binding(7) var gas_texture:         texture_3d<f32>;
+@group(0) @binding(8) var<storage, read_write> light_buffer: array<vec4<f32>>; // buffer backed light!
+@group(0) @binding(9) var vel_texture:         texture_3d<f32>;
+@group(0) @binding(10) var media_texture:      texture_3d<f32>;
+@group(0) @binding(11) var<storage, read>      macro_gi: array<vec4<f32>>;
+
+fn positive_mod(n: i32, m: i32) -> i32 {
+    let r = n % m;
+    if (r < 0) {
+        return r + m;
+    }
+    return r;
+}
+
+fn get_win_min() -> vec3<i32> {
+    let cx = i32(round(u.cam_dir.w)) - 2;
+    let cy = i32(round(u.cam_right.w)) - 2;
+    let cz = i32(round(u.cam_up.w)) - 2;
+    return vec3<i32>(
+        positive_mod(cx, 5) * 32,
+        positive_mod(cy, 5) * 32,
+        positive_mod(cz, 5) * 32
+    );
+}
+
+fn step_in_window(base_ip: vec3<i32>, delta: vec3<i32>, win_min: vec3<i32>) -> bool {
+    let lp = (base_ip - win_min + vec3<i32>(160)) % 160;
+    let nlp = lp + delta;
+    if (nlp.x < 0 || nlp.x >= 160 || nlp.y < 0 || nlp.y >= 160 || nlp.z < 0 || nlp.z >= 160) {
+        return false;
+    }
+    let nip = (base_ip + delta + vec3<i32>(160)) % 160;
+    return !is_slot_unstreamed_u(nip, u.solid_params, u.win_mask);
+}
+
+fn get_solid(p: vec3<i32>) -> vec4<f32> {
+    let wrapped = (p + vec3<i32>(160)) % 160;
+    let s_idx = u32(wrapped.x) + u32(wrapped.y) * 160u + u32(wrapped.z) * 25600u;
+    return solid_buffer[s_idx];
+}
+
+// Basic utility to parse material tags
+fn get_tags(id: f32) -> u32 {
+    if (id < 0.5) { return 0u; }
+    let mat_id = clamp(u32(round(id)), 0u, 255u);
+    let idx = (256u + mat_id) * 8u;
+    return registry_data[idx + 7u];
+}
+
+fn get_world_pos(ip: vec3<i32>, _cam_pos: vec3<f32>) -> vec3<f32> {
+    let cx = i32(round(u.cam_dir.w));
+    let cy = i32(round(u.cam_right.w));
+    let cz = i32(round(u.cam_up.w));
+    let offset_cx = cx - 2;
+    let offset_cy = cy - 2;
+    let offset_cz = cz - 2;
+    let slot_x = ip.x / 32;
+    let slot_y = ip.y / 32;
+    let slot_z = ip.z / 32;
+    let lx = ip.x % 32;
+    let ly = ip.y % 32;
+    let lz = ip.z % 32;
+    let qx = offset_cx + positive_mod(slot_x - positive_mod(offset_cx, 5), 5);
+    let qy = offset_cy + positive_mod(slot_y - positive_mod(offset_cy, 5), 5);
+    let qz = offset_cz + positive_mod(slot_z - positive_mod(offset_cz, 5), 5);
+    return vec3<f32>(f32(qx * 32 + lx), f32(qy * 32 + ly), f32(qz * 32 + lz));
+}
+
+// IEEE-754 exact mantissa pair packing (2 x 12-bit [0..1] in finite f32)
+fn pack_pair(a: f32, b: f32) -> f32 {
+    let qa = floor(clamp(a, 0.0, 1.0) * 4095.0 + 0.5);
+    let qb = clamp(b, 0.0, 1.0) * 0.9992;
+    return qa + qb;
+}
+
+fn unpack_pair(p: f32) -> vec2<f32> {
+    let cp = max(0.0, p);
+    let qa = floor(cp);
+    let qb = (cp - qa) / 0.9992;
+    return vec2<f32>(clamp(qa / 4095.0, 0.0, 1.0), clamp(qb, 0.0, 1.0));
+}
+
+// IEEE-754 exact mantissa quartet packing (4 x 6-bit [0..1] in finite f32)
+fn pack_quartet(v: vec4<f32>) -> f32 {
+    let q = floor(clamp(v, vec4<f32>(0.0), vec4<f32>(1.0)) * 63.0 + vec4<f32>(0.5));
+    return q.x + q.y * 64.0 + q.z * 4096.0 + q.w * 262144.0;
+}
+
+fn unpack_quartet(p: f32) -> vec4<f32> {
+    let cp = max(0.0, floor(p + 0.5));
+    let qx = cp % 64.0;
+    let qy = floor(cp / 64.0) % 64.0;
+    let qz = floor(cp / 4096.0) % 64.0;
+    let qw = floor(cp / 262144.0) % 64.0;
+    return clamp(vec4<f32>(qx, qy, qz, qw) / 63.0, vec4<f32>(0.0), vec4<f32>(1.0));
+}
+
+fn unpack_air_tp(f: vec4<f32>) -> vec2<f32> {
+    if (f.w > -0.5) { return vec2<f32>(0.20, 0.0); }
+    return unpack_pair(f.x);
+}
+
+fn unpack_air_vm(f: vec4<f32>) -> vec2<f32> {
+    if (f.w > -0.5) { return vec2<f32>(0.0, 0.0); }
+    return unpack_pair(f.y);
+}
+
+fn unpack_air_tg(f: vec4<f32>) -> vec2<f32> {
+    if (f.w > -0.5) { return vec2<f32>(0.50, 0.50); }
+    return unpack_pair(f.z);
+}
+
+fn unpack_air_rec(f: vec4<f32>) -> vec4<f32> {
+    if (f.w > -0.5) { return vec4<f32>(0.0); }
+    return unpack_quartet(-f.w - 1.0);
+}
+
+@compute @workgroup_size(64)
+fn main(
+    @builtin(workgroup_id)        wg_id:    vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>
+) {
+    if (wg_id.x >= 64000u) { return; }
+    let ip = brick4_ip(wg_id.x, local_id.x);
+    let idx = u32(ip.x) + u32(ip.y) * 160u + u32(ip.z) * 25600u;
+
+    if (is_slot_unstreamed_u(ip, u.solid_params, u.win_mask)) {
+        field_out[idx] = vec4<f32>(0.0);
+        light_buffer[idx] = vec4<f32>(0.0);
+        return;
+    }
+    let win_min = get_win_min();
+    let lp = (ip - win_min + vec3<i32>(160)) % 160;
+    let world_p = get_world_pos(ip, u.cam_pos.xyz) + vec3<f32>(0.5);
+
+    let sol = solid_buffer[idx];
+    // Dummy use of all bindings to prevent WebGPU from optimizing them out of the pipeline layout!
+    let dummy_val = u.time + textureLoad(solid_texture, vec3<i32>(0), 0).x + textureLoad(liquid_texture, vec3<i32>(0), 0).x + textureLoad(gas_texture, vec3<i32>(0), 0).x + textureLoad(vel_texture, vec3<i32>(0), 0).x + textureLoad(media_texture, vec3<i32>(0), 0).x + macro_gi[0].x + vec4<f32>(bitcast<f32>(registry_data[0])).x;
+    if (dummy_val < -99999.0) { return; }
+
+    let raw_sol = textureLoad(solid_texture, ip, 0);
+    let raw_vel = textureLoad(vel_texture, ip, 0);
+    let self_f = field_in[idx];
+
+    // Wave64-Coherent Deep Buried Rock Stagger Exit (7/8 of 4x4x4 bricks skip all 14 Z-strided GDDR5 reads when >2.8m inside inert rock!)
+    let tick_f = u32(select(floor(u.time * 60.0), u.pad2, u.pad2 > 0.5));
+    if (((wg_id.x + tick_f) & 7u) != 0u && sol.y <= 0.0 && sol.x > 0.5 && raw_sol.g <= -2.8 && abs(raw_sol.b) < 0.01 && raw_vel.w < 4.0 && self_f.w > 0.5) {
+        let sid_f = clamp(u32(round(sol.x)), 0u, 255u);
+        let tags_f = registry_data[sid_f * 8u + 7u];
+        if ((tags_f & TAG_LUMINESCENT) == 0u && sid_f != 5u && sid_f != 7u && sid_f != 12u && sid_f != 16u && !is_bh_within_u(world_p, u.bh_pos, 30.5, 14.0)) {
+            return;
+        }
+    }
+
+    let raw_liq = textureLoad(liquid_texture, ip, 0);
+    let raw_gas = textureLoad(gas_texture, ip, 0);
+    let liq_id_u = clamp(u32(round(abs(raw_liq.r))), 0u, 255u);
+    let gas_id_u = clamp(u32(round(abs(raw_gas.r))), 0u, 255u);
+
+    // 6-neighbor stencil offsets
+    let dirs6 = array<vec3<i32>, 6>(
+        vec3<i32>(-1, 0, 0), vec3<i32>(1, 0, 0),
+        vec3<i32>(0, -1, 0), vec3<i32>(0, 1, 0),
+        vec3<i32>(0, 0, -1), vec3<i32>(0, 0, 1)
+    );
+
+    // Track normalized structural stress [0..1] for packing into light_buffer.a
+    var solid_stress: f32 = 0.0;
+    var air_voltage: f32 = 0.0;
+    var emit_darklight: bool = false;
+    var law_flare: f32 = 0.0;
+
+    if (sol.y <= 0.0 && sol.x <= 0.0) {
+        // Falling Sand or empty interior voxel: keep field_out zeroed so it never leaks into Air or Solid passes!
+        if (any(abs(self_f) > vec4<f32>(0.0001))) {
+            field_out[idx] = vec4<f32>(0.0);
+        }
+        if (sol.x < -0.5) {
+            solid_stress = 0.78;
+        }
+    } else if (sol.y > 0.0) {
+        // =====================================================================
+        // AIR VOXEL: Master Ambient Field Architecture in field_out[idx]
+        //   .x = pack_pair(Temperature T, Pressure P)
+        //   .y = pack_pair(Voltage V, Magnetic Potential M)
+        //   .z = pack_pair(Chrono tau, Gravity G)
+        //   .w = -(1.0 + pack_quartet(Prey/Blood, Siren Stank, Fear/Apex, Neuro-Spore)) [strictly <= -1.0!]
+        // Plus Refractive Index Offset Delta_n in solid_buffer[idx].z!
+        // =====================================================================
+        var air_done = false;
+        let self_at_rest = abs(self_f.x - 819.0) < 1.5 && self_f.y < 0.02 && abs(self_f.z - 2048.5) < 1.5 && self_f.w > -1.5 && self_f.w <= -0.5;
+        if (self_at_rest && raw_sol.g > 1.8 && raw_liq.g <= 0.01 && raw_gas.g <= 0.02 && abs(raw_vel.w) < 0.10 && u.match_info.x < 0.5 && !is_bh_within_u(world_p, u.bh_pos, 20.5, 9.5)) {
+            let media_d = textureLoad(media_texture, (lp * 2) / 5, 0);
+            if (media_d.b > 0.05 && media_d.g > 0.05 && distance(world_p, u.cam_pos.xyz) >= 2.3) {
+                var mancer_near = false;
+                for (var mk: u32 = 0u; mk < 4u; mk = mk + 1u) {
+                    let mp = u.mancer_pos[mk];
+                    if (mp.w > 0.05 && distance(world_p, mp.xyz) < max(5.5, abs(u.mancer_mat[mk].z) + 2.2)) {
+                        mancer_near = true;
+                        break;
+                    }
+                }
+                if (!mancer_near) {
+                    var nbrs_at_rest = true;
+                    for (var i = 0u; i < 6u; i++) {
+                        let nd = dirs6[i];
+                        if (!step_in_window(ip, nd, win_min)) { continue; }
+                        let nip = (ip + nd + vec3<i32>(160)) % 160;
+                        let nf = field_in[u32(nip.x) + u32(nip.y) * 160u + u32(nip.z) * 25600u];
+                        if (!(abs(nf.x - 819.0) < 1.5 && nf.y < 0.02 && abs(nf.z - 2048.5) < 1.5 && nf.w > -1.5 && nf.w <= -0.5)) {
+                            nbrs_at_rest = false;
+                            break;
+                        }
+                    }
+                    if (nbrs_at_rest) {
+                        let rest_f = vec4<f32>(819.0, 0.0, 2048.4996, -1.0);
+                        if (any(abs(rest_f - self_f) > vec4<f32>(0.01))) {
+                            field_out[idx] = rest_f;
+                        }
+                        if (abs(sol.z) > 0.0005) {
+                            solid_buffer[idx] = vec4<f32>(sol.x, sol.y, 0.0, sol.w);
+                        }
+                        air_done = true;
+                    }
+                }
+            }
+        }
+
+        if (!air_done) {
+            let self_tp = unpack_air_tp(self_f);
+            let self_vm = unpack_air_vm(self_f);
+            let self_tg = unpack_air_tg(self_f);
+            let self_rec = unpack_air_rec(self_f);
+
+            var sum_T: f32 = 0.0;
+            var t_cnt: f32 = 0.0;
+            var updraft_T: f32 = 0.20;
+            var sum_P: f32 = 0.0;
+            var max_V: f32 = self_vm.x * 0.72;
+            var sum_M: f32 = 0.0;
+            var sum_tau: f32 = 0.0;
+            var sum_G: f32 = 0.0;
+            var air_cnt: f32 = 0.0;
+            var rec_acc = self_rec * 0.36;
+            var rec_w: f32 = 0.36;
+            let wind_est = vec3<f32>(0.0, (self_tp.x - 0.20) * 0.65, 0.0) + raw_vel.xyz * 0.85;
+
+            // Single fused pass over 6 neighbors: gather T, P, V, M, tau, G AND upwind Biochemical Receptors (.w)!
+            for (var i = 0u; i < 6u; i++) {
+                let nd = dirs6[i];
+                if (!step_in_window(ip, nd, win_min)) { continue; }
+                let nip = (ip + nd + vec3<i32>(160)) % 160;
+                let n_idx = u32(nip.x) + u32(nip.y) * 160u + u32(nip.z) * 25600u;
+                let n_sol_tex = textureLoad(solid_texture, nip, 0);
+                if (n_sol_tex.g > 0.0) {
+                    let nf = field_in[n_idx];
+                    let ntp = unpack_air_tp(nf);
+                    let nvm = unpack_air_vm(nf);
+                    let ntg = unpack_air_tg(nf);
+                    let tw = select(1.0, 2.5, i == 2u && ntp.x > 0.23);
+                    sum_T += ntp.x * tw;
+                    t_cnt += tw;
+                    sum_P += ntp.y;
+                    max_V = max(max_V, nvm.x * 0.80);
+                    sum_M += nvm.y;
+                    sum_tau += ntg.x;
+                    sum_G += ntg.y;
+                    air_cnt += 1.0;
+                    if (i == 2u) {
+                        updraft_T = max(updraft_T, (ntp.x - 0.20) * 0.84 + 0.20);
+                        let nl_below = textureLoad(liquid_texture, nip, 0);
+                        if (nl_below.g > 0.01) {
+                            let nlid = round(abs(nl_below.r));
+                            if (nlid == 2.0 || nlid == 7.0) {
+                                updraft_T = max(updraft_T, 0.95);
+                            }
+                        }
+                    }
+                    if (nf.w <= -0.5) {
+                        let align = clamp(1.0 - dot(vec3<f32>(nd), wind_est) * 1.25, 0.20, 2.0);
+                        let w_i = 0.11 * align;
+                        if (nf.w < -1.5) {
+                            rec_acc += unpack_air_rec(nf) * w_i;
+                        }
+                        rec_w += w_i;
+                    }
+                } else if (n_sol_tex.r > 0.5) {
+                    // Solid neighbor boundary condition (read from immutable solid_texture!)
+                    let ns_id = u32(round(abs(n_sol_tex.r)));
+                    if (ns_id == 8u) {
+                        sum_T += 0.06;
+                        t_cnt += 1.0;
+                    } else if (n_sol_tex.b >= 2.5) {
+                        let ns_stain = u32(round(n_sol_tex.b)) - 2u;
+                        if (ns_stain == 5u) { rec_acc.x = max(rec_acc.x, 0.42); }
+                        if (ns_stain == 6u) { rec_acc.y = max(rec_acc.y, 0.48); }
+                    } else if (n_sol_tex.b > 0.02 && n_sol_tex.b < 1.5) {
+                        sum_T += clamp(0.20 + n_sol_tex.b, 0.20, 1.0);
+                        t_cnt += 1.0;
+                    } else if (n_sol_tex.b < -0.05) {
+                        max_V = max(max_V, clamp(-n_sol_tex.b * 0.88, 0.0, 1.0));
+                        if (ns_id == 5u) { sum_M += clamp(-n_sol_tex.b * 0.80, 0.0, 1.0); }
+                    }
+                    if (ns_id == 15u) {
+                        sum_tau += 0.35;
+                        sum_G += 0.35;
+                    }
+                }
+            }
+
+            let avg_T = select(self_tp.x, sum_T / t_cnt, t_cnt > 0.5);
+            var next_T = max(updraft_T, mix(mix(self_tp.x, avg_T, 0.45), 0.20, 0.14));
+            let mech_p = select(raw_vel.w, 0.0, raw_vel.w >= 4.2);
+            let conf_air = clamp((5.2 - air_cnt) * 0.45, 0.0, 1.0);
+            let adiab_dT = max(0.0, mech_p - 0.42) * (0.15 + 0.20 * conf_air) - max(0.0, -mech_p - 0.22) * 0.18;
+            next_T = clamp(next_T + adiab_dT, 0.02, 1.0);
+
+            let at_win_edge = lp.x <= 2 || lp.x >= 157 || lp.y <= 2 || lp.y >= 157 || lp.z <= 2 || lp.z >= 157;
+            let diff_P = clamp(self_tp.y + 0.145 * (sum_P - air_cnt * self_tp.y), 0.0, 1.0);
+            let sky_vent = select(1.0, 0.82, world_p.y > 38.0 && air_cnt >= 5.5);
+            let p_retain = select(mix(0.992, 0.925, clamp((air_cnt - 3.5) * 0.40, 0.0, 1.0)) * sky_vent, 0.45, at_win_edge);
+            let eff_mol = max(min(raw_gas.g, 1.25), 0.48 * conf_air);
+            let p_eos = clamp(
+                max(0.0, raw_gas.g - 1.00) * 0.88 +
+                eff_mol * max(0.0, next_T - 0.24) * 0.92 +
+                max(0.0, raw_liq.g - 1.02) * 1.35,
+                0.0, 0.94
+            );
+            var next_P = max(diff_P * p_retain, max(p_eos, clamp(raw_vel.w * 0.42, 0.0, 0.92)));
+            var next_V = max_V;
+            var next_M = mix(self_vm.y, sum_M / max(air_cnt, 1.0), 0.45) * 0.84;
+            var next_tau = mix(mix(self_tg.x, select(0.50, sum_tau / air_cnt, air_cnt > 0.5), 0.35), 0.50, 0.10);
+            var next_G = mix(mix(self_tg.y, select(0.50, sum_G / air_cnt, air_cnt > 0.5), 0.35), 0.50, 0.10);
+            var next_rec = (rec_acc / max(rec_w, 0.01)) * 0.95;
+
+            // Local Material & Fluid Field Injections (even thin Lava/Fire films > 0.01!)
+            if (liq_id_u > 0u && raw_liq.g > 0.01) {
+                if (liq_id_u == 2u) { next_T = max(next_T, 0.96); } // Lava
+                if (liq_id_u == 7u) { next_T = max(next_T, 0.90); } // Liquid Fire
+                if (liq_id_u == 15u) { next_T = min(next_T, 0.02); } // Liquid Nitrogen cryo-chilling
+                if (liq_id_u == 5u) { next_rec.x = max(next_rec.x, 0.95); } // Blood -> Prey/Blood Receptor (R)
+                if (liq_id_u == 6u) { next_rec.y = max(next_rec.y, 0.98); } // Ambrosia -> Siren Receptor (G)
+                if (raw_liq.b > 0.05) {
+                    next_V = max(next_V, raw_liq.b * 0.90);
+                    next_M = max(next_M, raw_liq.b * 0.60);
+                }
+            }
+            if (gas_id_u > 0u && raw_gas.g > 0.02) {
+                if (gas_id_u == 1u) { // Steam
+                    next_T = max(next_T, 0.45);
+                    next_P = max(next_P, clamp(raw_gas.g * 0.28, 0.0, 0.55));
+                }
+                if (gas_id_u == 3u) { // Fire
+                    let is_hc_pool = liq_id_u == 4u || (liq_id_u >= 9u && liq_id_u <= 11u) || liq_id_u == 14u;
+                    next_T = max(next_T, select(0.92, 0.98, is_hc_pool));
+                    next_P = max(next_P, select(0.22, 0.52, is_hc_pool));
+                    next_rec.z = max(next_rec.z, 0.65);
+                }
+                if (gas_id_u == 4u) { // Smoke
+                    next_T = max(next_T, 0.48);
+                    next_P = max(next_P, 0.14);
+                }
+                if (gas_id_u == 8u || gas_id_u == 2u || gas_id_u == 11u || gas_id_u == 12u) {
+                    next_rec.w = max(next_rec.w, clamp(raw_gas.g * 1.15, 0.0, 1.0));
+                }
+                if (gas_id_u == 7u) {
+                    next_rec.z = max(next_rec.z, 0.55);
+                }
+            }
+
+            if (u.match_info.x > 0.5) {
+                for (var mi = 0u; mi < 8u; mi++) {
+                    let m = u.matches[mi];
+                    if (m.w > 0.01) {
+                        let md = world_p - m.xyz;
+                        if (md.y >= -0.4 && md.y <= 2.4) {
+                            let r_horiz = length(md.xz);
+                            if (r_horiz < 1.15) {
+                                let h_fall = (1.0 - r_horiz / 1.15) * clamp(1.0 - max(0.0, md.y) / 2.4, 0.25, 1.0);
+                                next_T = max(next_T, 0.42 + 0.50 * h_fall);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let d_player = distance(world_p, u.cam_pos.xyz);
+            if (d_player < 2.2) {
+                next_rec.x = max(next_rec.x, 0.72);
+            }
+
+            if (raw_vel.w >= 4.2) {
+                next_T = 1.0;
+                next_P = 1.0;
+                law_flare = max(law_flare, 1.35);
+            }
+            if (abs(u.bh_pos[0].w) > 0.02) {
+                for (var bka: u32 = 0u; bka < 4u; bka = bka + 1u) {
+                    let bpa = u.bh_pos[bka];
+                    let rsa = abs(bpa.w);
+                    if (rsa > 0.02 && u.bh_col[bka].w < -5.0) {
+                        let dsa = distance(world_p, bpa.xyz);
+                        let r_rad = rsa * 20.0 + 8.5;
+                        if (dsa < r_rad) {
+                            let fa = clamp(1.0 - dsa / r_rad, 0.0, 1.0);
+                            next_T = max(next_T, 0.24 + 0.75 * fa * fa);
+                            next_P = max(next_P, 0.92 * fa);
+                        }
+                    }
+                }
+            }
+
+            var cloak_dn: f32 = 0.0;
+            for (var mk: u32 = 0u; mk < 4u; mk = mk + 1u) {
+                let mp = u.mancer_pos[mk];
+                if (mp.w > 0.05) {
+                    let dm = distance(world_p, mp.xyz);
+                    let mm = u.mancer_mat[mk];
+                    let mmat = round(mm.x);
+                    if (dm < 3.2) {
+                        next_rec.z = max(next_rec.z, clamp(1.0 - dm / 3.2, 0.0, 0.90));
+                    }
+                    if (mmat < 768.5) {
+                        if (dm < 3.2) {
+                            if (mmat == 258.0 || mmat == 263.0 || mmat == 515.0) {
+                                next_T = max(next_T, 0.42 + 0.52 * clamp(1.0 - dm / 2.8, 0.0, 1.0));
+                            }
+                            if (mmat == 9.0 || mmat == 14.0 || mmat == 15.0 || mmat == 16.0) {
+                                let core = -0.045 * exp(-(dm * dm) / 0.85);
+                                let ring = 0.032 * exp(-((dm - 1.55) * (dm - 1.55)) / 0.30);
+                                cloak_dn += core + ring;
+                            }
+                            if (mmat == 16.0 && dm < 2.6) {
+                                emit_darklight = true;
+                            }
+                        }
+                    } else {
+                        let m_id = i32(mmat);
+                        var law0: i32 = -1;
+                        var law1: i32 = -1;
+                        if (m_id >= 769 && m_id <= 774) {
+                            law0 = m_id - 769;
+                        } else if (m_id >= 780 && m_id <= 815) {
+                            let pair = m_id - 780;
+                            law0 = pair / 6;
+                            law1 = pair % 6;
+                        }
+                        let w_r = abs(mm.z);
+                        let fall_p = clamp(1.0 - dm / 3.8, 0.0, 1.0);
+                        let shell_d = abs(dm - w_r);
+                        let fall_w = select(0.0, clamp(1.0 - shell_d / 1.95, 0.0, 1.0), w_r > 0.15 && shell_d < 1.95);
+                        let s_law = max(fall_p, fall_w);
+                        let dome_r = max(5.2, w_r + 1.4);
+                        let s_dome = select(0.0, clamp(1.2 - dm / dome_r, 0.45, 1.0), dm < dome_r);
+                        let pol = select(mm.w, sign(mm.z), fall_w > fall_p && w_r > 0.15);
+
+                        for (var li: i32 = 0; li < 2; li = li + 1) {
+                            let lw = select(law0, law1, li == 1);
+                            if (lw < 0) { continue; }
+                            if (lw == 0 && s_law > 0.01) {
+                                if (pol >= 0.0) { next_T = max(next_T, mix(next_T, 0.96, s_law)); }
+                                else { next_T = min(next_T, mix(next_T, 0.02, s_law)); }
+                            } else if (lw == 1 && s_law > 0.01) {
+                                if (pol >= 0.0) { next_P = max(next_P, 0.96 * s_law); }
+                                else { next_P = next_P * (1.0 - s_law); }
+                                cloak_dn += pol * 0.052 * s_law;
+                            } else if (lw == 2 && s_dome > 0.01) {
+                                if (pol >= 0.0) { next_G = max(next_G, mix(0.50, 0.96, s_dome)); }
+                                else { next_G = min(next_G, mix(0.50, 0.04, s_dome)); }
+                                cloak_dn += pol * 0.042 * max(s_law, s_dome * 0.5);
+                            } else if (lw == 3 && s_dome > 0.01) {
+                                if (pol >= 0.0) { next_tau = max(next_tau, mix(0.50, 0.96, s_dome)); }
+                                else { next_tau = min(next_tau, mix(0.50, 0.03, s_dome)); }
+                                cloak_dn -= 0.038 * max(s_law, s_dome * 0.5);
+                            } else if (lw == 4 && s_law > 0.01) {
+                                if (pol >= 0.0) { law_flare = max(law_flare, s_law); }
+                                else if (s_law > 0.22) { emit_darklight = true; }
+                            } else if (lw == 5 && s_law > 0.01) {
+                                if (pol >= 0.0) {
+                                    next_V = max(next_V, 0.95 * s_law);
+                                    next_M = max(next_M, 0.92 * s_law);
+                                } else {
+                                    next_V = max(next_V, 0.55 * s_law);
+                                    next_M = min(next_M, 0.05);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (next_T > 0.52) {
+                next_rec *= 0.22;
+            }
+
+            air_voltage = next_V;
+            let out_f_air = vec4<f32>(
+                pack_pair(next_T, next_P),
+                pack_pair(next_V, next_M),
+                pack_pair(next_tau, next_G),
+                -(1.0 + pack_quartet(next_rec))
+            );
+            if (any(abs(out_f_air - self_f) > vec4<f32>(0.01))) {
+                field_out[idx] = out_f_air;
+            }
+
+            let t_excess = max(0.0, next_T - 0.62);
+            let p_excess = max(0.0, next_P - 0.58);
+            let plume_wave = 1.0 + 0.55 * sin(u.time * 10.5 - world_p.y * 2.8 + sin(world_p.x * 2.2 + world_p.z * 2.0 + u.time * 4.2) * 1.5);
+            let thermal_dn = -0.055 * t_excess * plume_wave;
+            let shock_dn = 0.045 * p_excess;
+            let mach_dn = clamp(raw_vel.w * 0.024, -0.040, 0.045);
+            var target_dn = clamp(thermal_dn + shock_dn + mach_dn + cloak_dn, -0.055, 0.055);
+            if (abs(target_dn) < 0.0025) { target_dn = 0.0; }
+            let prev_dn = select(0.0, raw_sol.b, raw_sol.g > 0.0 && abs(raw_sol.b) < 0.065);
+            let smooth_dn = mix(prev_dn, target_dn, 0.32);
+            let final_dn = select(smooth_dn, 0.0, abs(smooth_dn) < 0.002);
+            if (abs(final_dn - sol.z) > 0.0005) {
+                solid_buffer[idx] = vec4<f32>(sol.x, sol.y, final_dn, sol.w);
+            }
+        }
+    } else {
+        let is_anchor_mat = (sol.x == 255.0) || (abs(sol.x) == 18.0);
+        if (is_anchor_mat && raw_sol.g <= -1.45 && raw_vel.w < 4.2) {
+            let rest_anchor = vec4<f32>(0.0, 0.0, 0.0, 96.0);
+            if (any(abs(rest_anchor - self_f) > vec4<f32>(0.01))) {
+                field_out[idx] = rest_anchor;
+            }
+        } else {
+            let my_sol_id_pre = clamp(u32(round(abs(sol.x))), 0u, 255u);
+            let is_anchor_loc = is_anchor_mat || lp.y <= 8 || lp.x <= 8 || lp.x >= 151 || lp.z <= 8 || lp.z >= 151;
+            let guess_w = select(self_f.w, 96.0, is_anchor_loc);
+            let deep_inert_rock = (raw_sol.g <= -1.65) && (abs(raw_sol.b) < 0.01) &&
+                                  (my_sol_id_pre != 5u) && (my_sol_id_pre != 7u) && (my_sol_id_pre != 12u) &&
+                                  (my_sol_id_pre != 14u) && (my_sol_id_pre != 15u);
+
+            var max_neighbor_w = 0.0;
+            var max_adj_T: f32 = 0.20;
+            var min_adj_T: f32 = 1.00;
+            var has_adj_T: bool = false;
+            var max_adj_P: f32 = select(0.0, 1.0, raw_vel.w >= 4.2);
+            var max_shock_p: f32 = select(0.0, 4.5, raw_vel.w >= 4.2);
+            var max_adj_V: f32 = 0.0;
+            var touches_acid_liq: bool = false;
+            var touches_miasma: bool = false;
+            var adj_stain_liq: f32 = 0.0;
+            var has_air_face: bool = false;
+            if (raw_vel.w >= 4.2) { law_flare = max(law_flare, 1.35); }
+            if (liq_id_u > 0u && liq_id_u != 2u && raw_liq.g > 0.03) {
+                adj_stain_liq = f32(liq_id_u);
+            }
+
+            // --- Fused Step 1 + Predicted Step 2 (reads solid_buffer & field_in ONCE per neighbor on 99.99% of frames!) ---
+            var compressive = 0.0;
+            var tensile = 0.0;
+            var shear = 0.0;
+
+            for (var i = 0u; i < 6u; i++) {
+                let nd = dirs6[i];
+                if (!step_in_window(ip, nd, win_min)) { continue; }
+                let nip = (ip + nd + vec3<i32>(160)) % 160;
+                let n_idx = u32(nip.x) + u32(nip.y) * 160u + u32(nip.z) * 25600u;
+                let n_sol = get_solid(nip);
+                if (!deep_inert_rock) {
+                    let n_vel = textureLoad(vel_texture, nip, 0);
+                    max_shock_p = max(max_shock_p, n_vel.w);
+                    if (n_vel.w >= 4.2) {
+                        max_adj_P = max(max_adj_P, 1.0);
+                        law_flare = max(law_flare, 0.95);
+                    }
+                }
+                if (n_sol.y <= 0.0 && (n_sol.x > 0.0 || (nd.y == -1 && abs(n_sol.x) > 0.5))) {
+                    let n_field = field_in[n_idx];
+                    var decay = 1.0;
+                    if (nd.y == -1) {
+                        decay = 0.0;
+                    } else if (nd.y == 1) {
+                        decay = 2.5;
+                    }
+                    let nw = select(96.0, n_field.w, n_field.w > 0.0);
+                    let supported_w = max(0.0, nw - decay);
+                    if (supported_w > max_neighbor_w) {
+                        max_neighbor_w = supported_w;
+                    }
+                    if (guess_w > 0.0 && n_sol.x > 0.0 && n_field.w > 0.0) {
+                        let decay_s = select(1.0, 0.0, nd.y == 1);
+                        if (abs(n_field.w - (guess_w - decay_s)) < 0.1) {
+                            let n_mat_id = clamp(u32(round(n_sol.x)), 0u, 255u);
+                            let n_mass = bitcast<f32>(registry_data[n_mat_id * 8u + 5u]);
+                            if (nd.y == 1) {
+                                compressive += n_field.x * 0.88 + n_mass;
+                            } else if (nd.y == -1) {
+                                tensile += n_field.y * 0.85 + n_mass;
+                            } else {
+                                shear += n_field.z * 0.30 + n_field.x * 0.06 + n_mass * 0.25;
+                            }
+                        }
+                    }
+                    if (!deep_inert_rock) {
+                        let n_sol_id = round(abs(n_sol.x));
+                        if (n_sol_id == 8.0) {
+                            max_adj_T = max(max_adj_T, 0.06);
+                            min_adj_T = min(min_adj_T, 0.06);
+                            has_adj_T = true;
+                        }
+                        let n_sol_tex = textureLoad(solid_texture, nip, 0);
+                        if (n_sol_tex.g <= 0.0) {
+                            if (n_sol_tex.b > 0.01 && n_sol_tex.b < 1.5) {
+                                let st = 0.20 + n_sol_tex.b * 0.92;
+                                max_adj_T = max(max_adj_T, st);
+                                min_adj_T = min(min_adj_T, st);
+                                has_adj_T = true;
+                            } else if (n_sol_tex.b < -0.02) {
+                                let v_hop = select(-n_sol_tex.b * 0.90, max(0.0, -n_sol_tex.b - 0.015), my_sol_id_pre == 5u && n_sol_id == 5.0);
+                                max_adj_V = max(max_adj_V, v_hop);
+                            }
+                        }
+                    }
+                } else {
+                    has_air_face = true;
+                    let nf = field_in[n_idx];
+                    if (nf.w <= -0.5) {
+                        let ntp = unpack_air_tp(nf);
+                        let nvm = unpack_air_vm(nf);
+                        max_adj_T = max(max_adj_T, ntp.x);
+                        min_adj_T = min(min_adj_T, ntp.x);
+                        has_adj_T = true;
+                        max_adj_P = max(max_adj_P, ntp.y);
+                        max_adj_V = max(max_adj_V, nvm.x);
+                    }
+                    let nl = textureLoad(liquid_texture, nip, 0);
+                    if (nl.g > 0.04) {
+                        let nl_id = round(abs(nl.r));
+                        if (nl_id == 2.0 || nl_id == 7.0) {
+                            max_adj_T = max(max_adj_T, 0.96);
+                            min_adj_T = min(min_adj_T, 0.96);
+                            has_adj_T = true;
+                        } else {
+                            if (nl_id == 15.0) { min_adj_T = min(min_adj_T, 0.02); has_adj_T = true; }
+                            else if (nl_id == 1.0) { min_adj_T = min(min_adj_T, 0.16); has_adj_T = true; }
+                            if (nl_id >= 1.0 && nl_id <= 15.0) {
+                                if (adj_stain_liq < 0.5 || nl_id != 1.0) {
+                                    adj_stain_liq = nl_id;
+                                }
+                            }
+                        }
+                        if (nl_id == 3.0) { touches_acid_liq = true; }
+                        if (nl.b > 0.05) { max_adj_V = max(max_adj_V, nl.b); }
+                    }
+                    let ng = textureLoad(gas_texture, nip, 0);
+                    if (ng.g > 0.05 && round(abs(ng.r)) == 7.0) {
+                        touches_miasma = true;
+                    }
+                }
+            }
+
+            let my_w = select(max_neighbor_w, 96.0, is_anchor_loc);
+
+            // Exact Fallback Step 2 ONLY when support topology my_w just changed this frame (< 0.01% of voxels)!
+            if (guess_w <= 0.0 || abs(my_w - guess_w) > 0.05) {
+                compressive = 0.0;
+                tensile = 0.0;
+                shear = 0.0;
+                for (var i = 0u; i < 6u; i++) {
+                    let nd = dirs6[i];
+                    if (!step_in_window(ip, nd, win_min)) { continue; }
+                    let nip = (ip + nd + vec3<i32>(160)) % 160;
+                    let n_sol = get_solid(nip);
+                    if (n_sol.y <= 0.0 && n_sol.x > 0.0) {
+                        let n_idx = u32(nip.x) + u32(nip.y) * 160u + u32(nip.z) * 25600u;
+                        let n_field = field_in[n_idx];
+                        if (n_field.w > 0.0) {
+                            let decay_s = select(1.0, 0.0, nd.y == 1);
+                            if (abs(n_field.w - (my_w - decay_s)) < 0.1) {
+                                let n_mat_id = clamp(u32(round(n_sol.x)), 0u, 255u);
+                                let n_mass = bitcast<f32>(registry_data[n_mat_id * 8u + 5u]);
+                                if (nd.y == 1) {
+                                    compressive += n_field.x * 0.88 + n_mass;
+                                } else if (nd.y == -1) {
+                                    tensile += n_field.y * 0.85 + n_mass;
+                                } else {
+                                    shear += n_field.z * 0.30 + n_field.x * 0.06 + n_mass * 0.25;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // --- Step 3: Break Condition & Solid Field Transmutations ---
+            var broken = false;
+            if (my_w <= 0.0 && !is_anchor_mat) {
+                broken = true;
+            }
+
+            let my_mat_id = clamp(u32(round(sol.x)), 0u, 255u);
+            let my_reg_idx = my_mat_id * 8u;
+            let toughness = bitcast<f32>(registry_data[my_reg_idx + 6u]);
+            let my_tags = registry_data[my_reg_idx + 7u];
+            let is_brittle = (my_tags & TAG_BRITTLE) != 0u;
+            if (is_brittle) {
+                shear += max(0.0, max_shock_p - 2.05) * 320.0 + max(0.0, max_adj_P - 0.78) * 650.0;
+            } else if (max_shock_p >= 4.2) {
+                shear += 240.0;
+            }
+            let cleav_f = select(0.55, clamp((sol.w - 10.0) / 5.90, 0.0, 1.0), sol.w > 10.01);
+            let struct_t = max(toughness, 2.5) * select(1.0, mix(0.52, 1.28, cleav_f), sol.w > 10.01);
+
+            let limit_c = struct_t * 120.0;
+            let limit_t = struct_t * 50.0;
+            let limit_s = struct_t * 60.0;
+
+            if (!is_anchor_mat) {
+                if (abs(u.bh_pos[0].w) > 0.02) {
+                    let spall_hash = fract(sin(dot(vec3<f32>(ip), vec3<f32>(12.9898, 78.233, 37.719)) + floor(u.time * 60.0) * 1.618) * 43758.5453);
+                    for (var bk: u32 = 0u; bk < 4u; bk = bk + 1u) {
+                        let bp = u.bh_pos[bk];
+                        let rs_f = abs(bp.w);
+                        if (rs_f > 0.02) {
+                            let is_star_f = u.bh_col[bk].w < -5.0;
+                            let df_b = distance(world_p, bp.xyz);
+                            let r_roche = select(rs_f * 28.0 + 12.5, rs_f * 30.0 + 13.5, is_star_f);
+                            if (df_b < r_roche) {
+                                let wave_t = select(
+                                    0.85 + 0.15 * sin(df_b * 1.15 - u.time * 8.2),
+                                    0.82 + 0.18 * sin(df_b * 1.35 - u.time * 12.5),
+                                    is_star_f
+                                );
+                                let tidal_drive = smoothstep(r_roche, rs_f * 5.0 + 2.6, df_b) * wave_t;
+                                shear = max(shear, limit_s * tidal_drive * 0.96);
+                                tensile = max(tensile, limit_t * tidal_drive * 0.94);
+                                if (is_star_f) {
+                                    compressive = max(compressive, limit_c * tidal_drive * 0.95);
+                                }
+                                let r_peel = select(rs_f * 13.5 + 5.4, rs_f * 15.5 + 6.5, is_star_f);
+                                if (has_air_face && sol.x > 0.5 && df_b < r_peel) {
+                                    let peel_f = smoothstep(r_peel, rs_f * 2.2 + 1.0, df_b) * select(1.0, 1.75, bp.w < 0.0);
+                                    let weak_k = clamp(1.55 / sqrt(max(struct_t, 1.4)), 0.16, 1.35) * select(1.0, 1.45, is_brittle);
+                                    let peel_rate = select(0.18, 0.24, is_star_f);
+                                    if (spall_hash < peel_f * weak_k * peel_rate) {
+                                        shear = limit_s * 1.35;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (compressive > limit_c || tensile > limit_t || shear > limit_s) {
+                    broken = true;
+                }
+                if (broken) {
+                    solid_stress = 1.0;
+                } else {
+                    let rc = compressive / max(limit_c, 1.0);
+                    let rt = tensile / max(limit_t, 1.0);
+                    let rs = shear / max(limit_s, 1.0);
+                    var load_ratio = max(rc, max(rt, rs));
+                    let span = max(0.0, 96.0 - my_w);
+                    if (span > 0.5 && load_ratio > 0.035) {
+                        load_ratio = max(load_ratio, clamp(load_ratio * (1.0 + span * 0.16) + span * 0.022, 0.0, 0.98));
+                    }
+                    solid_stress = clamp(load_ratio, 0.0, 1.0);
+                }
+            }
+
+            var next_sol_id = sol.x;
+            var next_sol_z: f32 = select(raw_sol.b * 0.88, raw_sol.b, raw_sol.b >= 2.5);
+            if ((my_tags & TAG_STAINABLE) != 0u) {
+                if (adj_stain_liq > 0.5) {
+                    next_sol_z = 2.0 + adj_stain_liq;
+                } else if (next_sol_z >= 2.5) {
+                    if ((round(next_sol_z) == 3.0 && max_adj_T > 0.44) || max_adj_T > 0.62) {
+                        next_sol_z = 0.0;
+                    }
+                }
+            }
+            if (my_mat_id == 5u) {
+                if (touches_acid_liq) {
+                    next_sol_z = -0.92;
+                    air_voltage = 0.92;
+                } else if (max_adj_V > 0.03) {
+                    next_sol_z = -clamp(max_adj_V, 0.0, 1.0);
+                    air_voltage = -next_sol_z;
+                } else if (max_adj_T > 0.28) {
+                    next_sol_z = clamp((max_adj_T - 0.20) * 0.92, 0.0, 0.80);
+                }
+            } else if (my_mat_id == 14u || my_mat_id == 15u) {
+                let piezo_v = select(0.0, clamp((solid_stress - 0.55) * 1.85, 0.0, 1.0), solid_stress > 0.58);
+                let seebeck_dT = max(0.0, max_adj_T - select(0.20, min_adj_T, has_adj_T));
+                let teg_v = select(0.0, clamp((seebeck_dT - 0.34) * 1.72, 0.0, 1.0), has_adj_T && seebeck_dT > 0.36);
+                let crystal_v = max(piezo_v, teg_v);
+                if (crystal_v > 0.02) {
+                    next_sol_z = -crystal_v;
+                    air_voltage = crystal_v;
+                }
+            }
+
+            if (my_mat_id == 16u && touches_miasma) {
+                emit_darklight = true;
+            }
+
+            if ((my_mat_id == 7u || my_mat_id == 12u) && max_adj_T > 0.72) {
+                broken = true;
+                next_sol_z = 0.80;
+            }
+            if (my_mat_id == 6u && max_adj_V > 0.65) {
+                next_sol_id = 9.0;
+                broken = false;
+            }
+            if (my_mat_id == 4u && solid_stress > 0.72 && max_adj_T > 0.70) {
+                next_sol_id = 14.0;
+                broken = false;
+            }
+
+            if (broken) {
+                solid_buffer[idx] = vec4<f32>(-abs(next_sol_id), -0.5, 0.0, 0.0);
+                if (any(abs(self_f) > vec4<f32>(0.0001))) {
+                    field_out[idx] = vec4<f32>(0.0);
+                }
+            } else {
+                if (next_sol_id != sol.x || abs(next_sol_z - sol.z) > 0.0005) {
+                    solid_buffer[idx] = vec4<f32>(next_sol_id, sol.y, next_sol_z, sol.w);
+                }
+                let out_f_sol = vec4<f32>(compressive, tensile, shear, my_w);
+                if (any(abs(out_f_sol - self_f) > vec4<f32>(0.001))) {
+                    field_out[idx] = out_f_sol;
+                }
+            }
+        }
+    }
+
+    // --- Step 4: Near 1m Cellular Flood GI (6 Faces + 2 Rotating Diagonals, 1-Bounce Albedo, Darklight) + Stress (.a) ---
+    let prev_entry = light_buffer[idx];
+    let sol_id_abs = round(abs(raw_sol.r));
+
+    // Fast Exit inside Deep Non-Luminescent Rock (<-1.45m -> ~2.1M voxels skip 6x light_buffer reads & 32-spell loops!)
+    if (raw_sol.g <= -1.45 && sol_id_abs > 0.5 && air_voltage <= 0.12 && law_flare <= 0.05 && !emit_darklight && !is_bh_within_u(world_p, u.bh_pos, 4.2, 3.5)) {
+        let s_tags_d = registry_data[clamp(u32(sol_id_abs), 0u, 255u) * 8u + 7u];
+        if ((s_tags_d & TAG_LUMINESCENT) == 0u) {
+            let next_stress_d = mix(prev_entry.a, solid_stress, 0.20);
+            let out_ld = vec4<f32>(0.0, 0.0, 0.0, next_stress_d);
+            if (any(abs(out_ld - prev_entry) > vec4<f32>(0.0005))) {
+                light_buffer[idx] = out_ld;
+            }
+            return;
+        }
+    }
+
+    // Fast Exit in Unlit Open Sky / Dark Cavern Air (>1.85m from rock -> ~1.5M voxels skip 8x Z-strided light_buffer GDDR5 reads via 1 L2 macro_gi tap!)
+    let prev_pk = max(abs(prev_entry.r), max(abs(prev_entry.g), abs(prev_entry.b)));
+    if (raw_sol.g > 1.85 && prev_pk < 0.001 && raw_liq.g <= 0.05 && raw_gas.g <= 0.05 && air_voltage <= 0.12 && law_flare <= 0.05 && !emit_darklight && !is_bh_within_u(world_p, u.bh_pos, 4.2, 3.5)) {
+        let m40 = ip / 4;
+        let mac_v = macro_gi[u32(m40.x) + u32(m40.y) * 40u + u32(m40.z) * 1600u];
+        if (max(abs(mac_v.r), max(abs(mac_v.g), abs(mac_v.b))) < 0.002) {
+            var dyn_emit = (u.match_info.y > 0.02 && u.flask_action.z > 0.5 && distance(world_p, u.cam_pos.xyz) < 3.0);
+            if (!dyn_emit && u.match_info.x > 0.5) {
+                for (var mi = 0u; mi < 8u; mi++) {
+                    let m = u.matches[mi];
+                    if (m.w > 0.01 && distance(world_p, m.xyz) < 2.5) { dyn_emit = true; break; }
+                }
+            }
+            if (!dyn_emit && u.critter_action.w > 0.5) {
+                var gmask = u32(round(u.critter_action.w));
+                while (gmask != 0u) {
+                    let ak = firstTrailingBit(gmask);
+                    gmask = gmask & (gmask - 1u);
+                    let cl = u.critter_lights[ak];
+                    if (abs(cl.w) > 0.5 && distance(world_p, cl.xyz) < 2.6) { dyn_emit = true; break; }
+                }
+            }
+            if (!dyn_emit && u.pad3 > 0.5) {
+                let scnt = min(u32(round(u.pad3)), 32u);
+                for (var si: u32 = 0u; si < scnt; si = si + 1u) {
+                    let sl = u.spell_lights[si];
+                    if (sl.w > 0.05 && distance(world_p, sl.xyz) <= clamp(sl.w, 1.2, 3.6) + 0.4) { dyn_emit = true; break; }
+                }
+            }
+            if (!dyn_emit) {
+                if (abs(prev_entry.a) > 0.0005) {
+                    light_buffer[idx] = vec4<f32>(0.0);
+                }
+                return;
+            }
+        }
+    }
+
+    let current_light = prev_entry.rgb;
+    let prev_stress = prev_entry.a;
+    var next_pos_light = max(vec3<f32>(0.0), current_light * 0.88 - vec3<f32>(0.008));
+    var next_neg_light = min(vec3<f32>(0.0), current_light * 0.88 + vec3<f32>(0.008));
+    var max_adj_solid_stress: f32 = 0.0;
+
+    // 1. 6-Face Neighbor Flood (* 0.895 - 0.008 -> ~22m smooth near reach) + 1-voxel surface stress dilation
+    for (var i = 0u; i < 6u; i++) {
+        let nd = dirs6[i];
+        if (!step_in_window(ip, nd, win_min)) { continue; }
+        let np = (ip + nd + vec3<i32>(160)) % 160;
+        let n_idx = u32(np.x) + u32(np.y) * 160u + u32(np.z) * 25600u;
+        let neighbor_entry = light_buffer[n_idx];
+        let n_light = neighbor_entry.rgb;
+
+        next_pos_light = max(next_pos_light, max(vec3<f32>(0.0), n_light * 0.895 - vec3<f32>(0.008)));
+        next_neg_light = min(next_neg_light, min(vec3<f32>(0.0), n_light * 0.895 + vec3<f32>(0.008)));
+
+        if (sol.y > 0.0 && raw_sol.g < 1.8) {
+            let n_sol_tex = textureLoad(solid_texture, np, 0);
+            if (n_sol_tex.g <= 0.0 && abs(n_sol_tex.r) > 0.5) {
+                max_adj_solid_stress = max(max_adj_solid_stress, neighbor_entry.a);
+            }
+        }
+    }
+
+    // 2. 2 Rotating Opposite Body-Diagonal Neighbors in Open Air (raw_sol.g > 0.75 skips all solid rock & prevents 1m corner leaks!)
+    if (raw_sol.g > 0.75) {
+        let diag_axes = array<vec3<i32>, 4>(
+            vec3<i32>(1, 1, 1),
+            vec3<i32>(1, 1, -1),
+            vec3<i32>(1, -1, 1),
+            vec3<i32>(-1, 1, 1)
+        );
+        let d_ax = diag_axes[u32(floor(u.time * 60.0)) & 3u];
+        for (var ds: i32 = -1; ds <= 1; ds = ds + 2) {
+            let dd = d_ax * ds;
+            if (!step_in_window(ip, dd, win_min)) { continue; }
+            let np_d = (ip + dd + vec3<i32>(160)) % 160;
+            let n_idx_d = u32(np_d.x) + u32(np_d.y) * 160u + u32(np_d.z) * 25600u;
+            let nl_d = light_buffer[n_idx_d].rgb;
+            next_pos_light = max(next_pos_light, max(vec3<f32>(0.0), nl_d * 0.825 - vec3<f32>(0.014)));
+            next_neg_light = min(next_neg_light, min(vec3<f32>(0.0), nl_d * 0.825 + vec3<f32>(0.014)));
+        }
+    }
+
+    // 3. Smoke / Murky-Fluid Optical Extinction on Propagated Light
+    var media_trans: f32 = 1.0;
+    if (gas_id_u > 0u && raw_gas.g > 0.06) {
+        let g_sig = select(0.10, 0.28, gas_id_u == 1u || gas_id_u == 4u);
+        media_trans = media_trans * clamp(1.0 - raw_gas.g * g_sig, 0.62, 1.0);
+    }
+    if ((liq_id_u == 2u || liq_id_u == 6u || liq_id_u == 12u) && raw_liq.g > 0.08) {
+        media_trans = media_trans * clamp(1.0 - raw_liq.g * 0.22, 0.72, 1.0);
+    }
+    next_pos_light = next_pos_light * media_trans;
+
+    // 4. Registry-driven TAG_LUMINESCENT emission + 1-Bounce Cave Albedo Color Bleeding + Sunlit Cave-Mouth Bounce
+    var is_lum_solid = false;
+    if (raw_sol.g <= 0.0 && raw_sol.g > -1.6 && sol_id_abs > 0.5) {
+        let s_base = clamp(u32(sol_id_abs), 0u, 255u) * 8u;
+        let s_tags = registry_data[s_base + 7u];
+        let s_col = vec3<f32>(
+            bitcast<f32>(registry_data[s_base + 1u]),
+            bitcast<f32>(registry_data[s_base + 2u]),
+            bitcast<f32>(registry_data[s_base + 3u])
+        );
+        if ((s_tags & TAG_LUMINESCENT) != 0u) {
+            is_lum_solid = true;
+            let s_str = bitcast<f32>(registry_data[s_base + 4u]);
+            if (s_str >= 0.0) {
+                next_pos_light = max(next_pos_light, s_col * s_str);
+            } else {
+                next_neg_light = min(next_neg_light, s_col * s_str);
+            }
+        } else if (raw_sol.g > -0.85) {
+            let s_alb = clamp(s_col, vec3<f32>(0.05), vec3<f32>(0.94));
+            next_pos_light = next_pos_light * mix(vec3<f32>(0.56), s_alb, 0.70);
+            let sun_up = clamp(u.sun_dir.y * 3.5, 0.0, 1.0);
+            if (sun_up > 0.04 && world_p.y > -14.0) {
+                let sun_d = normalize(u.sun_dir.xyz + vec3<f32>(0.0001));
+                let q_sun = vec3<f32>(lp) + sun_d * 10.0;
+                if (all(q_sun >= vec3<f32>(1.0)) && all(q_sun <= vec3<f32>(158.0))) {
+                    let ip_s = (win_min + vec3<i32>(q_sun)) % vec3<i32>(160);
+                    if (textureLoad(solid_texture, ip_s, 0).g > 5.5) {
+                        next_pos_light = max(next_pos_light, s_alb * vec3<f32>(1.0, 0.94, 0.82) * (sun_up * 0.46));
+                    }
+                }
+            }
+        }
+    }
+
+    if (liq_id_u > 0u && raw_liq.g > 0.05) {
+        let l_base = (256u + liq_id_u) * 8u;
+        let l_tags = registry_data[l_base + 7u];
+        if ((l_tags & TAG_LUMINESCENT) != 0u) {
+            let l_col = vec3<f32>(
+                bitcast<f32>(registry_data[l_base + 1u]),
+                bitcast<f32>(registry_data[l_base + 2u]),
+                bitcast<f32>(registry_data[l_base + 3u])
+            );
+            let l_str = bitcast<f32>(registry_data[l_base + 4u]);
+            let l_fill = clamp(raw_liq.g * 1.35, 0.25, 1.0);
+            if (l_str >= 0.0) {
+                next_pos_light = max(next_pos_light, l_col * (l_str * l_fill));
+            } else {
+                next_neg_light = min(next_neg_light, l_col * (l_str * l_fill));
+            }
+        }
+    }
+
+    if (gas_id_u > 0u && raw_gas.g > 0.05) {
+        let g_base = (512u + gas_id_u) * 8u;
+        let g_tags = registry_data[g_base + 7u];
+        if ((g_tags & TAG_LUMINESCENT) != 0u) {
+            let g_col = vec3<f32>(
+                bitcast<f32>(registry_data[g_base + 1u]),
+                bitcast<f32>(registry_data[g_base + 2u]),
+                bitcast<f32>(registry_data[g_base + 3u])
+            );
+            let g_str = bitcast<f32>(registry_data[g_base + 4u]);
+            let g_fill = clamp(raw_gas.g * 1.45, 0.20, 1.0);
+            if (g_str >= 0.0) {
+                next_pos_light = max(next_pos_light, g_col * (g_str * g_fill));
+            } else {
+                next_neg_light = min(next_neg_light, g_col * (g_str * g_fill));
+            }
+        }
+    }
+
+    let elec_glow = max(air_voltage, select(0.0, raw_liq.b, liq_id_u > 0u && raw_liq.g > 0.05));
+    if (elec_glow > 0.12) {
+        is_lum_solid = true;
+        let arc_flicker = 0.82 + 0.28 * sin(u.time * 37.0 + f32(idx % 97u));
+        next_pos_light = max(next_pos_light, vec3<f32>(0.38, 0.88, 2.75) * (elec_glow * arc_flicker));
+    }
+
+    if (law_flare > 0.05) {
+        is_lum_solid = true;
+        next_pos_light = max(next_pos_light, vec3<f32>(3.4, 2.65, 1.55) * law_flare);
+    }
+
+    if (emit_darklight) {
+        is_lum_solid = true;
+        next_neg_light = min(next_neg_light, vec3<f32>(-1.85, -1.65, -1.35));
+    }
+
+    if (u.match_info.y > 0.02 && u.flask_action.z > 0.5) {
+        let f_mat = clamp(u32(round(u.flask_action.z)), 0u, 1023u);
+        let f_base = f_mat * 8u;
+        let f_tags = registry_data[f_base + 7u];
+        if ((f_tags & TAG_LUMINESCENT) != 0u) {
+            let hand_world = u.cam_pos.xyz + normalize(u.cam_right.xyz) * 0.4 + normalize(u.cam_dir.xyz) * 0.75;
+            let d_hand = length(world_p - hand_world);
+            if (d_hand < 1.85) {
+                let f_col = vec3<f32>(
+                    bitcast<f32>(registry_data[f_base + 1u]),
+                    bitcast<f32>(registry_data[f_base + 2u]),
+                    bitcast<f32>(registry_data[f_base + 3u])
+                );
+                let f_str = bitcast<f32>(registry_data[f_base + 4u]);
+                let h_fall = clamp(1.0 - d_hand * 0.42, 0.25, 1.0);
+                if (f_str >= 0.0) {
+                    next_pos_light = max(next_pos_light, f_col * (f_str * (0.55 + 0.75 * u.match_info.y) * h_fall));
+                } else {
+                    next_neg_light = min(next_neg_light, f_col * (f_str * (0.55 + 0.75 * u.match_info.y) * h_fall));
+                }
+            }
+        }
+    }
+
+    if (u.match_info.x > 0.5) {
+        for (var mi = 0u; mi < 8u; mi++) {
+            let m = u.matches[mi];
+            if (m.w > 0.01) {
+                let d_m = length(world_p - m.xyz);
+                if (d_m < 1.95) {
+                    let flicker = 0.88 + 0.14 * sin(u.time * 23.0 + f32(mi) * 2.1);
+                    let fall = clamp(1.0 - d_m * 0.40, 0.28, 1.0);
+                    next_pos_light = max(next_pos_light, vec3<f32>(1.0, 0.56, 0.16) * (3.15 * clamp(m.w + 0.25, 0.35, 1.0) * flicker * fall));
+                }
+            }
+        }
+    }
+
+    var glow_mask = u32(round(u.critter_action.w));
+    while (glow_mask != 0u) {
+        let ak = firstTrailingBit(glow_mask);
+        glow_mask = glow_mask & (glow_mask - 1u);
+        let cl = u.critter_lights[ak];
+        let cc = u.critter_colors[ak];
+        if (abs(cl.w) > 0.5) {
+            let d_c = length(world_p - cl.xyz);
+            if (d_c < 2.15) {
+                let pulse = 0.90 + 0.10 * sin(u.time * 4.8 + f32(ak) * 1.7);
+                let fall = clamp(1.0 - d_c * 0.38, 0.25, 1.0);
+                if (cl.w >= 0.0) {
+                    next_pos_light = max(next_pos_light, cc.rgb * (1.25 * pulse * fall));
+                } else {
+                    next_neg_light = min(next_neg_light, -cc.rgb * (1.25 * pulse * fall));
+                }
+            }
+        }
+    }
+
+    let spell_cnt = min(u32(round(u.pad3)), 32u);
+    for (var si: u32 = 0u; si < spell_cnt; si = si + 1u) {
+        let sl = u.spell_lights[si];
+        let sc = u.spell_colors[si];
+        if (sl.w > 0.05) {
+            let krad = clamp(sl.w, 1.2, 3.6);
+            let d_s = length(world_p - sl.xyz);
+            if (d_s <= krad) {
+                let fall = clamp(1.0 - d_s / (krad + 0.65), 0.20, 1.0);
+                let pulse = 0.92 + 0.08 * sin(u.time * 7.5 + f32(si) * 1.9);
+                next_pos_light = max(next_pos_light, sc.rgb * (1.20 * pulse * fall));
+            }
+        }
+    }
+
+    if (abs(u.bh_pos[0].w) > 0.02) {
+        for (var bk: u32 = 0u; bk < 4u; bk = bk + 1u) {
+            let bp = u.bh_pos[bk];
+            let rs_b = abs(bp.w);
+            if (rs_b > 0.02) {
+                let d_bh = length(world_p - bp.xyz);
+                let bc = u.bh_col[bk];
+                if (bc.w >= 0.0 && d_bh < rs_b * 3.8 + 2.5) {
+                    if (d_bh < rs_b * 1.15 && bp.w > 0.0) {
+                        is_lum_solid = true;
+                        next_neg_light = min(next_neg_light, vec3<f32>(-2.2, -2.0, -1.8));
+                    } else {
+                        is_lum_solid = true;
+                        let ring_w = clamp(1.0 - abs(d_bh - rs_b * 2.0) / max(rs_b * 2.2 + 1.5, 1.0), 0.0, 1.0);
+                        next_pos_light = max(next_pos_light, bc.rgb * (ring_w * 3.2));
+                    }
+                }
+            }
+        }
+    }
+
+    var next_light = next_pos_light + next_neg_light;
+    if (!is_lum_solid && raw_sol.g <= -0.55 && sol_id_abs > 0.5) {
+        next_light = next_light * 0.03;
+    }
+
+    var next_stress: f32 = 0.0;
+    if (sol.y <= 0.0 && abs(sol.x) > 0.5) {
+        next_stress = mix(prev_stress, solid_stress, 0.20);
+    } else if (raw_sol.g < 1.8) {
+        next_stress = max_adj_solid_stress;
+    }
+
+    let out_l = vec4<f32>(clamp(next_light, vec3<f32>(-8.0), vec3<f32>(16.0)), next_stress);
+    if (any(abs(out_l - prev_entry) > vec4<f32>(0.0005))) {
+        light_buffer[idx] = out_l;
+    }
+}
+
+"))

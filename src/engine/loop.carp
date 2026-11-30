@@ -1,0 +1,190 @@
+;; =============================================================================
+;; engine/loop.carp — Frame Update Schedule, Chunk Sync & Render Lifecycle
+;; =============================================================================
+
+(defmodule EngineState
+  (defn update! [state input dt]
+    (let [platform-eng (EngineState.eng state)
+          ren (EngineState.renderer state)
+          world (EngineState.world state)
+          player (EngineState.player state)
+          cam (Player.camera player)
+          diag (EngineState.diag state)
+          fdt (Double.to-float dt)]
+      (do
+        (Diagnostics.start-zone! diag "Event Coordinator")
+        (let [_ (Coordinator.tick! (EngineState.coord state))] ())
+        (Diagnostics.end-zone! diag "Event Coordinator")
+
+        ;; Poll GPU Chemical / Thermobaric / Sympathetic Detonation probe (`hit_buffer[63]` = `raw[252..255]`)
+        (let [vq (EngineState.voxels state)
+              cd (VoxelQueue.expl-cd vq)
+              raw-rb (gpu-readback-get-raw)
+              gx (Pointer.to-value (Pointer.add raw-rb 252l))
+              gy (Pointer.to-value (Pointer.add raw-rb 253l))
+              gz (Pointer.to-value (Pointer.add raw-rb 254l))
+              gyld (Pointer.to-value (Pointer.add raw-rb 255l))]
+          (do
+            (for [i 0 4]
+              (let [t-idx (+ (* i 4) 3)
+                    rem-t (Float.clamp 0.0f 2.0f (- @(Array.unsafe-nth cd t-idx) fdt))]
+                (Array.aset! cd t-idx rem-t)))
+            (when (> gyld 0.05f)
+              (let [debounced? false]
+                (do
+                  (for [i 0 4]
+                    (let [b (* i 4)]
+                      (when (> @(Array.unsafe-nth cd (+ b 3)) 0.005f)
+                        (let [dx (- @(Array.unsafe-nth cd b) gx)
+                              dy (- @(Array.unsafe-nth cd (+ b 1)) gy)
+                              dz (- @(Array.unsafe-nth cd (+ b 2)) gz)
+                              d2 (+ (+ (* dx dx) (* dy dy)) (* dz dz))]
+                          (when (< d2 64.0f)
+                            (set! debounced? true))))))
+                  (when (not debounced?)
+                    (EngineState.enqueue-explosion! state gx gy gz (+ 2.25f (* 2.35f gyld)) gyld -1)))))))
+        
+        (Diagnostics.with-zone diag "Player Physics & Input"
+          (PlayerSystem.update! state input dt))
+          
+        (Diagnostics.with-zone diag "Spawning"
+          (SpawningSystem.update! state input dt))
+
+        (Diagnostics.with-zone diag "Critters & Cave Ecology"
+          (CritterSystem.update! state input dt))
+
+        (Diagnostics.with-zone diag "Enemies & Cave Hoppers"
+          (EnemySystem.update! state input dt))
+
+        (Diagnostics.with-zone diag "Ecomancers"
+          (MancerSystem.update! state input dt))
+
+        ;; Drain GPU + Creature explosions & apply GPU hydrodynamic/buoyancy forces BEFORE Physics Solver!
+        (EngineState.drain-explosions! state)
+        (EngineState.apply-gpu-fluid-forces! state dt)
+
+        (Diagnostics.with-zone diag "Physics Solver"
+          (do
+            (Physics.step-physics-entities! world (EngineState.ecs-world state) (EngineState.grid state) (Camera.pos cam) dt)
+            ;; Sync Camera.pos immediately post-solver so streaming, raycasts & rendering have zero 1-frame lag!
+            (when (not @(Player.flying player))
+              (let [p-ent (ECS.Entity.init (Handle.init (Uint64.from-long (the Long (Long.from-int @(EngineState.player-ent-id state)))) (Uint32.from-long 1l)))
+                    cb-opt (get-component (EngineState.ecs-world state) &p-ent)]
+                (match cb-opt
+                  (Maybe.Just cb)
+                    (Pointer.set (ref-to-ptr (Camera.pos cam))
+                                 (Vector3.add (RigidBody.position (CompBody.rb &cb)) &(Vector3.init 0.0 1.2 0.0)))
+                  (Maybe.Nothing) ())))))
+
+        (Diagnostics.with-zone diag "Monoliths Update"
+          (MonolithSystem.update! state dt))
+        
+        (Diagnostics.with-zone diag "Chunk Streaming"
+          (EngineState.stream-chunks! world platform-eng ren (Camera.pos cam)))
+        
+        (Diagnostics.with-zone diag "Voxel Editing & Raycast"
+          (EditingSystem.update! state input dt))
+
+        (Diagnostics.with-zone diag "Wands & Projectiles"
+          (WandSystem.update! state input dt))
+
+        ;; Drain any Explosive Orbs shot during WandSystem.update! & extract Detached 3D Voxel Monoliths on Frame 0!
+        (EngineState.drain-explosions! state)
+        (Diagnostics.with-zone diag "Monolith Carve Scan"
+          (MonolithSystem.process-pending-carves! state))
+
+        (Diagnostics.with-zone diag "Gold & Nuggets"
+          (GoldSystem.update! state dt))
+          
+        (Diagnostics.with-zone diag "Chunk Sync"
+          (let [vq (EngineState.voxels state)]
+            (do
+              (EngineState.consume-ready-chunk-sync! state)
+              (when (not (gpu-readback-is-chunk-mapping))
+                (let [fc @(EngineState.frame-count state)]
+                  (if (VoxelQueue.pop-ready-dirty! vq fc)
+                    (do
+                      (VoxelQueue.set-sync-frame! vq fc)
+                      (Renderer.sync-chunk-async! platform-eng ren @(VoxelQueue.sync-qx vq) @(VoxelQueue.sync-qy vq) @(VoxelQueue.sync-qz vq)))
+                    (let [dx (- (Int.mod fc 5) 2)
+                          dy (- (Int.mod (/ fc 5) 5) 2)
+                          dz (- (Int.mod (/ fc 25) 5) 2)
+                          cx (+ @(World.win-cx world) dx)
+                          cy (+ @(World.win-cy world) dy)
+                          cz (+ @(World.win-cz world) dz)
+                          tx (EngineState.positive-mod cx 5)
+                          ty (EngineState.positive-mod cy 5)
+                          tz (EngineState.positive-mod cz 5)
+                          sidx (+ tx (+ (* ty 5) (* tz 25)))]
+                      (when (not @(Array.unsafe-nth (World.slot-pending world) sidx))
+                        (do
+                          (VoxelQueue.set-sync-qx! vq cx)
+                          (VoxelQueue.set-sync-qy! vq cy)
+                          (VoxelQueue.set-sync-qz! vq cz)
+                          (VoxelQueue.set-sync-frame! vq fc)
+                          (VoxelQueue.set-sync-dirty! vq false)
+                          (Renderer.sync-chunk-async! platform-eng ren cx cy cz)))))))))))))
+
+  (defn post-update! [state]
+    ())
+
+
+  (defn pre-render! [state]
+    (let [platform-eng (EngineState.eng state)
+          ren (EngineState.renderer state)
+          vq (EngineState.voxels state)
+          diag (EngineState.diag state)]
+      (do
+        (Engine.handle-resize platform-eng)
+        (when (and (< @(Renderer.solid-edt-dirty ren) 1)
+                   (or (> @(VoxelQueue.count vq) 0) (> @(VoxelQueue.expl-count vq) 0)))
+          (Renderer.set-solid-edt-dirty! ren 1))
+        (Diagnostics.start-zone! diag "Renderer & Draw")
+        (EngineState.update-gpu-uniforms state))))
+
+  (defn render! [state]
+    (let [platform-eng (EngineState.eng state)
+          ren (EngineState.renderer state)
+          cam (Player.camera (EngineState.player state))
+          diag (EngineState.diag state)
+          ps (EngineState.particles state)
+          dt (Clock.unscaled-dt (EngineState.clock state))]
+      ;; Run main voxel render (sim passes + pack + radiance cascades + wind-advected particle compute + raymarch + particles + line pass + present)
+      (Renderer.draw platform-eng ren cam diag ps dt)))
+
+  (defn post-render! [state]
+    (let [platform-eng (EngineState.eng state)
+          diag (EngineState.diag state)
+          even-step? (= (Int.bit-and @(Renderer.sim-tick (EngineState.renderer state)) 1) 0)
+          raf-ms (measure-raw-raf-ms!)
+          ema-raf (step-raf-ema-ms! raf-ms)
+          p-frames (ref-to-ptr (EngineState.frame-count state))
+          curr-frames (Pointer.to-value p-frames)
+          next-frames (inc curr-frames)]
+      (do
+        (VoxelQueue.clear-phase-actions! (EngineState.voxels state) even-step?)
+        (Diagnostics.end-zone! diag "Renderer & Draw")
+        (Engine.poll-events platform-eng)
+        (Diagnostics.end-zone! diag "Total Frame Time")
+        (when (> raf-ms 0.05)
+          (Diagnostics.record-ms! diag "GPU / rAF Wall-Clock" raf-ms))
+        (Pointer.set p-frames next-frames)
+        (when (= (Int.mod next-frames 300) 0)
+          (do
+            (Diagnostics.log-wallclock-summary! diag ema-raf)
+            (Diagnostics.print-stats! diag))))))
+
+  (defn tick-update! [state win dt]
+    (do
+      (EngineState.pre-update! state win)
+      (let [input (EngineState.input state)] (EngineState.update! state input dt))
+      (EngineState.post-update! state)))
+
+  (defn tick-render! [state win]
+    (do
+        (Arena.clear (EngineState.scratch-arena state))
+      (EngineState.pre-render! state)
+      (EngineState.render! state)
+      (EngineState.post-render! state)))
+
+)

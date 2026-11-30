@@ -1,0 +1,646 @@
+;; =============================================================================
+;; Ecomancers / Materialmancers (`Mancer(mat_id)` — MancerBank + MancerSystem)
+;; Levitating hooded cave-warlocks parameterized by a single `mat_id` (Solid,
+;; Liquid, or Gas). Obeys strict Avatar conservation: rips massive real chunks,
+;; waves, and plumes out of nearby walls/pools/clouds into a physical 4-orb
+;; telekinetic halo, and bends them via Element Slings, 3-Pillar Tectonic Walls
+;; / Ankle-Tombs, MatchBook Igniter Snaps, and 1.6s Pressurized Channel Beams
+;; that the player can vacuum-parry or beam-clash midair!
+;; =============================================================================
+
+(defmodule MancerSystem
+  (defn fmax [a b] (if (> a b) a b))
+  (defn fmin [a b] (if (< a b) a b))
+  (defn fsin [x] (Double.to-float (sin (Double.from-float x))))
+  (defn fcos [x] (Double.to-float (cos (Double.from-float x))))
+  (defn ffloor [x] (Double.to-float (Double.floor (Double.from-float x))))
+
+  (defn mancer-slot-by-idx [state idx]
+    (let [mbk (EngineState.mancers state)
+          m-alive (MancerBank.alive mbk)
+          m-idx (MancerBank.idx mbk)
+          found -1]
+      (do
+        (for [k 0 4]
+          (when (and (< found 0)
+                     (and @(Array.unsafe-nth m-alive k)
+                          (Uint64.= idx @(Array.unsafe-nth m-idx k))))
+            (set! found k)))
+        found)))
+
+  (defn mancer-mat-at [state slot]
+    (if (and (>= slot 0) (< slot 4))
+      @(Array.unsafe-nth (MancerBank.mat (EngineState.mancers state)) slot)
+      1.0f))
+
+  (defn orb-slot-by-idx [state idx]
+    (let [mbk (EngineState.mancers state)
+          o-state (MancerBank.orb-state mbk)
+          o-idx (MancerBank.orb-idx mbk)
+          found -1]
+      (do
+        (for [ok 0 20]
+          (when (and (< found 0)
+                     (and (> @(Array.unsafe-nth o-state ok) 0)
+                          (Uint64.= idx @(Array.unsafe-nth o-idx ok))))
+            (set! found ok)))
+        found)))
+
+  (defn orb-mat-at [state oslot]
+    (if (and (>= oslot 0) (< oslot 20))
+      @(Array.unsafe-nth (MancerBank.orb-mat (EngineState.mancers state)) oslot)
+      1.0f))
+
+  (defn find-free-mancer-slot [state]
+    (let [m-alive (MancerBank.alive (EngineState.mancers state))
+          found -1]
+      (do
+        (for [k 0 4]
+          (when (and (< found 0) (not @(Array.unsafe-nth m-alive k)))
+            (set! found k)))
+        found)))
+
+  (defn find-free-orb-slot [state]
+    (let [o-state (MancerBank.orb-state (EngineState.mancers state))
+          found -1]
+      (do
+        (for [ok 0 20]
+          (when (and (< found 0) (= @(Array.unsafe-nth o-state ok) 0))
+            (set! found ok)))
+        found)))
+
+  (defn count-owned-orbs [state mslot]
+    (let [mbk (EngineState.mancers state)
+          o-state (MancerBank.orb-state mbk)
+          o-owner (MancerBank.orb-owner mbk)
+          cnt 0]
+      (do
+        (for [ok 0 20]
+          (let [st @(Array.unsafe-nth o-state ok)]
+            (when (and (or (= st 1) (= st 2))
+                       (= @(Array.unsafe-nth o-owner ok) mslot))
+              (set! cnt (+ cnt 1)))))
+        cnt)))
+
+  (defn find-ready-halo-orb [state mslot]
+    (let [mbk (EngineState.mancers state)
+          o-state (MancerBank.orb-state mbk)
+          o-owner (MancerBank.orb-owner mbk)
+          best -1]
+      (do
+        ;; Prefer fully-orbited orbs (state 2), falling back to pulling orbs (state 1)
+        (for [ok 0 20]
+          (when (and (< best 0)
+                     (and (= @(Array.unsafe-nth o-state ok) 2)
+                          (= @(Array.unsafe-nth o-owner ok) mslot)))
+            (set! best ok)))
+        (when (< best 0)
+          (for [ok 0 20]
+            (when (and (< best 0)
+                       (and (= @(Array.unsafe-nth o-state ok) 1)
+                            (= @(Array.unsafe-nth o-owner ok) mslot)))
+              (set! best ok))))
+        best)))
+
+  ;; 1024-range segmented by 256: Phase 0 = Solid (0..255), Phase 1 = Liquid (256..511), Phase 2 = Gas (512..767)
+  (defn mat-phase [mat-id]
+    (/ (Float.round mat-id) 256))
+
+  (defn same-phase? [mat-a mat-b]
+    (= (/ (Float.round mat-a) 256) (/ (Float.round mat-b) 256)))
+
+  ;; Lawmancer encoding:
+  ;;   769..774 = Single Lawmancer (0=Thermo, 1=Baro, 2=Gravi, 3=Chrono, 4=Photo, 5=Electro)
+  ;;   780..815 = 50/50 Split Dual Lawmancer: pair = m - 780, lawA = pair / 6, lawB = pair % 6
+  (defn lawmancer? [mmat]
+    (>= mmat 768.5f))
+
+  (defn dual-lawmancer? [mmat]
+    (>= mmat 779.5f))
+
+  (defn law-a-of [mmat]
+    (let [m (Float.round mmat)]
+      (if (>= m 780)
+        (Int.clamp 0 5 (/ (- m 780) 6))
+        (Int.clamp 0 5 (- m 769)))))
+
+  (defn law-b-of [mmat]
+    (let [m (Float.round mmat)]
+      (if (>= m 780)
+        (Int.clamp 0 5 (Int.mod (- m 780) 6))
+        (Int.clamp 0 5 (- m 769)))))
+
+  (defn encode-dual-law [la lb]
+    (let [ca (Int.clamp 0 5 la)
+          cb0 (Int.clamp 0 5 lb)
+          cb (if (= ca cb0) (Int.mod (+ ca 1) 6) cb0)]
+      (Float.from-int (+ 780 (+ (* ca 6) cb)))))
+
+  (defn single-law-gi [law-id pol]
+    (let [pos? (>= pol 0.0f)]
+      (if (= law-id 0) (if pos? (Vector3.init 2.15 0.72 0.16) (Vector3.init 0.18 1.05 1.95))
+      (if (= law-id 1) (if pos? (Vector3.init 0.34 1.90 1.38) (Vector3.init 0.26 0.32 1.75))
+      (if (= law-id 2) (if pos? (Vector3.init 2.10 0.16 0.36) (Vector3.init 1.78 0.34 1.90))
+      (if (= law-id 3) (if pos? (Vector3.init 0.28 1.98 0.86) (Vector3.init 1.60 0.60 0.12))
+      (if (= law-id 4) (if pos? (Vector3.init 3.10 2.85 2.05) (Vector3.init -2.65 -2.65 -2.65))
+                       (if pos? (Vector3.init 1.90 2.28 0.20) (Vector3.init 0.20 1.25 2.20)))))))))
+
+  (defn law-gi-emission [mmat pol]
+    (let [la (MancerSystem.law-a-of mmat)
+          lb (MancerSystem.law-b-of mmat)
+          ga (MancerSystem.single-law-gi la pol)
+          gb (MancerSystem.single-law-gi lb pol)]
+      (if (= la lb)
+        ga
+        (Vector3.mul &(Vector3.add &ga &gb) 0.58))))
+
+  ;; Normalize any solid (1..25, except 18), liquid (257..271), gas (513..525), or Lawmancer (769..815)!
+  (defn normalize-mancer-mat [raw-mat seed]
+    (let [m (Float.round raw-mat)]
+      (if (and (>= m 769) (<= m 774))
+        (Float.from-int m)
+        (if (and (>= m 780) (<= m 815))
+          (let [p (- m 780)]
+            (MancerSystem.encode-dual-law (/ p 6) (Int.mod p 6)))
+          (if (and (>= m 1) (and (<= m 25) (/= m 18)))
+            (Float.from-int m)
+            (if (and (>= m 257) (<= m 271))
+              (Float.from-int m)
+              (if (and (>= m 513) (<= m 525))
+                (Float.from-int m)
+                (let [pick (Int.mod (Int.abs seed) 16)]
+                  (if (= pick 0) 1.0f
+                  (if (= pick 1) 8.0f
+                  (if (= pick 2) 12.0f
+                  (if (= pick 3) 14.0f
+                  (if (= pick 4) 258.0f
+                  (if (= pick 5) 259.0f
+                  (if (= pick 6) 260.0f
+                  (if (= pick 7) 262.0f
+                  (if (= pick 8) 515.0f
+                  (if (= pick 9) 520.0f
+                  (if (= pick 10) 7.0f
+                  (if (= pick 11) 20.0f
+                  (if (= pick 12) 269.0f
+                  (if (= pick 13) 271.0f
+                  (if (= pick 14) 525.0f
+                                  5.0f)))))))))))))))))))))))
+
+  ;; Phase Bender & Lawmancer durability: Dual Lawmancer = 220 HP, Single Lawmancer = 175 HP, Solid = 165-185, Liquid = 150, Gas = 135
+  (defn mancer-max-hp [mat-id]
+    (let [m (Float.round mat-id)
+          ph (/ m 256)]
+      (if (>= m 780) 220.0f
+      (if (>= m 769) 175.0f
+      (if (= m 16) 185.0f
+      (if (= m 5)  175.0f
+      (if (= ph 0) 165.0f
+      (if (= ph 1) 150.0f
+        135.0f))))))))
+
+  ;; Fast bounded CPU SDF edit (pad=3.2 scans ~1,400 voxels instead of 43,000!)
+  (defn edit-bender-sdf! [world hit-pos radius mat-id carve?]
+    (let [chunks (World.chunks world)
+          len (Array.length chunks)
+          hx @(Vector3.x hit-pos)
+          hy @(Vector3.y hit-pos)
+          hz @(Vector3.z hit-pos)
+          pad 3.2
+          r-pad (+ radius pad)]
+      (do
+        (for [i 0 len]
+          (let [chunk (Array.unsafe-nth chunks i)
+                c-base-x (Double.from-int (* @(Chunk.coord-x chunk) 32))
+                c-base-y (Double.from-int (* @(Chunk.coord-y chunk) 32))
+                c-base-z (Double.from-int (* @(Chunk.coord-z chunk) 32))
+                min-x (Double.to-int (Double.floor (- (- hx r-pad) c-base-x)))
+                max-x (Double.to-int (Double.ceil (- (+ hx r-pad) c-base-x)))
+                min-y (Double.to-int (Double.floor (- (- hy r-pad) c-base-y)))
+                max-y (Double.to-int (Double.ceil (- (+ hy r-pad) c-base-y)))
+                min-z (Double.to-int (Double.floor (- (- hz r-pad) c-base-z)))
+                max-z (Double.to-int (Double.ceil (- (+ hz r-pad) c-base-z)))
+                cmin-x (if (< min-x 0) 0 min-x)
+                cmax-x (if (> max-x 31) 31 max-x)
+                cmin-y (if (< min-y 0) 0 min-y)
+                cmax-y (if (> max-y 31) 31 max-y)
+                cmin-z (if (< min-z 0) 0 min-z)
+                cmax-z (if (> max-z 31) 31 max-z)]
+            (when (and (<= cmin-x cmax-x)
+                       (and (<= cmin-y cmax-y)
+                            (<= cmin-z cmax-z)))
+              (let [p-data (Array.unsafe-raw (Chunk.voxel-data chunk))]
+                (do
+                  (Array.aset! (World.slot-modified world) i true)
+                  (for [z cmin-z (+ cmax-z 1)]
+                    (for [y cmin-y (+ cmax-y 1)]
+                      (for [x cmin-x (+ cmax-x 1)]
+                        (let [idx (+ (* z 1024) (+ (* y 32) x))
+                              offset (* idx 4)
+                              vx (- (+ c-base-x (Double.from-int x)) hx)
+                              vy (- (+ c-base-y (Double.from-int y)) hy)
+                              vz (- (+ c-base-z (Double.from-int z)) hz)
+                              dist (Double.sqrt (+ (+ (* vx vx) (* vy vy)) (* vz vz)))]
+                          (when (< dist r-pad)
+                            (let [old-id (Pointer.to-value (Pointer.add p-data (Long.from-int offset)))
+                                  sphere-sdf (Double.to-float (- dist radius))
+                                  neg-s (- 0.0f sphere-sdf)
+                                  old-sdf (Pointer.to-value (Pointer.add p-data (Long.from-int (+ offset 1))))
+                                  k-w 0.38f
+                                  h-w (Float.clamp 0.0f 1.0f (+ 0.5f (* 0.5f (/ (- old-sdf sphere-sdf) k-w))))
+                                  smin-sdf (- (+ (* old-sdf (- 1.0f h-w)) (* sphere-sdf h-w)) (* k-w (* h-w (- 1.0f h-w))))
+                                  new-sdf (if carve?
+                                            (if (> old-sdf neg-s) old-sdf neg-s)
+                                            (if (< smin-sdf old-sdf) smin-sdf old-sdf))]
+                              (when (not (and carve? (or (= old-id 255.0f) (= old-id 18.0f))))
+                                (do
+                                  (Pointer.set (Pointer.add p-data (Long.from-int (+ offset 1))) new-sdf)
+                                  (when (and (not carve?) (and (<= new-sdf 0.0f) (or (> old-sdf 0.0f) (< sphere-sdf -0.15f))))
+                                    (Pointer.set (Pointer.add p-data (Long.from-int offset)) mat-id)))))))))))))))
+        (when carve?
+          (World.record-carve! world hx hy hz radius)))))
+
+  ;; Anisotropic toughness- & fault-cleavage-guided CPU blast crater (mirrors GPU `solid-sim-wgsl` `va.z > 1.5`!)
+  (defn carve-blast-sdf-ex! [world hit-pos radius record-mono?]
+    (let [chunks (World.chunks world)
+          len (Array.length chunks)
+          hx @(Vector3.x hit-pos)
+          hy @(Vector3.y hit-pos)
+          hz @(Vector3.z hit-pos)
+          r-scan (+ (* radius 1.45) 3.5)]
+      (do
+        (for [i 0 len]
+          (let [chunk (Array.unsafe-nth chunks i)
+                c-base-x (Double.from-int (* @(Chunk.coord-x chunk) 32))
+                c-base-y (Double.from-int (* @(Chunk.coord-y chunk) 32))
+                c-base-z (Double.from-int (* @(Chunk.coord-z chunk) 32))
+                min-x (Double.to-int (Double.floor (- (- hx r-scan) c-base-x)))
+                max-x (Double.to-int (Double.ceil (- (+ hx r-scan) c-base-x)))
+                min-y (Double.to-int (Double.floor (- (- hy r-scan) c-base-y)))
+                max-y (Double.to-int (Double.ceil (- (+ hy r-scan) c-base-y)))
+                min-z (Double.to-int (Double.floor (- (- hz r-scan) c-base-z)))
+                max-z (Double.to-int (Double.ceil (- (+ hz r-scan) c-base-z)))
+                cmin-x (if (< min-x 0) 0 min-x)
+                cmax-x (if (> max-x 31) 31 max-x)
+                cmin-y (if (< min-y 0) 0 min-y)
+                cmax-y (if (> max-y 31) 31 max-y)
+                cmin-z (if (< min-z 0) 0 min-z)
+                cmax-z (if (> max-z 31) 31 max-z)]
+            (when (and (<= cmin-x cmax-x)
+                       (and (<= cmin-y cmax-y)
+                            (<= cmin-z cmax-z)))
+              (let [p-data (Array.unsafe-raw (Chunk.voxel-data chunk))]
+                (do
+                  (Array.aset! (World.slot-modified world) i true)
+                  (for [z cmin-z (+ cmax-z 1)]
+                  (for [y cmin-y (+ cmax-y 1)]
+                    (for [x cmin-x (+ cmax-x 1)]
+                      (let [idx (+ (* z 1024) (+ (* y 32) x))
+                            offset (* idx 4)
+                            wx (+ c-base-x (Double.from-int x))
+                            wy (+ c-base-y (Double.from-int y))
+                            wz (+ c-base-z (Double.from-int z))
+                            vx (- wx hx)
+                            vy (- wy hy)
+                            vz (- wz hz)
+                            dist (Double.sqrt (+ (+ (* vx vx) (* vy vy)) (* vz vz)))]
+                        (when (< dist r-scan)
+                          (let [old-id (Pointer.to-value (Pointer.add p-data (Long.from-int offset)))
+                                abs-id (Float.abs old-id)]
+                            (when (and (/= old-id 255.0f) (/= abs-id 18.0f))
+                              (let [mid (Int.clamp 1 254 (if (> abs-id 0.5f) (Float.to-int (+ abs-id 0.5f)) 1))
+                                    m-ref (Array.unsafe-nth &Materials.registry mid)
+                                    s-tough (Double.from-float @(Materials.Material.toughness m-ref))
+                                    s-tags @(Materials.Material.tags m-ref)
+                                    tough-mul (Double.clamp 0.38 1.38 (/ 1.30 (Double.sqrt (if (> s-tough 0.75) s-tough 0.75))))
+                                    sol-w (Double.from-float (Pointer.to-value (Pointer.add p-data (Long.from-int (+ offset 3)))))
+                                    cleav (if (> sol-w 10.01)
+                                            (Double.clamp 0.0 1.0 (/ (- sol-w 10.0) 5.90))
+                                            (if (> sol-w 0.005) (Double.clamp 0.0 1.0 (- sol-w (Double.floor sol-w))) 0.50))
+                                    cleav-mul (- 1.32 (* 0.58 cleav))
+                                    r-eff (* radius (* tough-mul cleav-mul))
+                                    brittle? (/= (Int.bit-and s-tags 16384) 0)
+                                    sed? (or (= mid 1) (or (= mid 4) (or (= mid 6) (or (= mid 21) (= mid 24)))))
+                                    wood? (or (= mid 3) (or (= mid 28) (= mid 30)))
+                                    eff-dist (if sed?
+                                               (+ (Double.sqrt (+ (* (* vx 0.86) (* vx 0.86))
+                                                                  (+ (* (* vy 1.26) (* vy 1.26))
+                                                                     (* (* vz 0.86) (* vz 0.86)))))
+                                                  (* 0.30 (Double.sin (* wy 2.1))))
+                                               (if brittle?
+                                                 (+ (* 0.55 dist)
+                                                    (* 0.45 (* 0.66 (+ (Double.abs vx) (+ (Double.abs vy) (Double.abs vz))))))
+                                                 (if wood?
+                                                   (Double.sqrt (+ (* (* vx 1.18) (* vx 1.18))
+                                                                   (+ (* (* vy 0.74) (* vy 0.74))
+                                                                      (* (* vz 1.18) (* vz 1.18)))))
+                                                   dist)))
+                                    carve-val (Double.to-float (- r-eff eff-dist))
+                                    old-sdf (Pointer.to-value (Pointer.add p-data (Long.from-int (+ offset 1))))]
+                                (when (> carve-val old-sdf)
+                                  (do
+                                    (Pointer.set (Pointer.add p-data (Long.from-int (+ offset 1))) carve-val)
+                                    (when (> carve-val 0.0f)
+                                      (Pointer.set (Pointer.add p-data (Long.from-int offset)) 0.0f)))))))))))))))))
+        ;; Negative radius tags this carve as an explosive blast so severed monoliths receive radial blast heave!
+        (when record-mono?
+          (World.record-carve! world hx hy hz (- 0.0 (* radius 1.32)))))))
+
+  (defn carve-blast-sdf! [world hit-pos radius]
+    (MancerSystem.carve-blast-sdf-ex! world hit-pos radius true))
+
+  ;; Destroy an orb slot cleanly (unless it is a real GoldBank 24k nugget, which stays collectable!)
+  (defn destroy-orb-slot! [state oslot keep-gold?]
+    (let [mbk (EngineState.mancers state)
+          rig (EngineState.rig state)
+          o-state (MancerBank.orb-state mbk)
+          o-idx (MancerBank.orb-idx mbk)
+          o-gen (MancerBank.orb-gen mbk)
+          o-mat (MancerBank.orb-mat mbk)
+          ecs (EngineState.ecs-world state)]
+      (when (> @(Array.unsafe-nth o-state oslot) 0)
+        (let [idx @(Array.unsafe-nth o-idx oslot)
+              gen @(Array.unsafe-nth o-gen oslot)
+              omat @(Array.unsafe-nth o-mat oslot)
+              is-gold? (= (Float.round omat) 5)]
+          (do
+            (Array.aset! o-state oslot 0)
+            (Array.aset! (MancerBank.orb-owner mbk) oslot -1)
+            (Array.aset! (MancerBank.orb-age mbk) oslot 0.0f)
+            (when (not (and keep-gold? is-gold?))
+              (do
+                (when (Uint64.= @(RigBelt.grab-idx rig) idx)
+                  (do
+                    (RigBelt.set-grab-idx! rig (Uint64.from-long 0l))
+                    (RigBelt.set-grab-mat! rig 0.0f)))
+                (if is-gold?
+                  (let [nslot (GoldSystem.nugget-slot-by-idx state idx)]
+                    (if (>= nslot 0)
+                      (GoldSystem.destroy-nugget-slot! state nslot)
+                      (let [ent (ECS.Entity.init (Handle.init idx gen))]
+                        (GameWorld.destroy-entity! ecs &ent))))
+                  (let [ent (ECS.Entity.init (Handle.init idx gen))]
+                    (GameWorld.destroy-entity! ecs &ent))))))))))
+
+  ;; Sever an orb from an Ecomancer's telekinetic halo when the player [4] Gauntlet-snatches or punts it!
+  (defn hijack-orb-by-idx! [state idx]
+    (let [oslot (MancerSystem.orb-slot-by-idx state idx)]
+      (when (>= oslot 0)
+        (let [mbk (EngineState.mancers state)]
+          (do
+            (Array.aset! (MancerBank.orb-owner mbk) oslot -2)
+            (Array.aset! (MancerBank.orb-state mbk) oslot 4)
+            (Array.aset! (MancerBank.orb-age mbk) oslot 14.0f))))))
+
+  ;; Spawn a physical CompBody halo charge (or real 25g 24k Gold Nugget for Goldmancers!)
+  (defn spawn-halo-orb! [state mslot spawn-pos init-vel mat-id]
+    (let [oslot (MancerSystem.find-free-orb-slot state)]
+      (if (< oslot 0)
+        -1
+        (let [mbk (EngineState.mancers state)
+              ecs (EngineState.ecs-world state)
+              is-gold? (= (Float.round mat-id) 5)
+              rad-f (if is-gold? 0.44f (if (< mat-id 256.0f) 0.68f 0.74f))
+              rad-d (Double.from-float rad-f)]
+          (if is-gold?
+            (let [nug-e (GoldSystem.spawn-nugget! state spawn-pos init-vel rad-d 25)]
+              (do
+                (Array.aset! (MancerBank.orb-state mbk) oslot 1)
+                (Array.aset! (MancerBank.orb-owner mbk) oslot mslot)
+                (Array.aset! (MancerBank.orb-idx mbk) oslot (ECS.Entity.index &nug-e))
+                (Array.aset! (MancerBank.orb-gen mbk) oslot (ECS.Entity.generation &nug-e))
+                (Array.aset! (MancerBank.orb-mat mbk) oslot mat-id)
+                (Array.aset! (MancerBank.orb-rad mbk) oslot rad-f)
+                (Array.aset! (MancerBank.orb-age mbk) oslot 0.0f)
+                oslot))
+            (let [col (Materials.slime-color mat-id 0)
+                  restit (Materials.boulder-restitution mat-id)
+                  fric (Materials.boulder-friction mat-id)
+                  bmass (Materials.body-density mat-id)
+                  binertia (Physics.dmax 0.12 (* bmass (* rad-d (* rad-d 0.65))))
+                  e (GameWorld.create-entity! ecs)
+                  rb (RigidBody.new @&spawn-pos (Quaternion.identity) bmass restit fric 0.06 0.12 binertia)
+                  vol (Volume.Ball (Sphere.init @&spawn-pos rad-d))]
+              (do
+                (Body.set-velocity! (RigidBody.body &rb) init-vel)
+                (add-component! ecs &e (CompBody.init rb))
+                (add-component! ecs &e (CompVolume.init vol))
+                (add-component! ecs &e (CompColor.init col))
+                (Array.aset! (MancerBank.orb-state mbk) oslot 1)
+                (Array.aset! (MancerBank.orb-owner mbk) oslot mslot)
+                (Array.aset! (MancerBank.orb-idx mbk) oslot (ECS.Entity.index &e))
+                (Array.aset! (MancerBank.orb-gen mbk) oslot (ECS.Entity.generation &e))
+                (Array.aset! (MancerBank.orb-mat mbk) oslot mat-id)
+                (Array.aset! (MancerBank.orb-rad mbk) oslot rad-f)
+                (Array.aset! (MancerBank.orb-age mbk) oslot 0.0f)
+                oslot)))))))
+
+  (defn destroy-mancer-slot! [state slot drop-orbs?]
+    (let [mbk (EngineState.mancers state)
+          rig (EngineState.rig state)
+          m-alive (MancerBank.alive mbk)
+          m-idx (MancerBank.idx mbk)
+          m-gen (MancerBank.gen mbk)
+          o-state (MancerBank.orb-state mbk)
+          o-owner (MancerBank.orb-owner mbk)
+          ecs (EngineState.ecs-world state)]
+      (when @(Array.unsafe-nth m-alive slot)
+        (let [idx @(Array.unsafe-nth m-idx slot)
+              gen @(Array.unsafe-nth m-gen slot)
+              ent (ECS.Entity.init (Handle.init idx gen))]
+          (do
+            ;; Release or clean up all halo orbs belonging to this Ecomancer!
+            (for [ok 0 20]
+              (when (and (> @(Array.unsafe-nth o-state ok) 0)
+                         (= @(Array.unsafe-nth o-owner ok) slot))
+                (if drop-orbs?
+                  (do
+                    ;; Unspent halo orbs drop under gravity as live physical matter!
+                    (Array.aset! o-owner ok -1)
+                    (Array.aset! o-state ok 4)
+                    (Array.aset! (MancerBank.orb-age mbk) ok 8.0f))
+                  (MancerSystem.destroy-orb-slot! state ok false))))
+            (when (Uint64.= @(RigBelt.grab-idx rig) idx)
+              (do
+                (RigBelt.set-grab-idx! rig (Uint64.from-long 0l))
+                (RigBelt.set-grab-mat! rig 0.0f)))
+            (GameWorld.destroy-entity! ecs &ent)
+            (Array.aset! m-alive slot false)
+            (Array.aset! (MancerBank.hp mbk) slot 0.0f)
+            (Array.aset! (MancerBank.flash mbk) slot 0.0f)
+            (Array.aset! (MancerBank.state mbk) slot 0)
+            (Array.aset! (MancerBank.prev-spd mbk) slot 0.0f))))))
+
+  (defn kill-mancer! [state slot pos dx dy dz]
+    (let [mbk (EngineState.mancers state)
+          ps (EngineState.particles state)
+          mmat @(Array.unsafe-nth (MancerBank.mat mbk) slot)
+          m (Float.round mmat)
+          is-law? (>= m 769)
+          fx (Double.to-float @(Vector3.x pos))
+          fy (Double.to-float @(Vector3.y pos))
+          fz (Double.to-float @(Vector3.z pos))
+          jpt (if is-law? PARTICLE-TYPE-MAGIC (Materials.jet-ptype mmat))
+          val1 (if (>= m 780) 45 (if is-law? 30 (if (= m 5) 35 20)))
+          val2 (if (>= m 780) 35 (if is-law? 25 (if (= m 5) 25 15)))
+          p1 (Vector3.add pos &(Vector3.init 0.18 0.35 0.0))
+          p2 (Vector3.add pos &(Vector3.init -0.18 0.35 0.0))
+          v1 (Vector3.init (+ (* (Double.from-float dx) 3.8) 2.2) 7.4 (+ (* (Double.from-float dz) 3.8) 1.5))
+          v2 (Vector3.init (- (* (Double.from-float dx) 3.8) 2.2) 6.8 (- (* (Double.from-float dz) 3.8) 1.5))]
+      (do
+        (if is-law?
+          (do
+            (ParticleSystem.emit-sparks! ps fx (+ fy 0.35f) fz 0.0f 1.0f 0.0f 56)
+            (ParticleSystem.emit! ps fx (+ fy 0.45f) fz 0.0f 6.0f 0.0f 2.8f 42 PARTICLE-TYPE-MAGIC 0.48f 0.12f))
+          (do
+            ;; Massive MAT_BLOOD burst + warlock arcane collapse!
+            (EngineState.push-voxel-action! state fx fy fz 2.75f 261.0f 0.94f 0.0f)
+            (ParticleSystem.emit! ps fx (+ fy 0.25f) fz (* dx 6.0f) 7.0f (* dz 6.0f) 2.5f 42 105.0f 0.48f 1.0f)
+            (ParticleSystem.emit! ps fx (+ fy 0.45f) fz 0.0f 5.5f 0.0f 2.2f 28 jpt 0.42f 0.65f)
+            (ParticleSystem.emit! ps fx (+ fy 0.65f) fz 0.0f 4.2f 0.0f 1.8f 24 PARTICLE-TYPE-MAGIC 0.45f 0.2f)))
+        (ignore (GoldSystem.spawn-nugget! state p1 v1 0.34 val1))
+        (ignore (GoldSystem.spawn-nugget! state p2 v2 0.30 val2))
+        (ignore (WandBelt.roll-loot-gem! (EngineState.wands state) (+ (* slot 37) @(EngineState.frame-count state))))
+        (MancerSystem.destroy-mancer-slot! state slot true))))
+
+  ;; Apply combat/hazard damage to an Ecomancer or Lawmancer
+  (defn damage-mancer! [state slot raw-dmg dx dy dz kb elem-tag]
+    (let [mbk (EngineState.mancers state)
+          m-alive (MancerBank.alive mbk)]
+      (if (or (< slot 0) (or (>= slot 4) (not @(Array.unsafe-nth m-alive slot))))
+        false
+        (let [mmat @(Array.unsafe-nth (MancerBank.mat mbk) slot)
+              is-law? (MancerSystem.lawmancer? mmat)
+              mult (if is-law? 1.0f (EnemySystem.elem-damage-mult mmat elem-tag false))
+              dmg (* raw-dmg mult)]
+          (if (<= dmg 0.25f)
+            false
+            (let [ecs (EngineState.ecs-world state)
+                  ps (EngineState.particles state)
+                  ent (ECS.Entity.init (Handle.init @(Array.unsafe-nth (MancerBank.idx mbk) slot)
+                                                    @(Array.unsafe-nth (MancerBank.gen mbk) slot)))
+                  cb-opt (the (Maybe CompBody) (get-component ecs &ent))]
+              (match cb-opt
+                (Maybe.Nothing)
+                  (do
+                    (Array.aset! m-alive slot false)
+                    false)
+                (Maybe.Just cb)
+                  (let [rb (CompBody.rb &cb)
+                        b (RigidBody.body rb)
+                        pos @(RigidBody.position rb)
+                        fx (Double.to-float @(Vector3.x &pos))
+                        fy (Double.to-float @(Vector3.y &pos))
+                        fz (Double.to-float @(Vector3.z &pos))
+                        next-hp (- @(Array.unsafe-nth (MancerBank.hp mbk) slot) dmg)]
+                    (do
+                      (Array.aset! (MancerBank.flash mbk) slot 1.0f)
+                      (Array.aset! (MancerBank.hurt-cd mbk) slot 0.32f)
+                      ;; Heavy stun interrupts active beam channel (state 2) or 6.5s re-attunement ritual (state 4)!
+                      (let [cst @(Array.unsafe-nth (MancerBank.state mbk) slot)]
+                        (when (and (> kb 8.0f) (or (= cst 2) (= cst 4)))
+                          (do
+                            (Array.aset! (MancerBank.state mbk) slot 0)
+                            (Array.aset! (MancerBank.cast-cd mbk) slot 1.15f))))
+                      (if is-law?
+                        (ParticleSystem.emit-sparks! ps fx (+ fy 0.25f) fz dx dy dz 14)
+                        (EnemySystem.squirt-blood! state ps fx (+ fy 0.2f) fz dx dy dz (/ dmg 18.0f)))
+                      (if (<= next-hp 0.0f)
+                        (MancerSystem.kill-mancer! state slot &pos dx dy dz)
+                        (do
+                          (Array.aset! (MancerBank.hp mbk) slot next-hp)
+                          (when (> kb 0.2f)
+                            (let [old-v @(Body.velocity b)
+                                  kb-d (Double.from-float kb)
+                                  dv (Vector3.init (* (Double.from-float dx) kb-d)
+                                                   (+ (* (Double.from-float dy) (* kb-d 0.48)) 4.6)
+                                                   (* (Double.from-float dz) kb-d))
+                                  nv (Vector3.add &old-v &dv)
+                                  nv-spd (Double.to-float (Vector3.mag &nv))]
+                              (do
+                                (Body.set-body-type! b (BodyType.Dynamic))
+                                (Body.set-is-sleeping! b false)
+                                (Body.set-velocity! b nv)
+                                (RigidBody.set-body! rb @b)
+                                (ECS.add-component! ecs &ent (CompBody.init @rb))
+                                (Array.aset! (MancerBank.prev-spd mbk) slot nv-spd))))))
+                      true)))))))))
+
+  ;; Cataclysmic Volatile Orb Detonation (when a Gunpowder/C4/Gel/Methane/Nitro orb is shot or ignited mid-orbit!)
+  (defn detonate-orb-slot! [state oslot]
+    (let [mbk (EngineState.mancers state)
+          o-state (MancerBank.orb-state mbk)]
+      (when (and (>= oslot 0) (and (< oslot 20) (> @(Array.unsafe-nth o-state oslot) 0)))
+        (let [ecs (EngineState.ecs-world state)
+              ent (ECS.Entity.init (Handle.init @(Array.unsafe-nth (MancerBank.orb-idx mbk) oslot)
+                                                @(Array.unsafe-nth (MancerBank.orb-gen mbk) oslot)))
+              cb-opt (the (Maybe CompBody) (get-component ecs &ent))]
+          (do
+            (match cb-opt
+              (Maybe.Nothing)
+                (MancerSystem.destroy-orb-slot! state oslot false)
+              (Maybe.Just cb)
+                (let [pos @(RigidBody.position (CompBody.rb &cb))
+                      fx (Double.to-float @(Vector3.x &pos))
+                      fy (Double.to-float @(Vector3.y &pos))
+                      fz (Double.to-float @(Vector3.z &pos))]
+                  (do
+                    (MancerSystem.destroy-orb-slot! state oslot false)
+                    (EngineState.enqueue-explosion! state fx fy fz 3.65f 0.92f -1)))))))))
+
+
+  ;; Spawn an Ecomancer warlock or Geometric Lawmancer at `spawn-pos`!
+  (defn spawn-mancer! [state spawn-pos vel raw-mat init-dx init-dz starter-orbs]
+    (let [slot (MancerSystem.find-free-mancer-slot state)]
+      (if (< slot 0)
+        -1
+        (let [mbk (EngineState.mancers state)
+              ecs (EngineState.ecs-world state)
+              fc @(EngineState.frame-count state)
+              aff-mat (MancerSystem.normalize-mancer-mat raw-mat (+ (* fc 11) (* slot 19)))
+              is-law? (MancerSystem.lawmancer? aff-mat)
+              mhp (MancerSystem.mancer-max-hp aff-mat)
+              rad-f (if is-law? 0.72f 0.66f)
+              rad-d (if is-law? 0.72 0.66)
+              col (if is-law? (Vector3.init 0.95 0.85 1.0) (Materials.slime-color aff-mat 0))
+              e (GameWorld.create-entity! ecs)
+              rb (RigidBody.new @&spawn-pos (Quaternion.identity) 1.55 0.18 0.35 0.16 0.25 0.25)
+              vol (Volume.Ball (Sphere.init @&spawn-pos rad-d))
+              b3 (* slot 3)]
+          (do
+            (Body.set-inv-inertia! (RigidBody.body &rb) 0.0)
+            (Body.set-velocity! (RigidBody.body &rb) @&vel)
+            (add-component! ecs &e (CompBody.init rb))
+            (add-component! ecs &e (CompVolume.init vol))
+            (add-component! ecs &e (CompColor.init col))
+            (Array.aset! (MancerBank.alive mbk) slot true)
+            (Array.aset! (MancerBank.idx mbk) slot (ECS.Entity.index &e))
+            (Array.aset! (MancerBank.gen mbk) slot (ECS.Entity.generation &e))
+            (Array.aset! (MancerBank.mat mbk) slot aff-mat)
+            (Array.aset! (MancerBank.hp mbk) slot mhp)
+            (Array.aset! (MancerBank.max-hp mbk) slot mhp)
+            (Array.aset! (MancerBank.rad mbk) slot rad-f)
+            (Array.aset! (MancerBank.cast-cd mbk) slot 1.15f)
+            (Array.aset! (MancerBank.siphon-cd mbk) slot 0.35f)
+            (Array.aset! (MancerBank.flash mbk) slot -0.65f)
+            (Array.aset! (MancerBank.hurt-cd mbk) slot 0.20f)
+            (Array.aset! (MancerBank.dir mbk) b3 init-dx)
+            (Array.aset! (MancerBank.dir mbk) (+ b3 1) 0.0f)
+            (Array.aset! (MancerBank.dir mbk) (+ b3 2) init-dz)
+            (Array.aset! (MancerBank.prev-spd mbk) slot (Double.to-float (Vector3.mag &vel)))
+            (Array.aset! (MancerBank.state mbk) slot 0)
+            (Array.aset! (MancerBank.timer mbk) slot 0.0f)
+            (Array.aset! (MancerBank.phase mbk) slot (* (Float.from-int slot) 1.57f))
+            (Array.aset! (MancerBank.sup-pos mbk) b3 (Double.to-float @(Vector3.x &spawn-pos)))
+            (Array.aset! (MancerBank.sup-pos mbk) (+ b3 1) (Double.to-float @(Vector3.y &spawn-pos)))
+            (Array.aset! (MancerBank.sup-pos mbk) (+ b3 2) (Double.to-float @(Vector3.z &spawn-pos)))
+            (Array.aset! (MancerBank.sup-age mbk) slot (if is-law? 0.0f 0.5f))
+            (Array.aset! (MancerBank.trap-timer mbk) slot (if is-law? -1.0f 0.0f))
+            (when (not is-law?)
+              (for [si 0 starter-orbs]
+                (let [ang (* (Float.from-int si) 1.5708f)
+                      op (Vector3.add &spawn-pos &(Vector3.init (* (Double.from-float (MancerSystem.fcos ang)) 1.65)
+                                                                0.55
+                                                                (* (Double.from-float (MancerSystem.fsin ang)) 1.65)))]
+                  (ignore (MancerSystem.spawn-halo-orb! state slot op (Vector3.init 0.0 1.5 0.0) aff-mat)))))
+            slot)))))
+)

@@ -1,0 +1,138 @@
+;; =============================================================================
+;; shaders/render/header_and_ao.carp — Bindings, Fullscreen VS, Box Intersect, Soft Shadow & Voxel AO
+;; =============================================================================
+
+(def render-header-and-ao-wgsl "
+struct FragmentOutput {
+    @location(0) color: vec4<f32>,
+    @builtin(frag_depth) depth: f32,
+}
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var solid_texture: texture_3d<f32>;
+@group(0) @binding(2) var voxel_sampler: sampler;
+@group(0) @binding(3) var liquid_texture: texture_3d<f32>;
+@group(0) @binding(4) var gas_texture: texture_3d<f32>;
+@group(0) @binding(5) var light_texture: texture_3d<f32>;
+@group(0) @binding(6) var<storage, read> materials: array<Material>;
+@group(0) @binding(7) var<storage, read> s_entities: array<Entity>;
+@group(0) @binding(8) var vel_texture: texture_3d<f32>;
+@group(0) @binding(9) var detail_texture: texture_3d<f32>;
+@group(0) @binding(10) var detail_sampler: sampler;
+@group(0) @binding(11) var curl_texture: texture_3d<f32>;
+@group(0) @binding(12) var far_solid_texture: texture_3d<f32>;
+@group(0) @binding(13) var rigid_brick_texture: texture_3d<f32>;
+@group(0) @binding(14) var media_texture: texture_3d<f32>;
+
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) vi: u32) -> VertexOutput {
+    var pos: array<vec2<f32>, 3> = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 3.0, -1.0),
+        vec2<f32>(-1.0,  3.0),
+    );
+    var out: VertexOutput;
+    let p = pos[vi];
+    out.position = vec4<f32>(p, 0.0, 1.0);
+    out.uv = (p + 1.0) * 0.5;
+    return out;
+}
+
+fn intersect_box(ro: vec3<f32>, rd: vec3<f32>, box_min: vec3<f32>, box_max: vec3<f32>, t0: ptr<function, f32>, t1: ptr<function, f32>) -> bool {
+    let inv_d = 1.0 / rd;
+    let t_bot = inv_d * (box_min - ro);
+    let t_top = inv_d * (box_max - ro);
+    let t_min = min(t_bot, t_top);
+    let t_max = max(t_bot, t_top);
+    let t_near = max(t_min.x, max(t_min.y, t_min.z));
+    let t_far = min(t_max.x, min(t_max.y, t_max.z));
+    *t0 = t_near;
+    *t1 = t_far;
+    return t_near < t_far && t_far > 0.0;
+}
+
+fn getShadow(ro: vec3<f32>, rd: vec3<f32>, mint: f32, maxt: f32, k: f32) -> f32 {
+    var res: f32 = 1.0;
+    var t = mint;
+    var ph: f32 = 1e20;
+    for (var i = 0; i < 20; i = i + 1) {
+        let p = ro + rd * t;
+        let wrapped_p = p - floor(p / 160.0) * 160.0;
+        let uvw = clamp(wrapped_p / 160.0, vec3<f32>(0.002), vec3<f32>(0.998));
+        let raw_sg = textureSampleLevel(solid_texture, voxel_sampler, uvw, 0.0).g;
+        let h = select(raw_sg * 0.5, raw_sg * 0.88, raw_sg > 2.2);
+        
+        if (h < 0.008) {
+            return 0.05;
+        }
+        
+        let y = (h * h) / (2.0 * ph);
+        let d = sqrt(max(0.0, h * h - y * y));
+        res = min(res, k * d / max(0.0, t - y));
+        ph = h;
+        
+        t += clamp(h, 0.15, 4.8);
+        if (t > maxt) {
+            break;
+        }
+    }
+    return clamp(res * res * (3.0 - 2.0 * res), 0.05, 1.0);
+}
+
+fn getAO(p: vec3<f32>, n: vec3<f32>) -> f32 {
+    let hrs = array<f32, 3>(0.30, 1.65, 3.85);
+    let wts = array<f32, 3>(1.05, 0.68, 0.42);
+    var occ = 0.0;
+    for (var i = 0; i < 3; i = i + 1) {
+        let hr = hrs[i];
+        let aopos = p + n * hr;
+        let wrapped_p = aopos - floor(aopos / 160.0) * 160.0;
+        let uvw = clamp(wrapped_p / 160.0, vec3<f32>(0.002), vec3<f32>(0.998));
+        let d = textureSampleLevel(solid_texture, voxel_sampler, uvw, 0.0).g * 0.5;
+        occ += max(0.0, (hr - d)) * wts[i];
+    }
+    return clamp(1.0 - occ * 0.36, 0.0, 1.0);
+}
+
+// ---------------------------------------------------------------------------
+// 3D Procedural Stress Fracture Functions (driven by light_texture.a [0..1])
+// ---------------------------------------------------------------------------
+fn hash33(q: vec3<i32>) -> vec3<f32> {
+    var v = bitcast<vec3<u32>>(q) * 1664525u + vec3<u32>(1013904223u);
+    v.x += v.y * v.z;
+    v.y += v.z * v.x;
+    v.z += v.x * v.y;
+    v = v ^ (v >> vec3<u32>(16u));
+    v.x += v.y * v.z;
+    v.y += v.z * v.x;
+    v.z += v.x * v.y;
+    return vec3<f32>(v & vec3<u32>(65535u)) / 65535.0;
+}
+
+fn vnoise3(x: vec3<f32>) -> vec3<f32> {
+    let i = vec3<i32>(floor(x));
+    let f = fract(x);
+    let u_f = f * f * (3.0 - 2.0 * f);
+    let n000 = hash33(i + vec3<i32>(0, 0, 0));
+    let n100 = hash33(i + vec3<i32>(1, 0, 0));
+    let n010 = hash33(i + vec3<i32>(0, 1, 0));
+    let n110 = hash33(i + vec3<i32>(1, 1, 0));
+    let n001 = hash33(i + vec3<i32>(0, 0, 1));
+    let n101 = hash33(i + vec3<i32>(1, 0, 1));
+    let n011 = hash33(i + vec3<i32>(0, 1, 1));
+    let n111 = hash33(i + vec3<i32>(1, 1, 1));
+    let nx00 = mix(n000, n100, u_f.x);
+    let nx10 = mix(n010, n110, u_f.x);
+    let nx01 = mix(n001, n101, u_f.x);
+    let nx11 = mix(n011, n111, u_f.x);
+    let nxy0 = mix(nx00, nx10, u_f.y);
+    let nxy1 = mix(nx01, nx11, u_f.y);
+    return mix(nxy0, nxy1, u_f.z) * 2.0 - vec3<f32>(1.0);
+}
+
+")

@@ -1,0 +1,754 @@
+;; =============================================================================
+;; shaders/render/fracture_and_surface.carp — 3D Voronoi Fracture Profiles, Crag SDF & Spectral Surface Relief
+;; =============================================================================
+
+(def render-fracture-and-surface-wgsl "
+struct FractureProfile {
+    scale: vec3<f32>,
+    jitter: f32,
+    warp_smooth: f32,
+    warp_jagged: f32,
+    width_mul: f32,
+    splinter_gain: f32,
+    sub_scale: f32,
+}
+
+fn get_fracture_profile(mat_id_u: u32, tags: u32, toughness: f32) -> FractureProfile {
+    let is_brittle = (tags & 16384u) != 0u;
+    let is_organic = (tags & 536870912u) != 0u;
+    let is_granular = (tags & 2048u) != 0u;
+    let is_transparent = (tags & 4194304u) != 0u;
+
+    var prof: FractureProfile;
+    prof.scale = vec3<f32>(1.20, 1.20, 1.20);
+    prof.jitter = select(0.80, 0.52, is_brittle && is_transparent);
+    prof.warp_smooth = select(0.24, 0.50, is_organic || is_granular);
+    prof.warp_jagged = select(0.14, 0.28, is_brittle);
+    prof.width_mul = select(1.0, 0.78, is_brittle);
+    prof.splinter_gain = select(0.85, 1.25, is_brittle);
+    prof.sub_scale = 3.4;
+
+    if (is_organic || is_granular) {
+        prof.warp_jagged = 0.04;
+        prof.width_mul = 1.35;
+        prof.splinter_gain = 0.22;
+    }
+
+    switch (mat_id_u) {
+        case 1u: { // Stone: horizontal sedimentary strata + gritty stepped joints
+            prof.scale = vec3<f32>(1.15, 1.68, 1.15);
+            prof.jitter = 0.80;
+            prof.warp_smooth = 0.22;
+            prof.warp_jagged = 0.20;
+            prof.width_mul = 0.96;
+            prof.splinter_gain = 0.85;
+            prof.sub_scale = 3.3;
+        }
+        case 2u: { // Soil: crumbly rounded earth desiccation & slump tears
+            prof.scale = vec3<f32>(1.08, 1.08, 1.08);
+            prof.jitter = 0.88;
+            prof.warp_smooth = 0.54;
+            prof.warp_jagged = 0.03;
+            prof.width_mul = 1.45;
+            prof.splinter_gain = 0.18;
+            prof.sub_scale = 2.6;
+        }
+        case 3u: { // Wood: long vertical fibrous grain splits & splinters
+            prof.scale = vec3<f32>(2.85, 0.48, 2.85);
+            prof.jitter = 0.68;
+            prof.warp_smooth = 0.12;
+            prof.warp_jagged = 0.22;
+            prof.width_mul = 1.05;
+            prof.splinter_gain = 0.95;
+            prof.sub_scale = 4.2;
+        }
+        case 4u: { // Coal: blocky cleat-jointed seams with sharp angular kinks
+            prof.scale = vec3<f32>(1.32, 1.85, 1.32);
+            prof.jitter = 0.50;
+            prof.warp_smooth = 0.07;
+            prof.warp_jagged = 0.26;
+            prof.width_mul = 0.98;
+            prof.splinter_gain = 1.05;
+            prof.sub_scale = 3.5;
+        }
+        case 5u: { // Gold: tight ductile metallic stress creases
+            prof.scale = vec3<f32>(1.65, 1.65, 1.65);
+            prof.jitter = 0.60;
+            prof.warp_smooth = 0.28;
+            prof.warp_jagged = 0.10;
+            prof.width_mul = 0.72;
+            prof.splinter_gain = 0.45;
+            prof.sub_scale = 3.0;
+        }
+        case 8u: { // Ice: glacial lightning-bolt kinks + crisp frost spiderwebs
+            prof.scale = vec3<f32>(1.18, 1.18, 1.18);
+            prof.jitter = 0.78;
+            prof.warp_smooth = 0.05;
+            prof.warp_jagged = 0.36;
+            prof.width_mul = 0.76;
+            prof.splinter_gain = 1.35;
+            prof.sub_scale = 3.9;
+        }
+        case 9u: { // Glass: knife-thin conchoidal shatter + dense micro-webbing
+            prof.scale = vec3<f32>(1.28, 1.28, 1.28);
+            prof.jitter = 0.48;
+            prof.warp_smooth = 0.02;
+            prof.warp_jagged = 0.15;
+            prof.width_mul = 0.62;
+            prof.splinter_gain = 1.48;
+            prof.sub_scale = 4.5;
+        }
+        case 13u: { // Spore Pod: glowing bioluminescent cellular membrane veins
+            prof.scale = vec3<f32>(1.25, 1.25, 1.25);
+            prof.jitter = 0.72;
+            prof.warp_smooth = 0.58;
+            prof.warp_jagged = 0.0;
+            prof.width_mul = 1.20;
+            prof.splinter_gain = 0.40;
+            prof.sub_scale = 2.8;
+        }
+        case 14u, 15u: { // Crystal & Amethyst: straight geometric polyhedral cleavage facets
+            prof.scale = vec3<f32>(1.25, 1.15, 1.25);
+            prof.jitter = 0.28;
+            prof.warp_smooth = 0.015;
+            prof.warp_jagged = 0.06;
+            prof.width_mul = 0.68;
+            prof.splinter_gain = 1.30;
+            prof.sub_scale = 3.2;
+        }
+        case 16u: { // Obsidian: volcanic glass razor-jagged lightning fractures
+            prof.scale = vec3<f32>(1.22, 1.22, 1.22);
+            prof.jitter = 0.76;
+            prof.warp_smooth = 0.03;
+            prof.warp_jagged = 0.40;
+            prof.width_mul = 0.74;
+            prof.splinter_gain = 1.40;
+            prof.sub_scale = 4.1;
+        }
+        case 17u: { // Rad-Ore: dense jagged radioactive mineral seams
+            prof.scale = vec3<f32>(1.60, 1.60, 1.60);
+            prof.jitter = 0.70;
+            prof.warp_smooth = 0.08;
+            prof.warp_jagged = 0.34;
+            prof.width_mul = 0.84;
+            prof.splinter_gain = 1.20;
+            prof.sub_scale = 3.7;
+        }
+        case 26u, 30u: { // Moss & Canopy Foliage: soft velvety organic tuft tears
+            prof.scale = vec3<f32>(1.35, 1.35, 1.35);
+            prof.jitter = 0.90;
+            prof.warp_smooth = 0.62;
+            prof.warp_jagged = 0.02;
+            prof.width_mul = 1.48;
+            prof.splinter_gain = 0.20;
+            prof.sub_scale = 2.8;
+        }
+        case 27u, 31u: { // Hanging Vine & Thorn-Briar: vertical braided fibrous strands
+            prof.scale = vec3<f32>(3.10, 0.42, 3.10);
+            prof.jitter = 0.72;
+            prof.warp_smooth = 0.18;
+            prof.warp_jagged = 0.24;
+            prof.width_mul = 1.08;
+            prof.splinter_gain = 0.92;
+            prof.sub_scale = 4.4;
+        }
+        case 28u: { // Shelf Fungus: springy pleated gill-cap cellular flesh
+            prof.scale = vec3<f32>(1.55, 0.95, 1.55);
+            prof.jitter = 0.74;
+            prof.warp_smooth = 0.50;
+            prof.warp_jagged = 0.04;
+            prof.width_mul = 1.28;
+            prof.splinter_gain = 0.36;
+            prof.sub_scale = 3.0;
+        }
+        case 29u: { // Glow-Bulb: warm bioluminescent lantern fruit membrane veins
+            prof.scale = vec3<f32>(1.30, 1.30, 1.30);
+            prof.jitter = 0.70;
+            prof.warp_smooth = 0.56;
+            prof.warp_jagged = 0.0;
+            prof.width_mul = 1.18;
+            prof.splinter_gain = 0.44;
+            prof.sub_scale = 2.9;
+        }
+        default: {
+            if (toughness >= 8.0) {
+                prof.width_mul *= 0.82;
+            }
+        }
+    }
+    return prof;
+}
+
+// Single-pass 3D Euclidean Voronoi edge distance + analytical seam direction with per-material jitter
+fn voronoi_edge_3d(x: vec3<f32>, jitter_amt: f32) -> vec4<f32> {
+    let base = vec3<i32>(floor(x));
+    let frac_p = fract(x);
+    let j_margin = 0.5 * (1.0 - jitter_amt);
+    var d1: f32 = 8.0;
+    var d2: f32 = 8.0;
+    var r1 = vec3<f32>(0.0);
+    var r2 = vec3<f32>(0.0);
+
+    for (var kz = -1; kz <= 1; kz = kz + 1) {
+        for (var ky = -1; ky <= 1; ky = ky + 1) {
+            for (var kx = -1; kx <= 1; kx = kx + 1) {
+                let g = vec3<f32>(f32(kx), f32(ky), f32(kz));
+                let jitter = hash33(base + vec3<i32>(kx, ky, kz));
+                let r = g + (vec3<f32>(j_margin) + jitter_amt * jitter) - frac_p;
+                let d = dot(r, r);
+                if (d < d1) {
+                    d2 = d1;
+                    r2 = r1;
+                    d1 = d;
+                    r1 = r;
+                } else if (d < d2) {
+                    d2 = d;
+                    r2 = r;
+                }
+            }
+        }
+    }
+    let diff = r2 - r1;
+    let seam_dir = diff / max(length(diff), 0.0001);
+    let edge_dist = abs(0.5 * dot(r1 + r2, seam_dir));
+    return vec4<f32>(seam_dir, edge_dist);
+}
+
+fn sample_spectral_3d(q: vec3<f32>) -> vec4<f32> {
+    // fract() keeps large world coordinates precise; detail_sampler (Repeat + Linear) wraps 63->0 seamlessly!
+    return textureSampleLevel(detail_texture, detail_sampler, fract(q * (1.0 / 64.0)), 0.0);
+}
+
+fn sample_curl_3d(q: vec3<f32>) -> vec4<f32> {
+    // .rgb = divergence-free Kolmogorov curl velocity; .a = capillary-gravity wave Hessian caustic cusps!
+    return textureSampleLevel(curl_texture, detail_sampler, fract(q * (1.0 / 64.0)), 0.0);
+}
+
+fn wrap_world_uvw(q: vec3<f32>) -> vec3<f32> {
+    let w = q - floor(q / 160.0) * 160.0;
+    return clamp(w / 160.0, vec3<f32>(0.002), vec3<f32>(0.998));
+}
+
+// Upward 7-step SDF sky-visibility march: darkens enclosed mountain caves & Citadel domes (y = 20..65) under solid stone roofs
+// while keeping sheer outdoor cliffs, open canyons, and dappled woodland tree canopies naturally lit!
+fn eval_sky_exposure(p: vec3<f32>, raw_n: vec3<f32>, box_max_y: f32) -> f32 {
+    let base_sky = clamp((p.y + 8.0) / 22.0, 0.0, 1.0);
+    if (base_sky <= 0.002) { return 0.0; }
+
+    let up_dir = normalize(vec3<f32>(raw_n.x * 0.52, 1.0, raw_n.z * 0.52));
+    let p_origin = p + raw_n * 0.44;
+    var sky_trans: f32 = 1.0;
+    var t_sky: f32 = 1.10;
+
+    for (var s = 0; s < 5; s = s + 1) {
+        let q = p_origin + up_dir * t_sky;
+        if (q.y >= box_max_y - 1.5 || any(abs(q.xz - u.cam_pos.xz) > vec2<f32>(76.0))) {
+            break;
+        }
+        let w_q = q - floor(q / 160.0) * 160.0;
+        let uvw_q = clamp(w_q / 160.0, vec3<f32>(0.002), vec3<f32>(0.998));
+        let d_world = textureSampleLevel(solid_texture, voxel_sampler, uvw_q, 0.0).g;
+        if (d_world < 0.12) {
+            if (q.y > 14.0) {
+                let ip_q = vec3<i32>(clamp(w_q, vec3<f32>(0.0), vec3<f32>(159.0)));
+                var mat_q = u32(round(abs(textureLoad(solid_texture, ip_q, 0).r)));
+                if (mat_q == 0u) {
+                    let ip_up = (ip_q + vec3<i32>(0, 1, 0)) % vec3<i32>(160);
+                    mat_q = u32(round(abs(textureLoad(solid_texture, ip_up, 0).r)));
+                }
+                let is_canopy = (mat_q == 30u) || (mat_q == 27u) || (mat_q == 3u) || (mat_q == 29u);
+                if (is_canopy) {
+                    sky_trans = max(0.50, sky_trans * 0.78);
+                    t_sky = t_sky + 2.6;
+                    continue;
+                }
+            }
+            sky_trans = sky_trans * smoothstep(-0.55, 0.12, d_world);
+            if (sky_trans < 0.03) {
+                sky_trans = 0.0;
+                break;
+            }
+        }
+        t_sky = t_sky + clamp(d_world * 0.92, 1.85, 6.5);
+        if (t_sky > 28.0) {
+            break;
+        }
+    }
+    if (sky_trans > 0.03 && p.y < 64.0) {
+        let far_top_y = (floor(u.cam_pos.y / 128.0) + 3.0) * 128.0 - 6.0;
+        var tf_sky = max(t_sky, 28.0);
+        for (var fs = 0; fs < 2; fs = fs + 1) {
+            let qf = p_origin + up_dir * tf_sky;
+            if (qf.y >= far_top_y) { break; }
+            let df = textureSampleLevel(far_solid_texture, detail_sampler, fract(qf * (1.0 / 640.0)), 0.0).g;
+            if (df < 0.8) {
+                sky_trans = sky_trans * smoothstep(-3.5, 0.8, df);
+                if (sky_trans < 0.03) {
+                    sky_trans = 0.0;
+                    break;
+                }
+            }
+            tf_sky = tf_sky + clamp(df * 0.85, 8.0, 28.0);
+        }
+    }
+    return base_sky * sky_trans;
+}
+
+// Continuous 2-octave ridged sub-voxel SDF erosion (0.30m .. 1.8m wavelengths; note d_vox = val.g * 0.5):
+// Carves crisp ~20cm rock teeth & ledges while tapering inward carve to 0 by d_vox <= -0.085 so thin ridges NEVER tunnel!
+fn eval_subvoxel_crag_sdf(p: vec3<f32>, d_vox: f32, t_ray: f32) -> f32 {
+    let dist_fade = smoothstep(28.0, 8.0, t_ray) * smoothstep(0.32, 0.14, d_vox);
+    if (dist_fade <= 0.005 || d_vox <= -0.095) { return 0.0; }
+
+    // Smoothly zero out across Abyssal Seal bands (local_y in [-192 .. -186.2]) so runic seals stay flat
+    let seg_idx = select(0.0, floor((-192.0 - p.y) / 192.0) + 1.0, p.y < -192.0);
+    let local_y = p.y + seg_idx * 192.0;
+    let seal_guard = smoothstep(-186.8, -184.5, local_y);
+    let env = dist_fade * seal_guard;
+    if (env <= 0.005) { return 0.0; }
+
+    // Octave A (~0.9m .. 2.0m): polyhedral crag arêtes + stepped sedimentary shelves
+    let s1 = sample_spectral_3d(p * vec3<f32>(2.15, 3.00, 2.15));
+    let ridge1 = sqrt(s1.r * s1.r + 0.012);
+    let step_u = p.y * 0.82 + s1.g * 1.35;
+    let shelf1 = abs(fract(step_u) - 0.5) * 0.48;
+
+    // Octave B (~0.32m .. 0.75m, rotated 37 deg + domain-warped): gated to <14m where 30cm chips exceed 1 pixel at 360p!
+    var ridge2_term: f32 = 0.0048;
+    if (t_ray < 14.0) {
+        let pr = vec3<f32>(p.x * 0.7986 - p.z * 0.6018, p.y * 1.24, p.x * 0.6018 + p.z * 0.7986);
+        let s2 = sample_spectral_3d(pr * 5.20 + vec3<f32>(s1.b, s1.g, s1.r) * 0.68);
+        let ridge2 = sqrt(s2.r * s2.r + 0.016);
+        ridge2_term = mix(0.0048, ridge2 * 0.038, smoothstep(14.0, 7.0, t_ray));
+    }
+
+    let raw_carve = clamp((ridge1 * 0.078 + shelf1 * 0.032 + ridge2_term) - 0.034, -0.028, 0.068);
+    let in_guard = smoothstep(-0.085, -0.012, d_vox);
+    let guarded_carve = select(raw_carve * smoothstep(-0.095, -0.035, d_vox), raw_carve * in_guard, raw_carve > 0.0);
+    return guarded_carve * env;
+}
+
+fn sample_displaced_solid_sdf(q: vec3<f32>, t_ray: f32) -> f32 {
+    let d_vox = textureSampleLevel(solid_texture, voxel_sampler, wrap_world_uvw(q), 0.0).g * 0.5;
+    if (d_vox >= 0.36 || d_vox <= -0.095) { return d_vox; }
+    return d_vox + eval_subvoxel_crag_sdf(q, d_vox, t_ray);
+}
+
+struct SurfaceImperfection {
+    tangent_bump: vec3<f32>,
+    micro_cavity: f32,
+    albedo_grain: f32,
+    spec_glint: f32,
+}
+
+// Evaluates 2-scale (Meso 0.25m..1.5m + 37-deg rotated domain-warped Micro 2cm..6cm) spectral relief:
+//   mode 0 = Craggy ridged Stone, Bedrock & Jagged Ore (sharp C0 arêtes + stepped strata + V-crevices)
+//   mode 1 = Conchoidal razor-flaked Obsidian, Flinty Ice, Glass & Bitumen
+//   mode 2 = Stepped polyhedral Crystal cleavage, Anthracite Coal & Metallic facets
+//   mode 3 = Deeply furrowed Bark & braided fibrous Vine / Thorn-Briar
+//   mode 4 = Soft crumbly / velvety / waxy Organic & Granular (Soil, Moss, Foliage, Slime, Soap, Sponge, Fungus)
+//   mode 5 = Wind-rippled Quartz Sand
+fn eval_spec_relief_2scale(
+    p_ws: vec3<f32>,
+    meso_sc: vec3<f32>,
+    micro_sc: vec3<f32>,
+    swap_xy: bool,
+    mode: u32,
+    weights: vec4<f32>,
+    meso_w: f32,
+    micro_w: f32
+) -> vec3<f32> {
+    let qm_raw = p_ws * meso_sc;
+    let qm = select(qm_raw, vec3<f32>(qm_raw.y, qm_raw.x, qm_raw.z), swap_xy);
+    let sm = sample_spectral_3d(qm);
+
+    var sf = vec4<f32>(0.0);
+    if (micro_w > 0.008) {
+        let pr = vec3<f32>(p_ws.x * 0.7986 - p_ws.z * 0.6018, p_ws.y, p_ws.x * 0.6018 + p_ws.z * 0.7986);
+        let qf_raw = pr * micro_sc + vec3<f32>(sm.b, sm.g, sm.r) * weights.w;
+        let qf = select(qf_raw, vec3<f32>(qf_raw.y, qf_raw.x, qf_raw.z), swap_xy);
+        sf = sample_spectral_3d(qf);
+    }
+
+    var hm: f32 = 0.0;
+    var hf: f32 = 0.0;
+    var crest: f32 = 0.0;
+    var crevice: f32 = 0.0;
+
+    if (mode == 0u) {
+        let r_m1 = clamp(1.0 - abs(sm.r * 1.45 + sm.b * 0.55), 0.0, 1.0);
+        let r_m2 = clamp(1.0 - abs(sm.b * 1.35 - sm.r * 0.45), 0.0, 1.0);
+        let crag_m = (r_m1 * r_m1 * 1.18 + r_m2 * r_m2 * 0.56) - 0.58;
+        let strat_u = sm.g * 2.4;
+        let strat_fl = floor(strat_u);
+        let strat_m = (strat_fl + smoothstep(0.26, 0.74, strat_u - strat_fl)) * 0.42;
+        hm = crag_m * weights.x + strat_m * weights.y;
+
+        let r_f = clamp(1.0 - abs(sf.r * 1.55), 0.0, 1.0);
+        let v_seam = pow(clamp(1.0 - abs(sf.g * 1.85), 0.0, 1.0), 2.2);
+        hf = (r_f * r_f - 0.36) * weights.z - v_seam * 0.58 + sf.a * 0.24;
+
+        crest = clamp((r_m1 * r_m1 * 0.74 + r_f * r_f * 0.48 * micro_w) - 0.30, 0.0, 1.0);
+        crevice = clamp(max(0.0, -crag_m) * 0.70 + v_seam * 0.88 * micro_w + max(0.0, -sf.a) * 0.32 * micro_w, 0.0, 1.0);
+    } else if (mode == 1u) {
+        let wave_m = sin(sm.b * 3.1 + sm.r * 1.15);
+        let rib_m = pow(clamp(1.0 - abs(wave_m), 0.0, 1.0), 1.8);
+        hm = (rib_m * 1.12 - 0.38) * weights.x + sm.b * weights.y;
+
+        let wave_f = sin(sf.b * 3.4 + sf.r * 1.30);
+        let rib_f = pow(clamp(1.0 - abs(wave_f), 0.0, 1.0), 2.0);
+        hf = (rib_f - 0.34) * weights.z + sf.a * 0.18;
+
+        crest = clamp(rib_m * 0.78 + rib_f * 0.50 * micro_w - 0.28, 0.0, 1.0);
+        crevice = clamp((1.0 - rib_m) * 0.44 + max(0.0, -sf.a) * 0.25 * micro_w, 0.0, 1.0);
+    } else if (mode == 2u) {
+        let u_m = sm.b * 2.7 + sm.r * 0.75;
+        let fl_m = floor(u_m);
+        let step_m = (fl_m + smoothstep(0.30, 0.70, u_m - fl_m)) * 0.40;
+        let arris_m = clamp(1.0 - abs(sm.r * 1.50), 0.0, 1.0);
+        hm = step_m * weights.x + (arris_m * arris_m - 0.38) * weights.y;
+
+        let u_f = sf.b * 2.5 + sf.g * 0.65;
+        let fl_f = floor(u_f);
+        let step_f = (fl_f + smoothstep(0.28, 0.72, u_f - fl_f)) * 0.38;
+        hf = step_f * weights.z + sf.a * 0.22;
+
+        let riser = 1.0 - abs((u_m - fl_m) * 2.0 - 1.0);
+        crest = clamp(arris_m * 0.66 + smoothstep(0.45, 0.88, riser) * 0.46 + max(0.0, sf.a) * 0.42 * micro_w, 0.0, 1.0);
+        crevice = clamp(max(0.0, -sm.b) * 0.44 + max(0.0, -sf.a) * 0.35 * micro_w, 0.0, 1.0);
+    } else if (mode == 3u) {
+        let cleft_m = pow(clamp(1.0 - abs(sm.g * 1.55), 0.0, 1.0), 1.9);
+        let plate_m = clamp(1.0 - abs(sm.g * 1.15 + sm.b * 0.40), 0.0, 1.0);
+        hm = (plate_m * 0.86 - cleft_m * 0.96) * weights.y + sm.r * weights.x;
+
+        let fib_f = clamp(1.0 - abs(sf.g * 1.65), 0.0, 1.0);
+        hf = (fib_f * fib_f - 0.40) * weights.z + sf.a * 0.24;
+
+        crest = clamp(plate_m * 0.68 + fib_f * 0.44 * micro_w - 0.24, 0.0, 1.0);
+        crevice = clamp(cleft_m * 0.95 + (1.0 - fib_f) * 0.45 * micro_w, 0.0, 1.0);
+    } else if (mode == 5u) {
+        let rip_m = 1.0 - abs(sin(sm.g * 2.4 + sm.b * 1.2));
+        hm = (rip_m * rip_m - 0.40) * weights.y + sm.r * weights.x;
+        hf = sf.r * weights.z + sf.a * 0.35;
+        crest = clamp(rip_m * rip_m * 0.65 - 0.20, 0.0, 1.0);
+        crevice = clamp((1.0 - rip_m) * 0.45 + max(0.0, -sf.r) * 0.35 * micro_w, 0.0, 1.0);
+    } else {
+        hm = sm.r * weights.x + sm.g * weights.y + sm.b * 0.22;
+        hf = sf.r * weights.z + sf.g * 0.24 + sf.a * 0.32;
+        crest = clamp(max(0.0, hm) * 0.55 + max(0.0, hf) * 0.35 * micro_w, 0.0, 1.0);
+        crevice = clamp(max(0.0, -hm) * 0.65 + max(0.0, -sf.a) * 0.45 * micro_w, 0.0, 1.0);
+    }
+
+    let h_world = (hm * 0.105 * meso_w) + (hf * 0.021 * micro_w);
+    return vec3<f32>(h_world, crest * meso_w, crevice * meso_w);
+}
+
+fn eval_surface_imperfection(p: vec3<f32>, raw_normal: vec3<f32>, mat_id_u: u32, tags: u32, hit_t: f32) -> SurfaceImperfection {
+    let meso_fade = smoothstep(38.0, 10.0, hit_t);
+    if (meso_fade <= 0.004) {
+        return SurfaceImperfection(vec3<f32>(0.0), 0.0, 0.0, 0.0);
+    }
+    let micro_fade = smoothstep(13.0, 3.5, hit_t);
+
+    let is_brittle = (tags & 16384u) != 0u;
+    let is_organic = (tags & 536870912u) != 0u;
+    let is_granular = (tags & 2048u) != 0u;
+    let is_transparent = (tags & 4194304u) != 0u;
+
+    // Default recipe (craggy rock fallback)
+    var meso_sc = vec3<f32>(3.6, 5.8, 3.6);
+    var micro_sc = vec3<f32>(18.5, 25.0, 18.5);
+    var weights = vec4<f32>(0.78, 0.56, 0.72, 2.2);
+    var swap_xy: bool = true;
+    var mode: u32 = 0u;
+    var bump_strength: f32 = 0.54;
+    var cavity_gain: f32 = 0.88;
+    var grain_gain: f32 = 0.19;
+    var glint_gain: f32 = 0.06;
+
+    if (is_granular) {
+        meso_sc = vec3<f32>(4.6, 4.6, 4.6);
+        micro_sc = vec3<f32>(22.5, 22.5, 22.5);
+        weights = vec4<f32>(0.58, 0.24, 0.62, 1.2);
+        swap_xy = false;
+        mode = 4u;
+        bump_strength = 0.30;
+        cavity_gain = 0.82;
+        grain_gain = 0.14;
+        glint_gain = 0.0;
+    } else if (is_organic) {
+        meso_sc = vec3<f32>(4.2, 4.2, 4.2);
+        micro_sc = vec3<f32>(20.0, 20.0, 20.0);
+        weights = vec4<f32>(0.56, 0.32, 0.52, 1.4);
+        swap_xy = false;
+        mode = 4u;
+        bump_strength = 0.26;
+        cavity_gain = 0.78;
+        grain_gain = 0.13;
+        glint_gain = 0.02;
+    } else if (is_brittle && is_transparent) {
+        meso_sc = vec3<f32>(3.8, 3.8, 3.8);
+        micro_sc = vec3<f32>(17.5, 17.5, 17.5);
+        weights = vec4<f32>(0.76, 0.52, 0.68, 1.8);
+        swap_xy = false;
+        mode = 2u;
+        bump_strength = 0.44;
+        cavity_gain = 0.64;
+        grain_gain = 0.15;
+        glint_gain = 0.34;
+    }
+
+    switch (mat_id_u) {
+        case 1u, 255u: { // Stone & Bedrock: bold chiseled crag arêtes + stepped sedimentary shelves + V-crevices!
+            meso_sc = vec3<f32>(3.4, 6.2, 3.4);
+            micro_sc = vec3<f32>(18.0, 26.0, 18.0);
+            weights = vec4<f32>(0.86, 0.62, 0.78, 2.4);
+            swap_xy = true;
+            mode = 0u;
+            bump_strength = 0.58;
+            cavity_gain = 0.94;
+            grain_gain = 0.22;
+            glint_gain = 0.06;
+        }
+        case 2u: { // Soil: soft crumbly earthy clods & rootlet pores (contrasts against craggy Stone!)
+            meso_sc = vec3<f32>(4.5, 4.5, 4.5);
+            micro_sc = vec3<f32>(21.0, 21.0, 21.0);
+            weights = vec4<f32>(0.62, 0.22, 0.56, 1.3);
+            swap_xy = false;
+            mode = 4u;
+            bump_strength = 0.29;
+            cavity_gain = 0.85;
+            grain_gain = 0.14;
+            glint_gain = 0.0;
+        }
+        case 3u: { // Wood: rugged deeply furrowed oak/pine bark plates & vertical V-clefts!
+            meso_sc = vec3<f32>(5.4, 1.7, 5.4);
+            micro_sc = vec3<f32>(24.5, 6.8, 24.5);
+            weights = vec4<f32>(0.32, 0.92, 0.78, 2.1);
+            swap_xy = false;
+            mode = 3u;
+            bump_strength = 0.56;
+            cavity_gain = 0.96;
+            grain_gain = 0.21;
+            glint_gain = 0.02;
+        }
+        case 4u: { // Coal: stepped anthracite cleat ledges & glossy fractured facets!
+            meso_sc = vec3<f32>(3.8, 6.5, 3.8);
+            micro_sc = vec3<f32>(18.0, 25.0, 18.0);
+            weights = vec4<f32>(0.78, 0.68, 0.74, 2.0);
+            swap_xy = true;
+            mode = 2u;
+            bump_strength = 0.50;
+            cavity_gain = 0.82;
+            grain_gain = 0.18;
+            glint_gain = 0.26;
+        }
+        case 5u, 20u: { // Gold & Sodium: hammered nugget facets & crystalline metallic planes
+            meso_sc = vec3<f32>(4.4, 4.4, 4.4);
+            micro_sc = vec3<f32>(19.5, 19.5, 19.5);
+            weights = vec4<f32>(0.66, 0.54, 0.62, 1.6);
+            swap_xy = true;
+            mode = 2u;
+            bump_strength = 0.36;
+            cavity_gain = 0.56;
+            grain_gain = 0.13;
+            glint_gain = 0.30;
+        }
+        case 6u: { // Sand: wind-rippled quartz ridges + fine sparkling grains
+            meso_sc = vec3<f32>(4.2, 5.8, 4.2);
+            micro_sc = vec3<f32>(25.0, 28.0, 25.0);
+            weights = vec4<f32>(0.34, 0.72, 0.58, 1.4);
+            swap_xy = true;
+            mode = 5u;
+            bump_strength = 0.32;
+            cavity_gain = 0.76;
+            grain_gain = 0.14;
+            glint_gain = 0.09;
+        }
+        case 7u: { // Gunpowder: coarse matte black-powder prills
+            meso_sc = vec3<f32>(5.0, 5.0, 5.0);
+            micro_sc = vec3<f32>(25.0, 25.0, 25.0);
+            weights = vec4<f32>(0.58, 0.18, 0.64, 1.1);
+            swap_xy = false;
+            mode = 4u;
+            bump_strength = 0.28;
+            cavity_gain = 0.84;
+            grain_gain = 0.13;
+            glint_gain = 0.0;
+        }
+        case 8u, 9u, 16u: { // Ice, Glass & Obsidian: razor-flaked conchoidal volcanic-glass / glacier shell ribs!
+            let m_v = select(3.6, 3.2, mat_id_u == 9u);
+            let f_v = select(17.0, 14.5, mat_id_u == 9u);
+            meso_sc = vec3<f32>(m_v, m_v, m_v);
+            micro_sc = vec3<f32>(f_v, f_v, f_v);
+            weights = vec4<f32>(0.84, 0.38, 0.70, 2.0);
+            swap_xy = false;
+            mode = 1u;
+            bump_strength = select(0.46, 0.26, mat_id_u == 9u);
+            cavity_gain = 0.64;
+            grain_gain = select(0.17, 0.08, mat_id_u == 9u);
+            glint_gain = 0.34;
+        }
+        case 10u, 12u, 22u, 29u: { // Slime, C4, Soap & Glow-Bulb: smooth dimpled gel / waxy rind
+            meso_sc = vec3<f32>(3.8, 3.8, 3.8);
+            micro_sc = vec3<f32>(16.5, 16.5, 16.5);
+            weights = vec4<f32>(0.44, 0.24, 0.36, 1.0);
+            swap_xy = false;
+            mode = 4u;
+            bump_strength = 0.17;
+            cavity_gain = 0.52;
+            grain_gain = 0.08;
+            glint_gain = 0.15;
+        }
+        case 11u: { // Sponge: deep open cellular pores
+            meso_sc = vec3<f32>(4.8, 4.8, 4.8);
+            micro_sc = vec3<f32>(22.0, 22.0, 22.0);
+            weights = vec4<f32>(0.68, 0.20, 0.72, 1.3);
+            swap_xy = false;
+            mode = 4u;
+            bump_strength = 0.34;
+            cavity_gain = 1.15;
+            grain_gain = 0.15;
+            glint_gain = 0.0;
+        }
+        case 14u, 15u, 18u, 21u: { // Crystal, Amethyst, Abyssal Seal & Salt: sharp polyhedral cleavage terraces & arrises!
+            meso_sc = vec3<f32>(3.8, 3.8, 3.8);
+            micro_sc = vec3<f32>(17.5, 17.5, 17.5);
+            weights = vec4<f32>(0.84, 0.68, 0.76, 1.9);
+            swap_xy = false;
+            mode = 2u;
+            bump_strength = 0.48;
+            cavity_gain = 0.70;
+            grain_gain = 0.17;
+            glint_gain = 0.38;
+        }
+        case 17u, 23u, 24u, 25u: { // Rad-Ore, Sulfur, Carbide & Phosphorus: jagged craggy ore / slag clinker!
+            meso_sc = vec3<f32>(4.0, 5.4, 4.0);
+            micro_sc = vec3<f32>(19.5, 24.0, 19.5);
+            weights = vec4<f32>(0.88, 0.54, 0.82, 2.3);
+            swap_xy = true;
+            mode = 0u;
+            bump_strength = 0.58;
+            cavity_gain = 0.92;
+            grain_gain = 0.21;
+            glint_gain = 0.18;
+        }
+        case 19u: { // Bitumen: viscous ropy pahoehoe tar folds
+            meso_sc = vec3<f32>(3.2, 5.2, 3.2);
+            micro_sc = vec3<f32>(15.0, 22.0, 15.0);
+            weights = vec4<f32>(0.74, 0.48, 0.62, 2.2);
+            swap_xy = true;
+            mode = 1u;
+            bump_strength = 0.40;
+            cavity_gain = 0.72;
+            grain_gain = 0.14;
+            glint_gain = 0.24;
+        }
+        case 26u, 30u: { // Moss & Canopy Foliage: soft lush velvety bryophyte / leaf tufts
+            meso_sc = vec3<f32>(4.6, 4.6, 4.6);
+            micro_sc = vec3<f32>(22.0, 22.0, 22.0);
+            weights = vec4<f32>(0.58, 0.26, 0.54, 1.3);
+            swap_xy = false;
+            mode = 4u;
+            bump_strength = 0.25;
+            cavity_gain = 0.90;
+            grain_gain = 0.13;
+            glint_gain = 0.0;
+        }
+        case 27u, 31u: { // Hanging Vine & Thorn-Briar: gnarled braided vertical woody ridges!
+            meso_sc = vec3<f32>(5.6, 1.8, 5.6);
+            micro_sc = vec3<f32>(25.0, 6.5, 25.0);
+            weights = vec4<f32>(0.34, 0.90, 0.76, 2.0);
+            swap_xy = false;
+            mode = 3u;
+            bump_strength = 0.52;
+            cavity_gain = 0.92;
+            grain_gain = 0.19;
+            glint_gain = 0.04;
+        }
+        case 28u: { // Shelf Fungus: pleated gill-cap cellular flesh
+            meso_sc = vec3<f32>(4.2, 5.6, 4.2);
+            micro_sc = vec3<f32>(18.5, 24.0, 18.5);
+            weights = vec4<f32>(0.48, 0.56, 0.50, 1.5);
+            swap_xy = true;
+            mode = 4u;
+            bump_strength = 0.26;
+            cavity_gain = 0.78;
+            grain_gain = 0.12;
+            glint_gain = 0.04;
+        }
+        default: {}
+    }
+
+    // 2D Orthonormal Tangent-Plane Gradient (3 taps instead of 4, mathematically identical projection!)
+    let eps_w = mix(0.15, 0.038, clamp(micro_fade * 1.35, 0.0, 1.0));
+    let inv_eps = 1.0 / eps_w;
+    let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(raw_normal.y) > 0.90);
+    let tan1 = normalize(cross(up_ref, raw_normal));
+    let tan2 = cross(raw_normal, tan1);
+    let r0  = eval_spec_relief_2scale(p, meso_sc, micro_sc, swap_xy, mode, weights, meso_fade, micro_fade);
+    let rt1 = eval_spec_relief_2scale(p + tan1 * eps_w, meso_sc, micro_sc, swap_xy, mode, weights, meso_fade, micro_fade);
+    let rt2 = eval_spec_relief_2scale(p + tan2 * eps_w, meso_sc, micro_sc, swap_xy, mode, weights, meso_fade, micro_fade);
+
+    let g_tan = (tan1 * (rt1.x - r0.x) + tan2 * (rt2.x - r0.x)) * inv_eps;
+    let raw_bump = -g_tan * bump_strength;
+    let b_len = length(raw_bump);
+    let tangent_bump = raw_bump / (1.0 + b_len * 1.05);
+    let micro_cavity = clamp(r0.z * cavity_gain, 0.0, 1.0);
+    let albedo_grain = clamp((r0.y * 0.85 - r0.z * 0.72) * grain_gain, -0.24, 0.22);
+    let spec_glint = glint_gain * (0.45 + 0.95 * r0.y) * mix(0.35, 1.0, micro_fade) * meso_fade;
+
+    return SurfaceImperfection(tangent_bump, micro_cavity, albedo_grain, spec_glint);
+}
+
+// Returns vec4(tangent_bevel_normal.xyz, crack_fissure_core)
+fn eval_fracture_3d(p: vec3<f32>, strain: f32, surf_n: vec3<f32>, mat_id_u: u32, tags: u32, toughness: f32, t_ray: f32) -> vec4<f32> {
+    let prof = get_fracture_profile(mat_id_u, tags, toughness);
+
+    // Derive both smooth organic curves, folded C0 lightning kinks, and real IFFT spectral toothiness!
+    let n_lo = vnoise3(p * 2.15);
+    let n_hi = vnoise3(p * 5.9);
+    let smooth_w = n_lo * 0.75 + n_hi * 0.25;
+    let jagged_w = (abs(n_lo) * 2.0 - vec3<f32>(1.0)) * 0.62 + (abs(n_hi) * 2.0 - vec3<f32>(1.0)) * 0.38;
+    let spec_f = sample_spectral_3d(p * 15.5);
+    let spec_warp = vec3<f32>(spec_f.r, spec_f.g, spec_f.b) * (0.045 + 0.11 * prof.warp_jagged) + vec3<f32>(spec_f.a) * 0.035;
+    let warp = smooth_w * prof.warp_smooth + jagged_w * prof.warp_jagged + spec_warp;
+
+    let v1 = voronoi_edge_3d(p * prof.scale + warp, prof.jitter);
+    let grad1 = v1.xyz * prof.scale;
+    let grad_len1 = max(length(grad1), 0.25);
+    let seam_n1 = grad1 / grad_len1;
+    let d1_world = v1.w / grad_len1;
+
+    let pinch = clamp(0.62 + 0.58 * vnoise3(p * 0.85 + vec3<f32>(11.3, 4.7, 8.1)).x, 0.22, 1.25) * clamp(1.0 + 0.26 * spec_f.a, 0.72, 1.30);
+    let w1 = mix(0.014, 0.100, strain * strain) * prof.width_mul * mix(pinch, 1.0, strain * 0.6);
+    let core1 = 1.0 - smoothstep(0.0, w1, d1_world);
+    let lip1  = 1.0 - smoothstep(w1 * 0.35, w1 * 2.2, d1_world);
+
+    var core2: f32 = 0.0;
+    var lip2:  f32 = 0.0;
+    var seam_n2 = vec3<f32>(0.0);
+    if (t_ray < 14.0 && strain > 0.42 && d1_world < 0.28 && prof.splinter_gain > 0.05) {
+        let sub_s = smoothstep(0.42, 0.96, strain) * smoothstep(14.0, 6.0, t_ray);
+        let sub_scale_vec = prof.scale * (prof.sub_scale / 1.20);
+        let sub_jitter = clamp(prof.jitter + 0.10, 0.28, 0.90);
+        let v2 = voronoi_edge_3d(p * sub_scale_vec + warp * 1.85 + vec3<f32>(7.7, 3.1, 13.9), sub_jitter);
+        let grad2 = v2.xyz * sub_scale_vec;
+        let grad_len2 = max(length(grad2), 0.50);
+        seam_n2 = grad2 / grad_len2;
+        let d2_world = v2.w / grad_len2;
+
+        let branch_mask = clamp(sub_s * prof.splinter_gain * (0.42 + 0.88 * smoothstep(0.28, 0.03, d1_world)), 0.0, 1.0);
+        let w2 = mix(0.003, 0.022, branch_mask) * prof.width_mul;
+        core2 = (1.0 - smoothstep(0.0, w2, d2_world)) * branch_mask * 0.88;
+        lip2  = (1.0 - smoothstep(w2 * 0.3, w2 * 2.1, d2_world)) * branch_mask * 0.55;
+    }
+
+    let tang1 = seam_n1 - surf_n * dot(seam_n1, surf_n);
+    let tang2 = seam_n2 - surf_n * dot(seam_n2, surf_n);
+    let bevel = (tang1 * lip1 * (1.0 - core1 * 0.55) * 0.9 + tang2 * lip2 * 0.45) * (0.45 + 0.65 * strain);
+    let crack_core = clamp(max(core1, core2), 0.0, 1.0);
+    return vec4<f32>(bevel, crack_core);
+}
+
+")

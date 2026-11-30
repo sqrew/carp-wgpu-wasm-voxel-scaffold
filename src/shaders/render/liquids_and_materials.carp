@@ -1,0 +1,662 @@
+;; =============================================================================
+;; shaders/render/liquids_and_materials.carp — Beer-Lambert Liquid Optics, Caustics, Meniscus & Blended Solid Mat
+;; =============================================================================
+
+(def render-liquids-and-materials-wgsl "
+struct LiquidOptics {
+    sigma_ext: vec3<f32>,
+    scatter_col: vec3<f32>,
+    caustic_tint: vec3<f32>,
+    r0: f32,
+    ior_eta: f32,
+    spec_power: f32,
+    thin_film: f32,
+}
+
+fn get_liquid_optics(liq_id_u: u32, base_liq: vec3<f32>) -> LiquidOptics {
+    var opt: LiquidOptics;
+    opt.sigma_ext = vec3<f32>(0.44, 0.12, 0.042);
+    opt.scatter_col = base_liq * 0.14;
+    opt.caustic_tint = vec3<f32>(0.82, 0.95, 1.0);
+    opt.r0 = 0.024;
+    opt.ior_eta = 0.75;
+    opt.spec_power = 96.0;
+    opt.thin_film = 0.0;
+
+    switch (liq_id_u) {
+        case 1u: { // Water: crystal-clear shallows -> rich turquoise & abyssal sapphire at depth
+            opt.sigma_ext = vec3<f32>(0.44, 0.12, 0.042);
+            opt.scatter_col = vec3<f32>(0.015, 0.068, 0.115);
+            opt.caustic_tint = vec3<f32>(0.80, 0.96, 1.0);
+            opt.r0 = 0.024;
+            opt.ior_eta = 0.75;
+            opt.spec_power = 96.0;
+        }
+        case 2u: { // Lava: opaque molten magma with basaltic cooling crust
+            opt.sigma_ext = vec3<f32>(8.0, 9.0, 10.0);
+            opt.scatter_col = base_liq;
+            opt.r0 = 0.055;
+            opt.ior_eta = 0.0;
+            opt.spec_power = 28.0;
+        }
+        case 3u: { // Acid: clear venomous emerald transmission + fluorescent caustics
+            opt.sigma_ext = vec3<f32>(0.72, 0.055, 0.56);
+            opt.scatter_col = vec3<f32>(0.035, 0.20, 0.045);
+            opt.caustic_tint = vec3<f32>(0.45, 1.0, 0.38);
+            opt.r0 = 0.032;
+            opt.ior_eta = 0.74;
+            opt.spec_power = 88.0;
+        }
+        case 4u: { // Crude Oil: translucent dark amber edges -> pitch crude + rainbow thin-film slick!
+            opt.sigma_ext = vec3<f32>(0.85, 1.38, 2.25);
+            opt.scatter_col = vec3<f32>(0.038, 0.028, 0.014);
+            opt.caustic_tint = vec3<f32>(1.0, 0.68, 0.25);
+            opt.r0 = 0.046;
+            opt.ior_eta = 0.68;
+            opt.spec_power = 76.0;
+            opt.thin_film = 0.88;
+        }
+        case 5u: { // Blood: deep crimson ruby transmission at thin rims
+            opt.sigma_ext = vec3<f32>(0.52, 2.90, 3.20);
+            opt.scatter_col = vec3<f32>(0.14, 0.010, 0.012);
+            opt.caustic_tint = vec3<f32>(1.0, 0.22, 0.18);
+            opt.r0 = 0.030;
+            opt.ior_eta = 0.74;
+            opt.spec_power = 68.0;
+        }
+        case 6u: { // Ambrosia: luminescent 24k golden nectar
+            opt.sigma_ext = vec3<f32>(0.16, 0.26, 0.82);
+            opt.scatter_col = vec3<f32>(0.24, 0.19, 0.04);
+            opt.caustic_tint = vec3<f32>(1.0, 0.88, 0.32);
+            opt.r0 = 0.058;
+            opt.ior_eta = 0.70;
+            opt.spec_power = 112.0;
+            opt.thin_film = 0.25;
+        }
+        case 7u: { // Volatile Gel: glossy magenta gel
+            opt.sigma_ext = vec3<f32>(0.45, 1.85, 0.75);
+            opt.scatter_col = vec3<f32>(0.22, 0.03, 0.16);
+            opt.caustic_tint = vec3<f32>(1.0, 0.35, 0.82);
+            opt.r0 = 0.045;
+            opt.ior_eta = 0.71;
+            opt.spec_power = 64.0;
+        }
+        case 8u: { // Toxic Sludge: murky viscous sludge
+            opt.sigma_ext = vec3<f32>(1.55, 0.85, 1.95);
+            opt.scatter_col = vec3<f32>(0.08, 0.20, 0.03);
+            opt.r0 = 0.036;
+            opt.ior_eta = 0.0;
+            opt.spec_power = 38.0;
+        }
+        case 9u: { // Diesel: warm amber fuel + iridescent slick
+            opt.sigma_ext = vec3<f32>(0.42, 0.78, 1.55);
+            opt.scatter_col = vec3<f32>(0.06, 0.035, 0.01);
+            opt.caustic_tint = vec3<f32>(1.0, 0.74, 0.30);
+            opt.r0 = 0.044;
+            opt.ior_eta = 0.69;
+            opt.spec_power = 84.0;
+            opt.thin_film = 0.72;
+        }
+        case 10u: { // Kerosene: clear golden-honey lamp fuel
+            opt.sigma_ext = vec3<f32>(0.14, 0.28, 0.72);
+            opt.scatter_col = vec3<f32>(0.08, 0.055, 0.012);
+            opt.caustic_tint = vec3<f32>(1.0, 0.84, 0.42);
+            opt.r0 = 0.038;
+            opt.ior_eta = 0.71;
+            opt.spec_power = 96.0;
+            opt.thin_film = 0.38;
+        }
+        case 11u: { // Naphtha: light champagne solvent
+            opt.sigma_ext = vec3<f32>(0.08, 0.13, 0.34);
+            opt.scatter_col = vec3<f32>(0.07, 0.065, 0.03);
+            opt.caustic_tint = vec3<f32>(1.0, 0.94, 0.68);
+            opt.r0 = 0.035;
+            opt.ior_eta = 0.72;
+            opt.spec_power = 104.0;
+            opt.thin_film = 0.30;
+        }
+        case 12u: { // Mercury: liquid-chrome T-1000 mirror!
+            opt.sigma_ext = vec3<f32>(24.0, 24.0, 24.0);
+            opt.scatter_col = vec3<f32>(0.84, 0.88, 0.94);
+            opt.r0 = 0.82;
+            opt.ior_eta = 0.0;
+            opt.spec_power = 136.0;
+        }
+        case 13u: { // Caustic Lye: clear violet-alkali solution
+            opt.sigma_ext = vec3<f32>(0.24, 0.34, 0.10);
+            opt.scatter_col = vec3<f32>(0.09, 0.075, 0.14);
+            opt.caustic_tint = vec3<f32>(0.86, 0.78, 1.0);
+            opt.r0 = 0.032;
+            opt.ior_eta = 0.74;
+            opt.spec_power = 92.0;
+        }
+        case 14u: { // Nitroglycerin: dense oily high-index refractive ester
+            opt.sigma_ext = vec3<f32>(0.10, 0.15, 0.36);
+            opt.scatter_col = vec3<f32>(0.12, 0.11, 0.06);
+            opt.caustic_tint = vec3<f32>(1.0, 0.95, 0.72);
+            opt.r0 = 0.048;
+            opt.ior_eta = 0.68;
+            opt.spec_power = 108.0;
+            opt.thin_film = 0.28;
+        }
+        case 15u: { // Liquid Nitrogen / Cryo: ultra-crisp glacial cyan
+            opt.sigma_ext = vec3<f32>(0.30, 0.06, 0.022);
+            opt.scatter_col = vec3<f32>(0.04, 0.14, 0.18);
+            opt.caustic_tint = vec3<f32>(0.72, 0.97, 1.0);
+            opt.r0 = 0.020;
+            opt.ior_eta = 0.82;
+            opt.spec_power = 116.0;
+        }
+        default: {}
+    }
+    return opt;
+}
+
+fn sample_gi_world(q: vec3<f32>) -> vec3<f32> {
+    return textureSampleLevel(light_texture, voxel_sampler, wrap_world_uvw(q), 0.0).rgb;
+}
+
+fn eval_gi_l1_world(p_surf: vec3<f32>, surf_n: vec3<f32>, c_gi: vec3<f32>, out_lift: ptr<function, vec3<f32>>) -> vec4<f32> {
+    let q = p_surf + surf_n * 0.65;
+    let qc = sample_gi_world(q);
+    *out_lift = qc;
+    let c_lum = max(dot(abs(qc), vec3<f32>(0.3333)), dot(abs(c_gi), vec3<f32>(0.3333)));
+    if (c_lum < 0.032) {
+        return vec4<f32>(surf_n, 0.0);
+    }
+    let sx = select(1.35, -1.35, surf_n.x < 0.0);
+    let sy = select(1.35, -1.35, surf_n.y < 0.0);
+    let sz = select(1.35, -1.35, surf_n.z < 0.0);
+    let c_s = dot(qc, vec3<f32>(0.3333));
+    let dx = (dot(sample_gi_world(q + vec3<f32>(sx, 0.0, 0.0)), vec3<f32>(0.3333)) - c_s) / sx;
+    let dy = (dot(sample_gi_world(q + vec3<f32>(0.0, sy, 0.0)), vec3<f32>(0.3333)) - c_s) / sy;
+    let dz = (dot(sample_gi_world(q + vec3<f32>(0.0, 0.0, sz)), vec3<f32>(0.3333)) - c_s) / sz;
+    let g_raw = vec3<f32>(dx, dy, dz);
+    let g_len = length(g_raw);
+    if (g_len < 0.0015) {
+        return vec4<f32>(surf_n, 0.0);
+    }
+    let kappa = clamp((g_len * 1.35) / max(c_lum * 0.85 + 0.04, 0.04), 0.0, 1.0);
+    return vec4<f32>(g_raw / g_len, kappa);
+}
+
+fn sample_meniscus_normal(p: vec3<f32>, v_flow: vec3<f32>, l_spd: f32, solid_dist: f32, t_dist: f32, out_ripple: ptr<function, f32>) -> vec3<f32> {
+    let eps_m = 1.15;
+    let gx_n = textureSampleLevel(liquid_texture, voxel_sampler, wrap_world_uvw(p - vec3<f32>(eps_m, 0.0, 0.0)), 0.0).g;
+    let gx_p = textureSampleLevel(liquid_texture, voxel_sampler, wrap_world_uvw(p + vec3<f32>(eps_m, 0.0, 0.0)), 0.0).g;
+    let gy_n = textureSampleLevel(liquid_texture, voxel_sampler, wrap_world_uvw(p - vec3<f32>(0.0, eps_m, 0.0)), 0.0).g;
+    let gy_p = textureSampleLevel(liquid_texture, voxel_sampler, wrap_world_uvw(p + vec3<f32>(0.0, eps_m, 0.0)), 0.0).g;
+    let gz_n = textureSampleLevel(liquid_texture, voxel_sampler, wrap_world_uvw(p - vec3<f32>(0.0, 0.0, eps_m)), 0.0).g;
+    let gz_p = textureSampleLevel(liquid_texture, voxel_sampler, wrap_world_uvw(p + vec3<f32>(0.0, 0.0, eps_m)), 0.0).g;
+    let raw_g = vec3<f32>(gx_n - gx_p, gy_n - gy_p, gz_n - gz_p);
+    let glen = length(raw_g);
+    let n0 = select(vec3<f32>(0.0, 1.0, 0.0), raw_g / max(glen, 0.0001), glen > 0.002);
+
+    let rip_fade = exp(-t_dist * 0.045) * smoothstep(42.0, 4.0, t_dist);
+    if (rip_fade > 0.005) {
+        let flow_shift = clamp(vec3<f32>(v_flow.x, 0.0, v_flow.z), vec3<f32>(-3.2), vec3<f32>(3.2)) * (u.time * 0.48);
+        let c1 = sample_curl_3d((p - flow_shift) * 3.1 + vec3<f32>(u.time * 0.92, u.time * 0.34, -u.time * 0.68));
+        let c2 = sample_curl_3d((p - flow_shift * 0.65) * 6.9 + vec3<f32>(-u.time * 1.25, -u.time * 0.46, u.time * 1.02));
+        let shore_env = smoothstep(0.55, 0.03, solid_dist);
+        let shore_ring = sin(solid_dist * 26.0 - u.time * 4.6) * shore_env;
+        *out_ripple = clamp((c1.a - 0.45) * 0.55 + shore_ring * 0.45, -1.0, 1.0);
+        let wave_vec = (c1.rgb * 0.68 + c2.gbr * 0.38) * (1.0 + 0.42 * shore_ring);
+        let wave_tan = wave_vec - n0 * dot(wave_vec, n0);
+        let flow_chop = clamp((l_spd + length(v_flow) * 0.25) * 0.12, 0.0, 0.26);
+        let rip_amp = (0.115 + flow_chop + shore_env * 0.045) * rip_fade;
+        return normalize(n0 + wave_tan * rip_amp);
+    }
+    *out_ripple = 0.0;
+    return n0;
+}
+
+// Snell-refracted Hessian-Jacobian tricuspid caustic webs with subtle R/B chromatic focal dispersion!
+fn eval_underwater_caustics(p: vec3<f32>, normal: vec3<f32>, light_vec: vec3<f32>, clear_depth: f32, ior_eta: f32, tint: vec3<f32>, src_energy: f32, t_ray: f32) -> vec3<f32> {
+    let c_fade = smoothstep(0.05, 0.50, clear_depth) * exp(-clear_depth * 0.13) * smoothstep(34.0, 5.0, t_ray);
+    if (c_fade <= 0.004 || src_energy <= 0.004) {
+        return vec3<f32>(0.0);
+    }
+    let inc_l = normalize(light_vec + vec3<f32>(0.0, 0.0001, 0.0));
+    let l_refr = refract(-inc_l, vec3<f32>(0.0, 1.0, 0.0), clamp(ior_eta, 0.65, 0.92));
+    let refr_dir = select(vec3<f32>(0.0, -1.0, 0.0), l_refr, length(l_refr) > 0.05);
+    let proj_xz = p.xz - refr_dir.xz * (min(clear_depth, 14.0) / max(0.30, -refr_dir.y));
+
+    let q1_base = vec3<f32>(proj_xz.x * 13.5 + u.time * 1.15, u.time * 0.72, proj_xz.y * 13.5 - u.time * 0.84);
+    let q2 = vec3<f32>(proj_xz.x * 25.0 - u.time * 0.96, -u.time * 0.90, proj_xz.y * 25.0 + u.time * 1.32);
+
+    let disp = clamp(clear_depth * 0.11, 0.04, 0.34);
+    let disp_v = vec3<f32>(disp, 0.0, disp * 0.65);
+    let c1_r = sample_curl_3d(q1_base + disp_v).a;
+    let c1_g = sample_curl_3d(q1_base).a;
+    let c1_b = sample_curl_3d(q1_base - disp_v).a;
+    let c2_a = sample_curl_3d(q2).a;
+
+    let web_rgb = max(vec3<f32>(0.0), vec3<f32>(c1_r, c1_g, c1_b) * 0.68 + vec3<f32>(c2_a) * 0.42 - vec3<f32>(0.18));
+    let sharp_web = web_rgb * (0.65 + 0.55 * web_rgb);
+    let up_exp = clamp(normal.y * 0.58 + 0.42, 0.06, 1.0);
+    return tint * sharp_web * (up_exp * src_energy * c_fade * 0.78);
+}
+
+// Exact discrete liquid ID lookup across the 2x2x2 trilinear footprint (never divides interpolated ID by partial fill!)
+fn resolve_liquid_id(wrapped_p: vec3<f32>, ip_cell: vec3<i32>) -> u32 {
+    let center_l = textureLoad(liquid_texture, ip_cell, 0);
+    let cid = u32(round(abs(center_l.r)));
+    if (cid >= 1u && cid <= 15u && center_l.g > 0.01) {
+        return cid;
+    }
+    let base_c = vec3<i32>(floor(wrapped_p - vec3<f32>(0.5)));
+    var best_id: u32 = 0u;
+    var best_fill: f32 = 0.005;
+    for (var dz = 0; dz <= 1; dz = dz + 1) {
+        for (var dy = 0; dy <= 1; dy = dy + 1) {
+            for (var dx = 0; dx <= 1; dx = dx + 1) {
+                let tc = clamp(base_c + vec3<i32>(dx, dy, dz), vec3<i32>(0), vec3<i32>(159));
+                let tl = textureLoad(liquid_texture, tc, 0);
+                let tid = u32(round(abs(tl.r)));
+                if (tid >= 1u && tid <= 15u && tl.g > best_fill) {
+                    best_fill = tl.g;
+                    best_id = tid;
+                }
+            }
+        }
+    }
+    return best_id;
+}
+
+// Exact discrete solid voxel lookup across the surface-interior trilinear SDF footprint:
+// Preserves thin 1-voxel surface skins (Moss, Stains) at p, steps -raw_normal into the hull,
+// and falls back to interior-centered 2x2x2 + 3x3x3 solid search so oblique curved tunnels/domes
+// NEVER miss at k+0.5 texel planes and stamp dummy MAT_STONE (1.0) contour rings!
+fn resolve_solid_voxel(p: vec3<f32>, wrapped_p: vec3<f32>, raw_normal: vec3<f32>) -> vec4<f32> {
+    let ip0 = vec3<i32>(clamp(wrapped_p, vec3<f32>(0.0), vec3<f32>(159.0)));
+    let v0 = textureLoad(solid_texture, ip0, 0);
+    if (abs(v0.r) > 0.5) {
+        return v0;
+    }
+    let p_in = p - raw_normal * 0.62;
+    let w_in = p_in - floor(p_in / 160.0) * 160.0;
+    let ip_in = vec3<i32>(clamp(w_in, vec3<f32>(0.0), vec3<f32>(159.0)));
+    let v_in = textureLoad(solid_texture, ip_in, 0);
+    if (abs(v_in.r) > 0.5) {
+        return v_in;
+    }
+    let p_sub = p - raw_normal * 0.58;
+    let b = p_sub - vec3<f32>(0.5);
+    let b0 = floor(b);
+    let f = b - b0;
+    var best_vox = vec4<f32>(1.0, 0.0, 0.0, 10.0);
+    var best_score: f32 = -1.0;
+    for (var dz = 0; dz <= 1; dz = dz + 1) {
+        let wz = select(1.0 - f.z, f.z, dz == 1);
+        for (var dy = 0; dy <= 1; dy = dy + 1) {
+            let wy = select(1.0 - f.y, f.y, dy == 1);
+            for (var dx = 0; dx <= 1; dx = dx + 1) {
+                let wx = select(1.0 - f.x, f.x, dx == 1);
+                let q = b0 + vec3<f32>(f32(dx), f32(dy), f32(dz));
+                let wq = q - floor(q / 160.0) * 160.0;
+                let tc = vec3<i32>(clamp(wq, vec3<f32>(0.0), vec3<f32>(159.0)));
+                let tv = textureLoad(solid_texture, tc, 0);
+                if (abs(tv.r) > 0.5) {
+                    let score = (wx * wy * wz) * max(0.05, 0.85 - tv.g);
+                    if (score > best_score) {
+                        best_score = score;
+                        best_vox = tv;
+                    }
+                }
+            }
+        }
+    }
+    if (best_score > 0.0) {
+        return best_vox;
+    }
+    // Rare oblique k+0.5 grazing-corner fallback: guaranteed to find the true solid texel that pulled SDF <= 0!
+    let c_anchor = floor(p - raw_normal * 0.65);
+    var min_d2: f32 = 1e9;
+    for (var kz = -1; kz <= 1; kz = kz + 1) {
+        for (var ky = -1; ky <= 1; ky = ky + 1) {
+            for (var kx = -1; kx <= 1; kx = kx + 1) {
+                let q3 = c_anchor + vec3<f32>(f32(kx), f32(ky), f32(kz));
+                let w3 = q3 - floor(q3 / 160.0) * 160.0;
+                let tc3 = vec3<i32>(clamp(w3, vec3<f32>(0.0), vec3<f32>(159.0)));
+                let tv3 = textureLoad(solid_texture, tc3, 0);
+                if (abs(tv3.r) > 0.5) {
+                    let center3 = q3 + vec3<f32>(0.5);
+                    let diff3 = center3 - p_in;
+                    let d2 = dot(diff3, diff3);
+                    if (d2 < min_d2) {
+                        min_d2 = d2;
+                        best_vox = tv3;
+                    }
+                }
+            }
+        }
+    }
+    return best_vox;
+}
+
+fn mat_crag_weight(mid: u32) -> f32 {
+    if (mid == 5u || mid == 9u || mid == 10u || mid == 18u || mid == 22u) { return 0.0; }
+    if (mid == 2u || mid == 6u || mid == 7u || mid == 11u || mid == 26u || mid == 28u || mid == 29u || mid == 30u) { return 0.42; }
+    return 1.0;
+}
+
+fn is_crisp_vein_mat(mid: u32) -> bool {
+    return (mid == 4u || mid == 5u || mid == 8u || mid == 9u || mid == 13u || mid == 14u || mid == 15u || mid == 16u || mid == 17u || mid == 18u);
+}
+
+struct SolidSurfaceMat {
+    dom_vox: vec4<f32>,
+    dom_id: u32,
+    stained_albedo: vec3<f32>,
+    raw_base_color: vec3<f32>,
+    emissive_base: vec3<f32>,
+    stain_emissive: vec3<f32>,
+    stain_spec_tint: vec3<f32>,
+    voltage_glow: f32,
+    crag_weight: f32,
+    seam_ao: f32,
+}
+
+// Field-Oriented Material Seam Warping & 2x2x2 Partition-of-Unity Blending:
+// Erases 1x1x1 Minecraft-square material borders via 2-octave tangent-projected spectral domain warp,
+// blending earthy/botanical mats softly (pow 1.4) and crystal/ore veins crisply (pow 3.0) with 0% MAT_AIR risk!
+fn resolve_blended_solid_material(p: vec3<f32>, wrapped_p: vec3<f32>, raw_dist: f32, raw_normal: vec3<f32>, t_ray: f32) -> SolidSurfaceMat {
+    if (t_ray >= 38.0) {
+        var far_res: SolidSurfaceMat;
+        let fb_vox = resolve_solid_voxel(p, wrapped_p, raw_normal);
+        let fb_id = clamp(u32(round(abs(fb_vox.r))), 1u, 255u);
+        let fb_m = materials[fb_id];
+        let fb_col = vec3<f32>(fb_m.r, fb_m.g, fb_m.b);
+        far_res.dom_vox = fb_vox;
+        far_res.dom_id = fb_id;
+        far_res.stained_albedo = fb_col;
+        far_res.raw_base_color = fb_col;
+        far_res.emissive_base = select(vec3<f32>(0.0), fb_col * min(fb_m.a * 0.6, 1.5), (fb_m.tags & 2097152u) != 0u);
+        far_res.stain_emissive = vec3<f32>(0.0);
+        far_res.stain_spec_tint = vec3<f32>(0.0);
+        far_res.voltage_glow = select(0.0, clamp(-fb_vox.b, 0.0, 1.0), fb_vox.b < -0.08);
+        far_res.crag_weight = 0.0;
+        far_res.seam_ao = 1.0;
+        return far_res;
+    }
+
+    let p_macro = p + raw_normal * clamp(-raw_dist * 2.0, -0.08, 0.24);
+    let seg_m = select(0.0, floor((-192.0 - p.y) / 192.0) + 1.0, p.y < -192.0);
+    let local_ym = p.y + seg_m * 192.0;
+    let seal_guard_m = smoothstep(-186.8, -184.8, local_ym);
+
+    // Spectral coordinate warp (78% tangent-projected; secondary high-k octave gated to <16m!)
+    let warp_fade = smoothstep(38.0, 12.0, t_ray) * seal_guard_m;
+    var tan_off = vec3<f32>(0.0);
+    if (warp_fade > 0.005) {
+        let sw1 = sample_spectral_3d(p * 3.15 + vec3<f32>(11.3, 4.7, 23.9));
+        var raw_off = sw1.rgb * 0.46;
+        if (t_ray < 16.0) {
+            let sw2 = sample_spectral_3d(p * 11.8 + vec3<f32>(sw1.b, sw1.g, sw1.r) * 1.35);
+            raw_off += vec3<f32>(sw2.r, sw2.a, sw2.b) * (0.16 * smoothstep(16.0, 8.0, t_ray));
+        }
+        tan_off = (raw_off - raw_normal * (dot(raw_off, raw_normal) * 0.78)) * warp_fade;
+    }
+
+    var vox_arr: array<vec4<f32>, 8>;
+    var w_arr: array<f32, 8>;
+    var id_arr: array<u32, 8>;
+    var lin_sum: f32 = 0.0;
+    var first_id: u32 = 0u;
+    var all_same: bool = true;
+    var any_vein: bool = false;
+    var any_special_b: bool = false;
+
+    // Pass 1: Surface-skin depth (0.30m inside macro hull) preserves 1-voxel Moss/Stain skins while blending lateral neighbors
+    let b_skin = (p_macro + tan_off - raw_normal * 0.30) - vec3<f32>(0.5);
+    let b0_s = floor(b_skin);
+    let f_s = b_skin - b0_s;
+    var idx_c: u32 = 0u;
+    for (var dz = 0; dz <= 1; dz = dz + 1) {
+        let wz = select(1.0 - f_s.z, f_s.z, dz == 1);
+        for (var dy = 0; dy <= 1; dy = dy + 1) {
+            let wy = select(1.0 - f_s.y, f_s.y, dy == 1);
+            for (var dx = 0; dx <= 1; dx = dx + 1) {
+                let wx = select(1.0 - f_s.x, f_s.x, dx == 1);
+                let q = b0_s + vec3<f32>(f32(dx), f32(dy), f32(dz));
+                let wq = q - floor(q / 160.0) * 160.0;
+                let tc = vec3<i32>(clamp(wq, vec3<f32>(0.0), vec3<f32>(159.0)));
+                let tv = textureLoad(solid_texture, tc, 0);
+                let cid = u32(round(abs(tv.r)));
+                if (cid >= 1u) {
+                    let w = wx * wy * wz;
+                    vox_arr[idx_c] = tv;
+                    w_arr[idx_c] = w;
+                    id_arr[idx_c] = cid;
+                    lin_sum += w;
+                    if (first_id == 0u) {
+                        first_id = cid;
+                    } else if (cid != first_id) {
+                        all_same = false;
+                    }
+                    if (is_crisp_vein_mat(cid)) { any_vein = true; }
+                    if (tv.b >= 2.5 || tv.b < -0.08) { any_special_b = true; }
+                } else {
+                    vox_arr[idx_c] = vec4<f32>(0.0);
+                    w_arr[idx_c] = 0.0;
+                    id_arr[idx_c] = 0u;
+                }
+                idx_c = idx_c + 1u;
+            }
+        }
+    }
+
+    // Pass 2: If tangent warp stepped past a sharp convex corner into Air (lin_sum < 0.04), step deeper (0.62m) into hull!
+    if (lin_sum < 0.04) {
+        lin_sum = 0.0;
+        first_id = 0u;
+        all_same = true;
+        any_vein = false;
+        any_special_b = false;
+        let b_deep = (p_macro + tan_off * 0.35 - raw_normal * 0.62) - vec3<f32>(0.5);
+        let b0_d = floor(b_deep);
+        let f_d = b_deep - b0_d;
+        idx_c = 0u;
+        for (var dz = 0; dz <= 1; dz = dz + 1) {
+            let wz = select(1.0 - f_d.z, f_d.z, dz == 1);
+            for (var dy = 0; dy <= 1; dy = dy + 1) {
+                let wy = select(1.0 - f_d.y, f_d.y, dy == 1);
+                for (var dx = 0; dx <= 1; dx = dx + 1) {
+                    let wx = select(1.0 - f_d.x, f_d.x, dx == 1);
+                    let q = b0_d + vec3<f32>(f32(dx), f32(dy), f32(dz));
+                    let wq = q - floor(q / 160.0) * 160.0;
+                    let tc = vec3<i32>(clamp(wq, vec3<f32>(0.0), vec3<f32>(159.0)));
+                    let tv = textureLoad(solid_texture, tc, 0);
+                    let cid = u32(round(abs(tv.r)));
+                    if (cid >= 1u) {
+                        let w = wx * wy * wz;
+                        vox_arr[idx_c] = tv;
+                        w_arr[idx_c] = w;
+                        id_arr[idx_c] = cid;
+                        lin_sum += w;
+                        if (first_id == 0u) {
+                            first_id = cid;
+                        } else if (cid != first_id) {
+                            all_same = false;
+                        }
+                        if (is_crisp_vein_mat(cid)) { any_vein = true; }
+                        if (tv.b >= 2.5 || tv.b < -0.08) { any_special_b = true; }
+                    } else {
+                        vox_arr[idx_c] = vec4<f32>(0.0);
+                        w_arr[idx_c] = 0.0;
+                        id_arr[idx_c] = 0u;
+                    }
+                    idx_c = idx_c + 1u;
+                }
+            }
+        }
+    }
+
+    var res: SolidSurfaceMat;
+    // Rare <0.001% grazing tip fallback: guaranteed non-air, non-ring 3x3x3 nearest solid lookup
+    if (lin_sum <= 0.0001) {
+        let fb_vox = resolve_solid_voxel(p, wrapped_p, raw_normal);
+        let fb_id = clamp(u32(round(abs(fb_vox.r))), 1u, 255u);
+        let fb_m = materials[fb_id];
+        let fb_col = vec3<f32>(fb_m.r, fb_m.g, fb_m.b);
+        res.dom_vox = fb_vox;
+        res.dom_id = fb_id;
+        res.stained_albedo = fb_col;
+        res.raw_base_color = fb_col;
+        res.emissive_base = select(vec3<f32>(0.0), fb_col * min(fb_m.a * 0.6, 1.5), (fb_m.tags & 2097152u) != 0u);
+        res.stain_emissive = vec3<f32>(0.0);
+        res.stain_spec_tint = vec3<f32>(0.0);
+        res.voltage_glow = select(0.0, clamp(-fb_vox.b, 0.0, 1.0), fb_vox.b < -0.08);
+        res.crag_weight = mat_crag_weight(fb_id);
+        res.seam_ao = 1.0;
+        return res;
+    }
+
+    // Fast path (~80% of screen pixels): homogeneous unstained cell — 1 material lookup, zero pow() calls!
+    if (all_same && !any_special_b) {
+        let m0 = materials[first_id];
+        let c0 = vec3<f32>(m0.r, m0.g, m0.b);
+        var best_v = vec4<f32>(f32(first_id), -0.5, 0.0, 10.0);
+        var best_w: f32 = -1.0;
+        for (var i: u32 = 0u; i < 8u; i = i + 1u) {
+            if (id_arr[i] > 0u && w_arr[i] > best_w) {
+                best_w = w_arr[i];
+                best_v = vox_arr[i];
+            }
+        }
+        res.dom_vox = best_v;
+        res.dom_id = first_id;
+        res.stained_albedo = c0;
+        res.raw_base_color = c0;
+        res.emissive_base = select(vec3<f32>(0.0), c0 * min(m0.a * 0.6, 1.5), (m0.tags & 2097152u) != 0u);
+        res.stain_emissive = vec3<f32>(0.0);
+        res.stain_spec_tint = vec3<f32>(0.0);
+        res.voltage_glow = 0.0;
+        res.crag_weight = mat_crag_weight(first_id);
+        res.seam_ao = 1.0;
+        return res;
+    }
+
+    // Heterogeneous seam / stained cell: symmetric power-weighted partition of unity across all solid corners!
+    let p_exp = select(1.40, 3.00, any_vein);
+    var sum_pw: f32 = 0.0;
+    var max_pw: f32 = -1.0;
+    var dom_id: u32 = first_id;
+    var dom_vox = vec4<f32>(f32(first_id), -0.5, 0.0, 10.0);
+    var acc_stained = vec3<f32>(0.0);
+    var acc_raw = vec3<f32>(0.0);
+    var acc_em = vec3<f32>(0.0);
+    var acc_st_em = vec3<f32>(0.0);
+    var acc_st_spec = vec3<f32>(0.0);
+    var acc_volt: f32 = 0.0;
+    var acc_crag: f32 = 0.0;
+
+    for (var i: u32 = 0u; i < 8u; i = i + 1u) {
+        let cid = id_arr[i];
+        if (cid >= 1u) {
+            let pw = pow(max(w_arr[i] / lin_sum, 0.0001), p_exp);
+            let tv = vox_arr[i];
+            let cm = materials[cid];
+            let c_rgb = vec3<f32>(cm.r, cm.g, cm.b);
+            var c_alb = c_rgb;
+            var c_st_em = vec3<f32>(0.0);
+            var c_st_sp = vec3<f32>(0.0);
+
+            if (tv.b >= 2.5) {
+                let slid = clamp(u32(round(tv.b)) - 2u, 1u, 8u);
+                let smat = materials[256u + slid];
+                let scol = vec3<f32>(smat.r, smat.g, smat.b);
+                if (slid == 1u) {
+                    c_alb = c_rgb * 0.68;
+                    c_st_sp = vec3<f32>(0.20, 0.23, 0.28);
+                } else if (slid == 4u) {
+                    c_alb = mix(c_rgb * 0.42, scol, 0.55);
+                    c_st_sp = vec3<f32>(0.26, 0.19, 0.32);
+                } else if (slid == 5u) {
+                    c_alb = mix(c_rgb, vec3<f32>(0.50, 0.03, 0.05), 0.65);
+                    c_st_sp = vec3<f32>(0.22, 0.03, 0.04);
+                } else {
+                    c_alb = mix(c_rgb, scol, 0.55);
+                    c_st_em = scol * select(0.16, 0.30, slid == 6u);
+                    c_st_sp = scol * 0.24;
+                }
+            }
+            if (tv.b < -0.08) {
+                acc_volt += clamp(-tv.b, 0.0, 1.0) * pw;
+            }
+            if ((cm.tags & 2097152u) != 0u) {
+                acc_em += c_rgb * min(cm.a * 0.6, 1.5) * pw;
+            }
+
+            acc_stained += c_alb * pw;
+            acc_raw += c_rgb * pw;
+            acc_st_em += c_st_em * pw;
+            acc_st_spec += c_st_sp * pw;
+            acc_crag += mat_crag_weight(cid) * pw;
+            sum_pw += pw;
+            if (pw > max_pw) {
+                max_pw = pw;
+                dom_id = cid;
+                dom_vox = tv;
+            }
+        }
+    }
+
+    let inv_pw = 1.0 / max(sum_pw, 0.00001);
+    let seam_mix = select(0.0, clamp(1.0 - (max_pw * inv_pw), 0.0, 0.5) * 2.0, !all_same);
+    res.dom_vox = dom_vox;
+    res.dom_id = dom_id;
+    res.stained_albedo = acc_stained * inv_pw;
+    res.raw_base_color = acc_raw * inv_pw;
+    res.emissive_base = acc_em * inv_pw;
+    res.stain_emissive = acc_st_em * inv_pw;
+    res.stain_spec_tint = acc_st_spec * inv_pw;
+    res.voltage_glow = acc_volt * inv_pw;
+    res.crag_weight = acc_crag * inv_pw;
+    res.seam_ao = mix(1.0, select(0.94, 0.85, any_vein), seam_mix);
+    return res;
+}
+
+// Exact discrete gas ID lookup across the 2x2x2 trilinear footprint (never snaps to 1x1x1 cube walls or Air 0 on cloud fringes!)
+fn resolve_gas_id(p_ws: vec3<f32>) -> u32 {
+    let b0 = floor(p_ws - vec3<f32>(0.5));
+    var best_id: u32 = 0u;
+    var best_fill: f32 = 0.015;
+    for (var dz = 0; dz <= 1; dz = dz + 1) {
+        for (var dy = 0; dy <= 1; dy = dy + 1) {
+            for (var dx = 0; dx <= 1; dx = dx + 1) {
+                let q = b0 + vec3<f32>(f32(dx), f32(dy), f32(dz));
+                let wq = q - floor(q / 160.0) * 160.0;
+                let tc = vec3<i32>(clamp(wq, vec3<f32>(0.0), vec3<f32>(159.0)));
+                let tg = textureLoad(gas_texture, tc, 0);
+                let gid = u32(round(abs(tg.r)));
+                if (gid >= 1u && gid <= 13u && tg.g > best_fill) {
+                    best_fill = tg.g;
+                    best_id = gid;
+                }
+            }
+        }
+    }
+    return best_id;
+}
+
+// Khronos PBR Neutral Tonemapper: 1:1 linear color fidelity below 0.76 + smooth HDR highlight roll-off & plasma desaturation!
+fn tonemap_pbr_neutral(color_in: vec3<f32>) -> vec3<f32> {
+    let start_comp: f32 = 0.76;
+    let desat: f32 = 0.15;
+    var c = max(color_in, vec3<f32>(0.0));
+    let x = min(c.r, min(c.g, c.b));
+    let offset = select(0.04, x - 6.25 * x * x, x < 0.08);
+    c = c - vec3<f32>(offset);
+    let peak = max(c.r, max(c.g, c.b));
+    if (peak < start_comp) {
+        return c;
+    }
+    let d = 1.0 - start_comp;
+    let new_peak = 1.0 - (d * d) / (peak + d - start_comp);
+    c = c * (new_peak / max(peak, 0.0001));
+    let g = 1.0 - 1.0 / (desat * (peak - new_peak) + 1.0);
+    return mix(c, vec3<f32>(new_peak), g);
+}
+
+")

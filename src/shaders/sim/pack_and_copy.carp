@@ -1,0 +1,154 @@
+;; =============================================================================
+;; shaders/sim/pack_and_copy.carp — f32->f16 3D Texture Pack & Chunk Staging Copy
+;; =============================================================================
+
+(def pack-wgsl
+  "@group(0) @binding(0) var<storage, read>       voxel_gpu_buffer: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> voxel_half_buffer: array<vec2<u32>>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
+    let idx = global_id.x;
+    if (idx >= 4096000u) { return; }
+
+    let val = voxel_gpu_buffer[idx];
+    let p1 = pack2x16float(val.xy);
+    let p2 = pack2x16float(val.zw);
+
+    voxel_half_buffer[idx] = vec2<u32>(p1, p2);
+}
+")
+
+(def copy-wgsl
+  "struct Params {
+    offset_x: f32,
+    offset_y: f32,
+    offset_z: f32,
+    _pad: f32,
+}
+
+@group(0) @binding(0) var<storage, read>       staging_buffer: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> voxel_gpu_buffer_read: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> voxel_gpu_buffer_write: array<vec4<f32>>;
+@group(0) @binding(3) var<uniform>             p: Params;
+@group(0) @binding(4) var<storage, read_write> field_gpu_buffer_read: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read_write> field_gpu_buffer_write: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read_write> liquid_gpu_buffer: array<vec4<f32>>;
+@group(0) @binding(7) var<storage, read_write> gas_gpu_buffer: array<vec4<f32>>;
+@group(0) @binding(8) var<storage, read_write> light_gpu_buffer: array<vec4<f32>>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
+    let idx = global_id.x;
+    if (idx >= 32768u) { return; }
+
+    let lx = idx % 32u;
+    let ly = (idx / 32u) % 32u;
+    let lz = idx / 1024u;
+
+    let cpu_val = staging_buffer[idx];
+    let seed_fluid = cpu_val.z;
+
+    let ox = u32(p.offset_x);
+    let oy = u32(p.offset_y);
+    let oz = u32(p.offset_z);
+
+    let gx = ox + lx;
+    let gy = oy + ly;
+    let gz = oz + lz;
+    let g_idx = gx + gy * 160u + gz * 25600u;
+
+    // Mode 2.0 (`p._pad > 1.5`): Instant Frame-0 GPU Slab Clear on newly shifted toroidal slot!
+    let sleep_zero = vec4<f32>(0.0, 0.0, 0.0, 10.0);
+    let air_rest_f = vec4<f32>(819.0, 0.0, 2047.9996, -1.0);
+    if (p._pad > 1.5) {
+        let air_vox = vec4<f32>(0.0, 96.0, 0.0, 10.0);
+        voxel_gpu_buffer_read[g_idx] = air_vox;
+        voxel_gpu_buffer_write[g_idx] = air_vox;
+        field_gpu_buffer_read[g_idx] = air_rest_f;
+        field_gpu_buffer_write[g_idx] = air_rest_f;
+        liquid_gpu_buffer[g_idx] = sleep_zero;
+        gas_gpu_buffer[g_idx] = sleep_zero;
+        light_gpu_buffer[g_idx] = vec4<f32>(0.0);
+        return;
+    }
+    
+    // Surgical Solid Patch Mode (`p._pad > 0.5`):
+    //   cpu_val.x < -8000.0 -> NO-OP (leave GPU solid, sand, stress, fluids & light 100% untouched!)
+    //   cpu_val.x < -5500.0 -> Air-SDF Tighten Halo (`-6000.0` on settle weld): `min(cur.y, cpu_val.y)` when `cur.y > 0`
+    //   cpu_val.x < -4000.0 -> Air-SDF Relax Halo (`-5000.0` on island erase): write `cpu_val.y` when `cur.y > 0`
+    //   cpu_val.x >= 0.0    -> Direct solid stamp (`cpu_val.x >= 1.0`) or detached-island erase (`cpu_val.x == 0.0`)
+    if (p._pad > 0.5) {
+        if (cpu_val.x < -8000.0) {
+            return;
+        }
+        if (cpu_val.x < -4000.0) {
+            let cur = voxel_gpu_buffer_read[g_idx];
+            if (cur.y > 0.0) {
+                let ny = select(cpu_val.y, min(cur.y, cpu_val.y), cpu_val.x < -5500.0);
+                let patched_air = vec4<f32>(0.0, ny, 0.0, 0.0);
+                voxel_gpu_buffer_read[g_idx] = patched_air;
+                voxel_gpu_buffer_write[g_idx] = patched_air;
+            }
+            return;
+        }
+        var patch_val = cpu_val;
+        if (patch_val.x == 0.0) {
+            patch_val.z = 0.0;
+        }
+        voxel_gpu_buffer_read[g_idx] = patch_val;
+        voxel_gpu_buffer_write[g_idx] = patch_val;
+        if (patch_val.y <= 0.0 && patch_val.x > 0.5) {
+            let init_f = vec4<f32>(0.0, 0.0, 0.0, 96.0);
+            field_gpu_buffer_read[g_idx] = init_f;
+            field_gpu_buffer_write[g_idx] = init_f;
+            if (patch_val.y < -0.25) {
+                liquid_gpu_buffer[g_idx] = sleep_zero;
+                gas_gpu_buffer[g_idx] = sleep_zero;
+            }
+        } else {
+            field_gpu_buffer_read[g_idx] = air_rest_f;
+            field_gpu_buffer_write[g_idx] = air_rest_f;
+        }
+        return;
+    }
+
+    var final_val = cpu_val;
+    if (final_val.x == 0.0) {
+        final_val.z = 0.0;
+        final_val.w = 10.0;
+    } else if (final_val.x > 0.5 && final_val.w < 10.0) {
+        let cf = fract(max(0.0, final_val.w));
+        final_val.w = select(10.0, 10.0 + clamp(cf, 0.01, 0.99) * 5.90, cf > 0.005);
+    }
+
+    voxel_gpu_buffer_read[g_idx] = final_val;
+    voxel_gpu_buffer_write[g_idx] = final_val;
+    light_gpu_buffer[g_idx] = vec4<f32>(0.0);
+
+    if (final_val.y <= 0.0 && final_val.x > 0.0) {
+        let init_field = vec4<f32>(0.0, 0.0, 0.0, 96.0);
+        field_gpu_buffer_read[g_idx] = init_field;
+        field_gpu_buffer_write[g_idx] = init_field;
+    } else {
+        field_gpu_buffer_read[g_idx] = air_rest_f;
+        field_gpu_buffer_write[g_idx] = air_rest_f;
+    }
+
+    let abs_sf = abs(seed_fluid);
+    let f_id = floor(abs_sf + 0.0005);
+    let f_rem = abs_sf - f_id;
+    if (final_val.y > 0.0 && seed_fluid < -0.5) {
+        let l_vol = select(1.0, clamp(f_rem * 1.40, 0.03, 1.35), f_rem > 0.01);
+        liquid_gpu_buffer[g_idx] = vec4<f32>(f_id, l_vol, 0.0, 0.0);
+        gas_gpu_buffer[g_idx] = sleep_zero;
+    } else if (final_val.y > 0.0 && seed_fluid > 0.5) {
+        let g_vol = select(0.9, clamp(f_rem * 1.90, 0.05, 1.85), f_rem > 0.01);
+        liquid_gpu_buffer[g_idx] = sleep_zero;
+        gas_gpu_buffer[g_idx] = vec4<f32>(f_id, g_vol, 0.0, 0.0);
+    } else {
+        liquid_gpu_buffer[g_idx] = sleep_zero;
+        gas_gpu_buffer[g_idx] = sleep_zero;
+    }
+}
+")

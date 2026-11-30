@@ -1,0 +1,107 @@
+;; =============================================================================
+;; shaders/sim/common.carp — Material Tag Bitflags, Reaction Lookup & 4x4x4 Helpers
+;; =============================================================================
+
+(def wgsl-sim-tags-and-reactions "
+const TAG_FLAMMABLE: u32 = 1u;
+const TAG_IGNITER: u32 = 2u;
+const TAG_EXPLOSIVE: u32 = 4u;
+const TAG_MELTABLE: u32 = 8u;
+const TAG_FREEZABLE: u32 = 16u;
+const TAG_EVAPORABLE: u32 = 32u;
+const TAG_CORRODIBLE: u32 = 64u;
+const TAG_ACIDIC: u32 = 128u;
+const TAG_SOLUBLE: u32 = 256u;
+const TAG_CONDUCTIVE: u32 = 512u;
+const TAG_SHOCKING: u32 = 1024u;
+const TAG_GRANULAR: u32 = 2048u;
+const TAG_LIGHT_FLUID: u32 = 4096u;
+const TAG_HEAVY_GAS: u32 = 8192u;
+const TAG_BRITTLE: u32 = 16384u;
+const TAG_TOXIC: u32 = 32768u;
+const TAG_HEALING: u32 = 65536u;
+const TAG_RADIOACTIVE: u32 = 131072u;
+const TAG_SLIPPERY: u32 = 262144u;
+const TAG_STICKY: u32 = 524288u;
+const TAG_BREATHABLE: u32 = 1048576u;
+const TAG_LUMINESCENT: u32 = 2097152u;
+const TAG_TRANSPARENT: u32 = 4194304u;
+const TAG_EXTINGUISHER: u32 = 8388608u;
+const TAG_INDESTRUCTIBLE: u32 = 16777216u;
+const TAG_ANTI_GRAVITY: u32 = 33554432u;
+const TAG_BOUNCY: u32 = 67108864u;
+const TAG_ABSORBENT: u32 = 134217728u;
+const TAG_DISSIPATES: u32 = 268435456u;
+const TAG_ORGANIC: u32 = 536870912u;
+const TAG_MAGNETIC: u32 = 1073741824u;
+const TAG_STAINABLE: u32 = 2147483648u;
+
+
+fn get_mat_tags(id: f32, cat: u32) -> u32 {
+    if (id < 0.5) { return 0u; }
+    let mat_id = clamp(u32(round(id)), 0u, 255u);
+    let idx = (cat + mat_id) * 8u;
+    return registry_data[idx + 7u];
+}
+
+fn get_reaction(id_A: f32, cat_A: u32, id_B: f32, cat_B: u32) -> vec2<f32> {
+    if (id_A < 0.5 || id_B < 0.5) { return vec2<f32>(0.0, 0.0); }
+    let a = cat_A + clamp(u32(round(id_A)), 0u, 255u);
+    let b = cat_B + clamp(u32(round(id_B)), 0u, 255u);
+    
+    let offset = 8192u;
+    let idx = offset + (a * 1024u + b) * 2u;
+    
+    let res_a = bitcast<f32>(registry_data[idx]);
+    let res_b = bitcast<f32>(registry_data[idx + 1u]);
+    return vec2<f32>(res_a, res_b);
+}
+")
+
+(def wgsl-sim-window-helpers "
+fn is_slot_unstreamed_u(ip: vec3<i32>, sp: vec4<f32>, wm: vec4<f32>) -> bool {
+    if (sp.y < 0.5) { return false; }
+    let slot = u32((ip.x / 32) + (ip.y / 32) * 5 + (ip.z / 32) * 25);
+    let w_idx = slot / 21u;
+    let b_idx = slot % 21u;
+    var wf: f32 = 0.0;
+    switch (w_idx) {
+        case 0u: { wf = sp.z; }
+        case 1u: { wf = sp.w; }
+        case 2u: { wf = wm.x; }
+        case 3u: { wf = wm.y; }
+        case 4u: { wf = wm.z; }
+        default: { wf = wm.w; }
+    }
+    return ((u32(round(wf)) >> b_idx) & 1u) != 0u;
+}
+
+fn is_bh_within_u(wp: vec3<f32>, bh_pos: array<vec4<f32>, 4>, r_mul: f32, r_add: f32) -> bool {
+    if (abs(bh_pos[0].w) <= 0.02) { return false; }
+    for (var bi: u32 = 0u; bi < 4u; bi = bi + 1u) {
+        let bp = bh_pos[bi];
+        let rs = abs(bp.w);
+        if (rs > 0.02) {
+            let d = wp - bp.xyz;
+            let r = rs * r_mul + r_add;
+            if (dot(d, d) <= r * r) { return true; }
+        }
+    }
+    return false;
+}
+
+fn brick4_ip(wg_x: u32, lane: u32) -> vec3<i32> {
+    let bx = wg_x % 40u;
+    let by = (wg_x / 40u) % 40u;
+    let bz = wg_x / 1600u;
+    return vec3<i32>(
+        i32(bx * 4u + (lane & 3u)),
+        i32(by * 4u + ((lane >> 2u) & 3u)),
+        i32(bz * 4u + (lane >> 4u))
+    );
+}
+")
+
+(def wgsl-tag-constants
+  (let [s0 (String.append wgsl-sim-tags-and-reactions wgsl-uniforms-struct)]
+    (String.append &s0 wgsl-sim-window-helpers)))

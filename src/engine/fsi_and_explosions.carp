@@ -1,0 +1,381 @@
+;; =============================================================================
+;; engine/fsi_and_explosions.carp — GPU Fluid-Structure Forces & Blast Solver
+;; =============================================================================
+
+(defmodule EngineState
+
+  ;; Generation-safe GPU -> ECS RigidBody Fluid-Structure Interaction (Archimedes buoyancy + vel_texture drag + -grad(P) launch)
+  (defn apply-gpu-fluid-forces! [state dt]
+    (let [ecs (EngineState.ecs-world state)
+          rig (EngineState.rig state)
+          grab-idx @(RigBelt.grab-idx rig)
+          f-idx (EngineState.fsi-idx state)
+          f-gen (EngineState.fsi-gen state)
+          f-rho (EngineState.fsi-rho state)
+          cnt @(EngineState.fsi-count state)
+          o-state (MancerBank.orb-state (EngineState.mancers state))
+          mono-sgrav (MonolithBank.spec-grav (EngineState.monoliths state))
+          raw-rb (gpu-readback-get-raw)
+          safe-dt (if (> dt 0.001) dt 0.016)]
+      (for [ei 0 cnt]
+        (let [flow-off (Long.from-int (* (+ 108 (* ei 2)) 4))
+              hyd-off  (Long.from-int (* (+ 109 (* ei 2)) 4))
+              fvx (Double.from-float (Pointer.to-value (Pointer.add raw-rb flow-off)))
+              fvy (Double.from-float (Pointer.to-value (Pointer.add raw-rb (+ flow-off 1l))))
+              fvz (Double.from-float (Pointer.to-value (Pointer.add raw-rb (+ flow-off 2l))))
+              dyn-p (Double.from-float (Pointer.to-value (Pointer.add raw-rb (+ flow-off 3l))))
+              gpx (Double.from-float (Pointer.to-value (Pointer.add raw-rb hyd-off)))
+              gpy (Double.from-float (Pointer.to-value (Pointer.add raw-rb (+ hyd-off 1l))))
+              gpz (Double.from-float (Pointer.to-value (Pointer.add raw-rb (+ hyd-off 2l))))
+              eff-rho-f (Pointer.to-value (Pointer.add raw-rb (+ hyd-off 3l)))
+              eff-rho (Double.from-float eff-rho-f)
+              eidx @(Array.unsafe-nth f-idx ei)
+              egen @(Array.unsafe-nth f-gen ei)]
+          (do
+            (Array.aset! f-rho ei eff-rho-f)
+            (when (not (Uint64.= grab-idx eidx))
+              (let [ent (ECS.Entity.init (Handle.init eidx egen))
+                    cb-opt (the (Maybe CompBody) (get-component ecs &ent))]
+                (match cb-opt
+                  (Maybe.Nothing) ()
+                  (Maybe.Just cb)
+                    (let [rb (CompBody.rb &cb)
+                          b (RigidBody.body rb)
+                          is-dyn (match-ref (Body.body-type b)
+                                   (BodyType.Dynamic) (> @(Body.inv-mass b) 0.0)
+                                   _ false)]
+                      (when (and is-dyn (not (has-component? ecs &ent CompPlayer)))
+                        (let [aslot (CritterSystem.amoeba-slot-by-idx state eidx)
+                              hslot (if (>= aslot 0) -1 (EnemySystem.hopper-slot-by-idx state eidx))
+                              mslot (if (or (>= aslot 0) (>= hslot 0)) -1 (MancerSystem.mancer-slot-by-idx state eidx))
+                              oslot (MancerSystem.orb-slot-by-idx state eidx)
+                              monoslot (MonolithSystem.slot-by-idx state eidx)
+                              halo-orb? (and (>= oslot 0)
+                                             (let [ost @(Array.unsafe-nth o-state oslot)]
+                                               (or (= ost 1) (= ost 2))))
+                              ai-creature? (or (>= aslot 0) (or (>= hslot 0) (>= mslot 0)))
+                              fspd (Double.sqrt (+ (+ (* fvx fvx) (* fvy fvy)) (* fvz fvz)))
+                              gmag (Double.sqrt (+ (+ (* gpx gpx) (* gpy gpy)) (* gpz gpz)))]
+                          (when (not halo-orb?)
+                            (if ai-creature?
+                              ;; Creatures: punt on strong geysers, pipe cannons, or dense magma without disturbing calm crawling!
+                              (when (or (> fspd 2.0) (or (> gmag 0.55) (> eff-rho 4.5)))
+                                (let [mass (Physics.dmax 0.5 @(Body.mass b))
+                                      bvel @(Body.velocity b)
+                                      ax (+ (* (- (* fvx 5.4) @(Vector3.x &bvel)) 2.6) (* gpx 28.0))
+                                      ay (+ (+ (* (- (* fvy 5.4) @(Vector3.y &bvel)) 2.6) (* gpy 28.0))
+                                            (if (> eff-rho 4.5) (Physics.dmin 32.0 (* eff-rho 3.2)) 0.0))
+                                      az (+ (* (- (* fvz 5.4) @(Vector3.z &bvel)) 2.6) (* gpz 28.0))
+                                      max-a (/ 34.0 safe-dt)
+                                      cax (Physics.clamp (- 0.0 max-a) max-a ax)
+                                      cay (Physics.clamp (- 0.0 max-a) max-a ay)
+                                      caz (Physics.clamp (- 0.0 max-a) max-a az)]
+                                  (do
+                                    (Body.set-is-sleeping! b false)
+                                    (Body.apply-force! b &(Vector3.init (* cax mass) (* cay mass) (* caz mass)))
+                                    (RigidBody.set-body! rb @b)
+                                    (ECS.add-component! ecs &ent (CompBody.init @rb)))))
+                              ;; Passive RigidBodies (boulders, felled trees/icebergs/monoliths, nuggets, matches, dropped orbs):
+                              (when (if (>= monoslot 0)
+                                      (or (> eff-rho 0.08) (> gmag 2.20))
+                                      (or (> eff-rho 0.04) (or (> fspd 0.28) (> gmag 0.08))))
+                                (let [mass (Physics.dmax 0.35 @(Body.mass b))
+                                      is-mono (>= monoslot 0)
+                                      buoy-m (if is-mono
+                                               (Physics.dmax 0.35 (Double.from-float @(Array.unsafe-nth mono-sgrav monoslot)))
+                                               mass)
+                                      bvel @(Body.velocity b)
+                                      bvx @(Vector3.x &bvel)
+                                      bvy @(Vector3.y &bvel)
+                                      bvz @(Vector3.z &bvel)
+                                      buoy-ratio (Physics.clamp 0.0 (if is-mono 1.85 2.6) (/ eff-rho buoy-m))
+                                      buoy-acc (* 25.0 buoy-ratio)
+                                      vy-damp (if (> eff-rho 0.08)
+                                                (* (- 0.0 bvy) (Physics.clamp 0.45 (if is-mono 4.8 9.0) (/ (* eff-rho 2.4) buoy-m)))
+                                                0.0)
+                                      engage-flow? (if is-mono (> eff-rho 0.10) (or (> eff-rho 0.06) (> fspd 0.28)))
+                                      drag-m (if is-mono mass buoy-m)
+                                      drag-k (if engage-flow?
+                                               (Physics.clamp (if is-mono 0.12 0.35) (if is-mono 3.8 14.0) (/ (+ 0.65 (* eff-rho 2.4)) (+ 0.45 (* drag-m 0.30))))
+                                               0.0)
+                                      tvx (* fvx (if is-mono 3.4 5.6))
+                                      tvy (* fvy (if is-mono 3.4 5.6))
+                                      tvz (* fvz (if is-mono 3.4 5.6))
+                                      adx (* (- tvx bvx) drag-k)
+                                      ady (* (- tvy bvy) drag-k)
+                                      adz (* (- tvz bvz) drag-k)
+                                      p-gain (if is-mono
+                                               (/ 24.0 (Physics.dmax 2.5 (* mass 0.35)))
+                                               (/ 32.0 (Physics.clamp 0.55 3.5 (* mass 0.28))))
+                                      noz-boost (if (and (not is-mono) (and (> dyn-p 0.30) (> fvy 0.20))) (* dyn-p (* p-gain 0.85)) 0.0)
+                                      apx (* gpx p-gain)
+                                      apy (+ (* gpy p-gain) noz-boost)
+                                      apz (* gpz p-gain)
+                                      tot-ax (+ adx apx)
+                                      tot-ay (+ (+ buoy-acc vy-damp) (+ ady apy))
+                                      tot-az (+ adz apz)
+                                      max-a (if is-mono 34.0 (/ 38.0 safe-dt))
+                                      cax (Physics.clamp (- 0.0 max-a) max-a tot-ax)
+                                      cay (Physics.clamp (- 0.0 max-a) max-a tot-ay)
+                                      caz (Physics.clamp (- 0.0 max-a) max-a tot-az)]
+                                  (do
+                                    (Body.set-is-sleeping! b false)
+                                    (Body.apply-force! b &(Vector3.init (* cax mass) (* cay mass) (* caz mass)))
+                                    (when (> eff-rho 0.12)
+                                      (let [old-w @(Body.angular-velocity b)
+                                            w-damp (Physics.clamp 0.78 0.98 (- 1.0 (* safe-dt (Physics.clamp 0.8 6.0 (/ (* eff-rho 1.6) mass)))))
+                                            roll-k (if is-mono 0.10 0.35)
+                                            roll-x (* (- tvz bvz) (* roll-k safe-dt))
+                                            roll-z (* (- bvx tvx) (* roll-k safe-dt))]
+                                        (Body.set-angular-velocity! b
+                                          (Vector3.init (+ (* @(Vector3.x &old-w) w-damp) roll-x)
+                                                        (* @(Vector3.y &old-w) w-damp)
+                                                        (+ (* @(Vector3.z &old-w) w-damp) roll-z)))))
+                                    (RigidBody.set-body! rb @b)
+                                    (ECS.add-component! ecs &ent (CompBody.init @rb))))))))))))))))))
+
+  (defn register-handlers! [state]
+    (Coordinator.subscribe! (EngineState.coord state)
+      &(fn [ev]
+        (match-ref ev
+          (AppEvent.DespawnEntity ecs-ptr idx gen)
+            (let [ecs (the (Ref GameWorld) (Unsafe.coerce @ecs-ptr))
+                  ent (ECS.Entity.init (Handle.init @idx @gen))]
+              (do
+                (GameWorld.destroy-entity! ecs &ent)
+                (Result.Success ())))
+          (AppEvent.SettleBoulder st-ptr idx gen mat-id rad)
+            (let [st (the (Ref EngineState) (Unsafe.coerce @st-ptr))]
+              (do
+                (EditingSystem.settle-boulder! st @idx @gen @mat-id @rad)
+                (Result.Success ())))
+          (AppEvent.NoOp) (Result.Success ())))))
+
+  ;; Execute a unified detonation: synced GPU+CPU smooth SDF crater, 3D vel_texture shockwave + overpressure,
+  ;; multi-layer particle burst, sympathetic chain-detonations, and ECS RigidBody knockback!
+  (defn execute-explosion! [state x y z blast-r yld skip-eid]
+    (let [vq (EngineState.voxels state)
+          world (EngineState.world state)
+          ps (EngineState.particles state)
+          ecs (EngineState.ecs-world state)
+          player (EngineState.player state)
+          flying? @(Player.flying player)
+          player-id @(EngineState.player-ent-id state)
+          clamped-yld (Float.clamp 0.30f 1.85f yld)
+          carve-r (Float.clamp 1.65f 8.20f blast-r)
+          cpu-carve (Double.from-float (- carve-r 0.12f))
+          px (Double.from-float x)
+          py (Double.from-float y)
+          pz (Double.from-float z)
+          pos (Vector3.init px py pz)
+          w-rad (Float.clamp 3.80f 12.60f (* carve-r (+ 1.65f (* 0.50f clamped-yld))))
+          r-push (Float.clamp 2.25f 5.20f (+ 1.95f (* 2.95f clamped-yld)))
+          p-spike (Float.clamp 1.55f 2.45f (+ 1.45f (* 1.00f clamped-yld)))
+          shock-r (Double.from-float (+ (* carve-r 2.05f) (* 2.20f clamped-yld)))
+          chain-r (* shock-r 0.72)
+          mbk (EngineState.mancers state)
+          eb (EngineState.enemies state)
+          cbank (EngineState.critters state)]
+      (do
+        ;; Debounce GPU readback around this crater so async readback never echoes our own blast
+        (EngineState.record-expl-cd! vq x y z 0.48f)
+
+        ;; 1. Anisotropic Toughness- & Fault-Cleavage-Guided Blast Crater (GPU flags=2.0 + CPU) & Fire/Smoke Bloom
+        (EngineState.push-voxel-action! state x y z carve-r 1.0f -1.0f 2.0f)
+        (EngineState.push-voxel-action! state x y z (+ carve-r (* 1.35f clamped-yld)) 515.0f
+          (Float.clamp 0.85f 1.0f (+ 0.82f (* 0.18f clamped-yld))) 1.0f)
+        (MancerSystem.carve-blast-sdf! world &pos cpu-carve)
+
+        ;; 2. Radial 3D Velocity + Acoustic Overpressure Shockwave into vel_texture
+        (EngineState.push-wake-capsule! state x y z x (+ y 0.25f) z
+          w-rad r-push 0.0f (* 1.80f clamped-yld) 0.0f p-spike)
+
+        ;; 3. Multi-Layer GPU Particle Explosion (sparks, shrapnel, shock-dust, rising smoke)
+        (ParticleSystem.emit-explosion! ps x y z clamped-yld)
+
+        ;; 4a. Mancer Damage & Sympathetic Volatile Halo Orb Chain-Detonations
+        (for [mk 0 4]
+          (when @(Array.unsafe-nth (MancerBank.alive mbk) mk)
+            (let [midx @(Array.unsafe-nth (MancerBank.idx mbk) mk)
+                  meid (Long.to-int (Uint64.to-long midx))]
+              (when (/= meid skip-eid)
+                (let [ment (ECS.Entity.init (Handle.init midx @(Array.unsafe-nth (MancerBank.gen mbk) mk)))
+                      mcb-opt (the (Maybe CompBody) (get-component ecs &ment))]
+                  (match mcb-opt
+                    (Maybe.Nothing) ()
+                    (Maybe.Just mcb)
+                      (let [mpos @(RigidBody.position (CompBody.rb &mcb))
+                            mdx (- @(Vector3.x &mpos) px)
+                            mdy (- @(Vector3.y &mpos) py)
+                            mdz (- @(Vector3.z &mpos) pz)
+                            md (Double.sqrt (+ (+ (* mdx mdx) (* mdy mdy)) (* mdz mdz)))]
+                        (when (< md shock-r)
+                          (let [inv-m (if (> md 0.12) (/ 1.0 md) 0.0)
+                                atten (Double.to-float (- 1.0 (/ md (+ shock-r 0.6))))]
+                            (ignore (MancerSystem.damage-mancer! state mk
+                                      (* (+ 46.0f (* 42.0f clamped-yld)) atten)
+                                      (Double.to-float (* mdx inv-m))
+                                      (Double.to-float (* mdy inv-m))
+                                      (Double.to-float (* mdz inv-m))
+                                      (* (+ 15.0f (* 11.0f clamped-yld)) atten) 2)))))))))))
+
+        (let [o-state (MancerBank.orb-state mbk)
+              o-idx (MancerBank.orb-idx mbk)
+              o-gen (MancerBank.orb-gen mbk)
+              o-mat (MancerBank.orb-mat mbk)]
+          (for [ok 0 20]
+            (when (> @(Array.unsafe-nth o-state ok) 0)
+              (let [oidx @(Array.unsafe-nth o-idx ok)
+                    oeid (Long.to-int (Uint64.to-long oidx))
+                    omat @(Array.unsafe-nth o-mat ok)]
+                (when (and (/= oeid skip-eid) (Materials.explosive? omat))
+                  (let [oent (ECS.Entity.init (Handle.init oidx @(Array.unsafe-nth o-gen ok)))
+                        ocb-opt (the (Maybe CompBody) (get-component ecs &oent))]
+                    (match ocb-opt
+                      (Maybe.Nothing) ()
+                      (Maybe.Just ocb)
+                        (let [opos @(RigidBody.position (CompBody.rb &ocb))
+                              odx (- @(Vector3.x &opos) px)
+                              ody (- @(Vector3.y &opos) py)
+                              odz (- @(Vector3.z &opos) pz)
+                              od (Double.sqrt (+ (+ (* odx odx) (* ody ody)) (* odz odz)))]
+                          (when (< od chain-r)
+                            (MancerSystem.detonate-orb-slot! state ok))))))))))
+
+        ;; 4b. Cave Hopper Damage (explosive Hoppers automatically chain-detonate via elem-tag 2!)
+        (for [hk 0 16]
+          (when @(Array.unsafe-nth (EnemyBank.alive eb) hk)
+            (let [hidx @(Array.unsafe-nth (EnemyBank.idx eb) hk)
+                  heid (Long.to-int (Uint64.to-long hidx))]
+              (when (/= heid skip-eid)
+                (let [hent (ECS.Entity.init (Handle.init hidx @(Array.unsafe-nth (EnemyBank.gen eb) hk)))
+                      hcb-opt (the (Maybe CompBody) (get-component ecs &hent))]
+                  (match hcb-opt
+                    (Maybe.Nothing) ()
+                    (Maybe.Just hcb)
+                      (let [hpos @(RigidBody.position (CompBody.rb &hcb))
+                            hdx (- @(Vector3.x &hpos) px)
+                            hdy (- @(Vector3.y &hpos) py)
+                            hdz (- @(Vector3.z &hpos) pz)
+                            hd (Double.sqrt (+ (+ (* hdx hdx) (* hdy hdy)) (* hdz hdz)))]
+                        (when (< hd shock-r)
+                          (let [inv-h (if (> hd 0.12) (/ 1.0 hd) 0.0)
+                                atten (Double.to-float (- 1.0 (/ hd (+ shock-r 0.6))))]
+                            (ignore (EnemySystem.damage-hopper! state hk
+                                      (* (+ 44.0f (* 44.0f clamped-yld)) atten)
+                                      (Double.to-float (* hdx inv-h))
+                                      (Double.to-float (* hdy inv-h))
+                                      (Double.to-float (* hdz inv-h))
+                                      (* (+ 16.0f (* 12.0f clamped-yld)) atten) 2)))))))))))
+
+        ;; 4c. Ditto-Amoebas: sympathetic chain-detonation for explosive slimes, wall-peel + ignition for others!
+        (let [a-alive (CritterBank.alive cbank)
+              a-idx (CritterBank.idx cbank)
+              a-gen (CritterBank.gen cbank)
+              a-mat (CritterBank.mat cbank)
+              a-state (CritterBank.state cbank)]
+          (for [ak 0 16]
+            (when @(Array.unsafe-nth a-alive ak)
+              (let [aidx @(Array.unsafe-nth a-idx ak)
+                    aeid (Long.to-int (Uint64.to-long aidx))]
+                (when (/= aeid skip-eid)
+                  (let [aent (ECS.Entity.init (Handle.init aidx @(Array.unsafe-nth a-gen ak)))
+                        acb-opt (the (Maybe CompBody) (get-component ecs &aent))]
+                    (match acb-opt
+                      (Maybe.Nothing) ()
+                      (Maybe.Just acb)
+                        (let [arb (CompBody.rb &acb)
+                              apos @(RigidBody.position arb)
+                              adx (- @(Vector3.x &apos) px)
+                              ady (- @(Vector3.y &apos) py)
+                              adz (- @(Vector3.z &apos) pz)
+                              ad (Double.sqrt (+ (+ (* adx adx) (* ady ady)) (* adz adz)))
+                              amat @(Array.unsafe-nth a-mat ak)]
+                          (when (< ad shock-r)
+                            (if (and (< ad chain-r) (Materials.explosive? amat))
+                              (CritterSystem.detonate-amoeba! state world ps ecs &apos ak)
+                              (let [ab (RigidBody.body arb)
+                                    burn? (Materials.flammable? amat)]
+                                (do
+                                  (Array.aset! a-state ak (if burn? 3 4))
+                                  (when burn?
+                                    (do
+                                      (Array.aset! (CritterBank.timer cbank) ak 0.0f)
+                                      (ECS.add-component! ecs &aent (CompColor.init (Materials.slime-color amat 3)))))
+                                  (Body.set-body-type! ab (BodyType.Dynamic))
+                                  (Body.set-inv-mass! ab 1.0)
+                                  (Body.set-inv-inertia! ab 4.0)
+                                  (Body.set-is-sleeping! ab false)
+                                  (RigidBody.set-body! arb @ab)
+                                  (ECS.add-component! ecs &aent (CompBody.init @arb))))))))))))))
+
+        ;; 4d. Player Blast Damage/Rocket-Jump + Dynamic RigidBody Impulse (Boulders, Nuggets, Matches, Peeled Slimes)
+        (query ecs (e (cb CompBody))
+          (let [eidx (ECS.Entity.index &e)
+                eid (Long.to-int (Uint64.to-long eidx))]
+            (when (and (/= eid skip-eid)
+                       (and (< (EnemySystem.hopper-slot-by-idx state eidx) 0)
+                            (< (MancerSystem.mancer-slot-by-idx state eidx) 0)))
+              (let [rb (CompBody.rb cb)
+                    epos (RigidBody.position rb)
+                    dx (- @(Vector3.x epos) px)
+                    dy (- @(Vector3.y epos) py)
+                    dz (- @(Vector3.z epos) pz)
+                    dist (Double.sqrt (+ (+ (* dx dx) (* dy dy)) (* dz dz)))]
+                (when (< dist shock-r)
+                  (let [inv-d (if (> dist 0.15) (/ 1.0 dist) 0.0)
+                        falloff (- 1.0 (/ dist (+ shock-r 0.5)))
+                        push (* (+ 17.0 (* 13.0 (Double.from-float clamped-yld))) falloff)
+                        lift (+ 5.8 (* 4.5 (* (Double.from-float clamped-yld) falloff)))
+                        kx (* (* dx inv-d) push)
+                        ky (+ (* (* dy inv-d) push) lift)
+                        kz (* (* dz inv-d) push)]
+                    (if (= eid player-id)
+                      (when (not flying?)
+                        (let [dmg (Float.clamp 6.0f 32.0f (* (+ 16.0f (* 16.0f clamped-yld)) (Double.to-float falloff)))
+                              applied? (PlayerSystem.damage-player! state dmg true kx ky kz)]
+                          ;; Even during i-frames on multi-blast chains, preserve rocket-jump impulse!
+                          (when (not applied?)
+                            (let [b (RigidBody.body rb)
+                                  old-v @(Body.velocity b)
+                                  dv (Vector3.init (* kx 0.55) (* ky 0.55) (* kz 0.55))]
+                              (do
+                                (Body.set-body-type! b (BodyType.Dynamic))
+                                (Body.set-is-sleeping! b false)
+                                (Body.set-velocity! b (Vector3.add &old-v &dv))
+                                (RigidBody.set-body! rb @b)
+                                (ECS.add-component! ecs &e (CompBody.init @rb)))))))
+                      (let [b (RigidBody.body rb)]
+                        (when (> @(Body.inv-mass b) 0.0)
+                          (let [old-v @(Body.velocity b)
+                                dv (Vector3.init kx ky kz)]
+                            (do
+                              (Body.set-body-type! b (BodyType.Dynamic))
+                              (Body.set-is-sleeping! b false)
+                              (Body.set-velocity! b (Vector3.add &old-v &dv))
+                              (RigidBody.set-body! rb @b)
+                              (ECS.add-component! ecs &e (CompBody.init @rb))))))))))))))))
+
+  (defn drain-explosions! [state]
+    (let [vq (EngineState.voxels state)
+          ed (VoxelQueue.expl-data vq)
+          processed 0]
+      (while (and (> @(VoxelQueue.expl-count vq) 0) (< processed 24))
+        (let [x @(Array.unsafe-nth ed 0)
+              y @(Array.unsafe-nth ed 1)
+              z @(Array.unsafe-nth ed 2)
+              br @(Array.unsafe-nth ed 3)
+              yld @(Array.unsafe-nth ed 4)
+              sk (Float.round @(Array.unsafe-nth ed 5))
+              rem (- @(VoxelQueue.expl-count vq) 1)]
+          (do
+            (for [i 0 rem]
+              (let [dst (* i 6)
+                    src (* (+ i 1) 6)]
+                (for [c 0 6]
+                  (Array.aset! ed (+ dst c) @(Array.unsafe-nth ed (+ src c))))))
+            (VoxelQueue.set-expl-count! vq rem)
+            (set! processed (+ processed 1))
+            (EngineState.execute-explosion! state x y z br yld sk))))))
+
+)
