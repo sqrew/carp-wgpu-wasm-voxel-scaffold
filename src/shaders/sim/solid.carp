@@ -317,14 +317,63 @@ fn claim_source(e_ip: vec3<i32>, win_min: vec3<i32>, tick: f32, active_tg: bool)
     return vec3<i32>(0);
 }
 
+var<workgroup> wg_sol_vox_lo: atomic<u32>;
+var<workgroup> wg_sol_vox_hi: atomic<u32>;
+
+fn any_sol_vox_near(wp: vec3<f32>, lo_in: u32, hi_in: u32) -> bool {
+    var m0 = lo_in;
+    while (m0 != 0u) {
+        let bit = firstTrailingBit(m0);
+        m0 = m0 & (m0 - 1u);
+        let vp = u.vox_pos[bit];
+        if (distance(wp, vp.xyz) <= (vp.w * 1.45 + 8.5)) { return true; }
+    }
+    var m1 = hi_in;
+    while (m1 != 0u) {
+        let bit = firstTrailingBit(m1);
+        m1 = m1 & (m1 - 1u);
+        let vp = u.vox_pos[32u + bit];
+        if (distance(wp, vp.xyz) <= (vp.w * 1.45 + 8.5)) { return true; }
+    }
+    return false;
+}
+
 @compute @workgroup_size(64)
 fn main(
     @builtin(workgroup_id)        wg_id:    vec3<u32>,
     @builtin(local_invocation_id) local_id: vec3<u32>
 ) {
     if (wg_id.x >= 64000u) { return; }
-    let ip = brick4_ip(wg_id.x, local_id.x);
+    let lane = local_id.x;
+    let ip = brick4_ip(wg_id.x, lane);
     let idx = u32(ip.x) + u32(ip.y) * 160u + u32(ip.z) * 25600u;
+    let base_ip = vec3<i32>(ip.x & ~3, ip.y & ~3, ip.z & ~3);
+    let brick_wp0 = get_world_pos(base_ip, u.cam_pos.xyz);
+    let brick_center = brick_wp0 + vec3<f32>(2.0);
+    let wp_s = brick_wp0 + vec3<f32>(f32(lane & 3u) + 0.5, f32((lane >> 2u) & 3u) + 0.5, f32(lane >> 4u) + 0.5);
+    let vox_cnt_s = min(u32(round(u.match_info.z)), 64u);
+
+    if (lane == 0u) {
+        atomicStore(&wg_sol_vox_lo, 0u);
+        atomicStore(&wg_sol_vox_hi, 0u);
+    }
+    workgroupBarrier();
+    if (lane < vox_cnt_s) {
+        let vp = u.vox_pos[lane];
+        let va = u.vox_act[lane];
+        if (vp.w > 0.05 && abs(va.x) > 0.5 && abs(va.x) < 254.5 && abs(va.y) > 0.001 &&
+            distance(brick_center, vp.xyz) <= (vp.w * 1.45 + 11.2)) {
+            if (lane < 32u) {
+                atomicOr(&wg_sol_vox_lo, 1u << lane);
+            } else {
+                atomicOr(&wg_sol_vox_hi, 1u << (lane - 32u));
+            }
+        }
+    }
+    workgroupBarrier();
+    let b_vox_lo = atomicLoad(&wg_sol_vox_lo);
+    let b_vox_hi = atomicLoad(&wg_sol_vox_hi);
+    let brick_has_vox = (b_vox_lo | b_vox_hi) != 0u;
 
     let self_sol = input_buffer[idx];
     if (is_slot_unstreamed_u(ip, u.solid_params, u.win_mask)) {
@@ -346,8 +395,6 @@ fn main(
     let dummy_val = u.time + solid_buffer[0].x + vec4<f32>(bitcast<f32>(registry_data[0])).x + textureLoad(solid_texture, vec3<i32>(0), 0).x + textureLoad(liquid_texture, vec3<i32>(0), 0).x + textureLoad(gas_texture, vec3<i32>(0), 0).x + textureLoad(vel_texture, vec3<i32>(0), 0).x + textureLoad(detail_texture, vec3<i32>(0), 0).x;
     if (dummy_val < -99999.0) { return; }
 
-    let wp_s = get_world_pos(ip, u.cam_pos.xyz) + vec3<f32>(0.5);
-    let vox_cnt_s = min(u32(round(u.match_info.z)), 64u);
     let brush_sol = u.hit_pos.w > 0.5 && abs(u.solid_params.x) > 0.5 && distance(wp_s, u.hit_pos.xyz) <= (u.brush_radius + 8.8);
 
     // Fast Open-Sky (>2.2m from any solid/sand) & Deep Cohesive Rock (<-1.45m interior Stone/Soil/Obsidian/Glass/Crystal/Bedrock) Exit:
@@ -357,15 +404,7 @@ fn main(
         let ss_reactive = (sid_r == 4.0) || (sid_r == 5.0) || (sid_r == 8.0) || (sid_r == 10.0) || (sid_r == 13.0) || (sid_r == 18.0) || (sid_r == 21.0) || (sid_r == 23.0) || (sid_r == 24.0) || (sid_r >= 26.0 && sid_r <= 28.0);
         let deep_rock_fast = (self_sol.x > 0.5) && (self_vol < -1.45) && !ss_reactive && !is_bh_within_u(wp_s, u.bh_pos, 24.5, 10.5);
         if (open_sky_fast || deep_rock_fast) {
-            var vox_hit_fast = false;
-            for (var vi = 0u; vi < vox_cnt_s; vi++) {
-                let vp = u.vox_pos[vi];
-                let va = u.vox_act[vi];
-                if (vp.w > 0.05 && abs(va.x) > 0.5 && abs(va.x) < 254.5 && abs(va.y) > 0.001 && distance(wp_s, vp.xyz) <= (vp.w * 1.45 + 8.5)) {
-                    vox_hit_fast = true;
-                    break;
-                }
-            }
+            let vox_hit_fast = brick_has_vox && any_sol_vox_near(wp_s, b_vox_lo, b_vox_hi);
             if (!vox_hit_fast) {
                 if (open_sky_fast || textureLoad(vel_texture, ip, 0).w < 4.2) {
                     return;
@@ -400,15 +439,7 @@ fn main(
             let tg_s = eval_law_tg_sol(wp_s, true);
             if (tg_s.y < 0.30 || tg_s.x < 0.20 || tg_s.x > 0.65) { law_near = true; }
         }
-        var vox_near = false;
-        for (var vi = 0u; vi < vox_cnt_s; vi++) {
-            let vp = u.vox_pos[vi];
-            let va = u.vox_act[vi];
-            if (vp.w > 0.05 && abs(va.x) > 0.5 && abs(va.x) < 254.5 && abs(va.y) > 0.001 && distance(wp_s, vp.xyz) <= (vp.w * 1.45 + 8.5)) {
-                vox_near = true;
-                break;
-            }
-        }
+        let vox_near = brick_has_vox && any_sol_vox_near(wp_s, b_vox_lo, b_vox_hi);
         if (n1 >= 10.0 && n2 >= 10.0 && n3 >= 10.0 && n4 >= 10.0 && n5 >= 10.0 && n6 >= 10.0 && !match_near && !vox_near && !law_near) {
              return;
         }
@@ -575,11 +606,22 @@ fn main(
         }
     }
 
-    // 3.2. Multi-Slot GPU Voxel Action Queue (Solids: Carve va.y < 0, Cohesive Pack va.y > 0 && va.x > 0, Granular Pour va.y > 0 && va.x < 0)
-    let vox_cnt = min(u32(round(u.match_info.z)), 64u);
-    if (vox_cnt > 0u) {
-        let world_pos = get_world_pos(ip, u.cam_pos.xyz);
-        for (var vi: u32 = 0u; vi < vox_cnt; vi = vi + 1u) {
+    // 3.2. Multi-Slot GPU Voxel Action Queue (Wave64 brick-filtered set-bit iteration!)
+    if (brick_has_vox) {
+        let world_pos = wp_s - vec3<f32>(0.5);
+        var rem_lo = b_vox_lo;
+        var rem_hi = b_vox_hi;
+        loop {
+            var vi: u32 = 0u;
+            if (rem_lo != 0u) {
+                vi = firstTrailingBit(rem_lo);
+                rem_lo = rem_lo & (rem_lo - 1u);
+            } else if (rem_hi != 0u) {
+                vi = 32u + firstTrailingBit(rem_hi);
+                rem_hi = rem_hi & (rem_hi - 1u);
+            } else {
+                break;
+            }
             let vp = u.vox_pos[vi];
             let va = u.vox_act[vi];
             if (vp.w > 0.05 && abs(va.x) > 0.5 && abs(va.x) < 254.5 && abs(va.y) > 0.001) {

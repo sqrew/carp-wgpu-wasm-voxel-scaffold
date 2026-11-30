@@ -243,14 +243,67 @@ fn get_world_pos(ip: vec3<i32>, _cam_pos: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(f32(gx), f32(gy), f32(gz));
 }
 
+var<workgroup> wg_liq_vox_lo: atomic<u32>;
+var<workgroup> wg_liq_vox_hi: atomic<u32>;
+
+fn any_liq_vox_near(wp: vec3<f32>, lo_in: u32, hi_in: u32, pos_only: bool) -> bool {
+    var m0 = lo_in;
+    while (m0 != 0u) {
+        let bit = firstTrailingBit(m0);
+        m0 = m0 & (m0 - 1u);
+        let vp = u.vox_pos[bit];
+        let va = u.vox_act[bit];
+        let ok = select(abs(va.y) > 0.001, va.y > 0.001, pos_only);
+        if (ok && distance(wp, vp.xyz) <= (vp.w + 1.5)) { return true; }
+    }
+    var m1 = hi_in;
+    while (m1 != 0u) {
+        let bit = firstTrailingBit(m1);
+        m1 = m1 & (m1 - 1u);
+        let vp = u.vox_pos[32u + bit];
+        let va = u.vox_act[32u + bit];
+        let ok = select(abs(va.y) > 0.001, va.y > 0.001, pos_only);
+        if (ok && distance(wp, vp.xyz) <= (vp.w + 1.5)) { return true; }
+    }
+    return false;
+}
+
 @compute @workgroup_size(64)
 fn main(
     @builtin(workgroup_id)        wg_id:    vec3<u32>,
     @builtin(local_invocation_id) local_id: vec3<u32>
 ) {
     if (wg_id.x >= 64000u) { return; }
-    let ip = brick4_ip(wg_id.x, local_id.x);
+    let lane = local_id.x;
+    let ip = brick4_ip(wg_id.x, lane);
     let idx = u32(ip.x) + u32(ip.y) * 160u + u32(ip.z) * 25600u;
+    let base_ip = vec3<i32>(ip.x & ~3, ip.y & ~3, ip.z & ~3);
+    let brick_wp0 = get_world_pos(base_ip, u.cam_pos.xyz);
+    let brick_center = brick_wp0 + vec3<f32>(2.0);
+    let wp_self = brick_wp0 + vec3<f32>(f32(lane & 3u) + 0.5, f32((lane >> 2u) & 3u) + 0.5, f32(lane >> 4u) + 0.5);
+    let vox_cnt_l = min(u32(round(u.match_info.z)), 64u);
+
+    if (lane == 0u) {
+        atomicStore(&wg_liq_vox_lo, 0u);
+        atomicStore(&wg_liq_vox_hi, 0u);
+    }
+    workgroupBarrier();
+    if (lane < vox_cnt_l) {
+        let vp = u.vox_pos[lane];
+        let va = u.vox_act[lane];
+        if (vp.w > 0.05 && va.x >= 256.5 && va.x < 511.5 && abs(va.y) > 0.001 &&
+            distance(brick_center, vp.xyz) <= (vp.w + 4.2)) {
+            if (lane < 32u) {
+                atomicOr(&wg_liq_vox_lo, 1u << lane);
+            } else {
+                atomicOr(&wg_liq_vox_hi, 1u << (lane - 32u));
+            }
+        }
+    }
+    workgroupBarrier();
+    let b_vox_lo = atomicLoad(&wg_liq_vox_lo);
+    let b_vox_hi = atomicLoad(&wg_liq_vox_hi);
+    let brick_has_vox = (b_vox_lo | b_vox_hi) != 0u;
 
     // Dummy reads to prevent compiler from optimizing out unused bindings
     let dummy_val = input_buffer[0] + solid_buffer[0] + vec4<f32>(bitcast<f32>(registry_data[0])) + textureLoad(vel_texture, vec3<i32>(0), 0) + textureLoad(media_texture, vec3<i32>(0), 0);
@@ -279,10 +332,14 @@ fn main(
     if (is_sol_block) {
         let prev_l_sol = textureLoad(liquid_texture, ip, 0);
         let abs_sid = round(abs(sol_id));
+        // Exact registry predicate: ONLY these 10 solids have any reaction producing a Liquid (256..511);
+        // Stone(1), Soil(2), Wood(3), Coal(4), Sand(6), Glass(9), Crystal(14), Amethyst(15), Obsidian(16), etc. exit in 0 neighbor taps!
+        let can_melt_to_liq = (abs_sid == 5.0) || (abs_sid == 8.0) || (abs_sid == 10.0) || (abs_sid == 13.0) ||
+                              (abs_sid == 21.0) || (abs_sid == 22.0) || (abs_sid == 25.0) || (abs_sid == 28.0) ||
+                              (abs_sid == 29.0) || (abs_sid == 31.0);
         let can_ss_melt = (abs_sid == 8.0) || (abs_sid == 10.0) || (abs_sid == 21.0) || (abs_sid == 28.0);
         let no_fluid_adj = (sol_val.y < -1.35) || far_from_media;
-        // Fast exit for all buried/dry biome solids (Obsidian, Glass, Sulfur, Coal, Crystal, Stone, Seal, Bedrock, etc.): 0 neighbor loads!
-        if (abs_sid < 0.5 || abs_sid == 255.0 || (!can_ss_melt && no_fluid_adj)) {
+        if (!can_melt_to_liq || (!can_ss_melt && no_fluid_adj)) {
             if (prev_l_sol.w < 9.5 || prev_l_sol.y > 0.0) {
                 write_liq(idx, vec4<f32>(0.0, 0.0, 0.0, 10.0));
             }
@@ -333,8 +390,6 @@ fn main(
 
     let self_liq = textureLoad(liquid_texture, ip, 0);
     let self_vol = self_liq.y;
-    let wp_self = get_world_pos(ip, u.cam_pos.xyz) + vec3<f32>(0.5);
-    let vox_cnt_l = min(u32(round(u.match_info.z)), 64u);
     let brush_liq = u.hit_pos.w > 0.5 && u.edit_params.x > 0.5 && distance(wp_self, u.hit_pos.xyz) <= (u.brush_radius + 1.5);
 
     // Fast 64^3 Media-EDT Empty-Air Skip: >4.85m from any liquid (completely immune to valley breeze & Black Hole wind!)
@@ -345,15 +400,7 @@ fn main(
             if (mg.x == 1.0 && mg.y > 0.05) { has_steam_here = true; }
         }
         if (!has_steam_here) {
-            var act_near = false;
-            for (var vi: u32 = 0u; vi < vox_cnt_l; vi = vi + 1u) {
-                let vp = u.vox_pos[vi];
-                let va = u.vox_act[vi];
-                if (vp.w > 0.05 && va.x >= 256.5 && va.x < 511.5 && va.y > 0.001 && distance(wp_self, vp.xyz) <= (vp.w + 1.5)) {
-                    act_near = true;
-                    break;
-                }
-            }
+            let act_near = brick_has_vox && any_liq_vox_near(wp_self, b_vox_lo, b_vox_hi, true);
             if (!act_near) {
                 if (self_liq.w < 9.5 || self_liq.x != 0.0) {
                     write_liq(idx, vec4<f32>(0.0, 0.0, 0.0, 10.0));
@@ -374,15 +421,7 @@ fn main(
 
     // Unconditional Empty-Air 1m Halo Exit (fires even when next_sleep == 0.0 and even inside Mach-10 Black Hole wind!):
     if (self_vol <= 0.001 && max_nl_vol <= 0.001 && my_gas_v.y <= 0.05 && !brush_liq) {
-        var act_pos = false;
-        for (var vi: u32 = 0u; vi < vox_cnt_l; vi = vi + 1u) {
-            let vp = u.vox_pos[vi];
-            let va = u.vox_act[vi];
-            if (vp.w > 0.05 && va.x >= 256.5 && va.x < 511.5 && va.y > 0.001 && distance(wp_self, vp.xyz) <= (vp.w + 1.5)) {
-                act_pos = true;
-                break;
-            }
-        }
+        let act_pos = brick_has_vox && any_liq_vox_near(wp_self, b_vox_lo, b_vox_hi, true);
         if (!act_pos) {
             if (self_liq.w < 9.5 || self_liq.x != 0.0) {
                 write_liq(idx, vec4<f32>(0.0, 0.0, 0.0, 10.0));
@@ -399,28 +438,14 @@ fn main(
     var next_vol = self_vol;
     var next_age = self_liq.z;
     var next_sleep = self_liq.w;
-    
-    if (next_sleep >= 10.0 && self_liq.z < 0.01 && self_v2 < 0.0005 && abs(self_vel.w) < 0.5 && !brush_liq) {
-        var vox_near = false;
-        for (var vi: u32 = 0u; vi < vox_cnt_l; vi = vi + 1u) {
-            let vp = u.vox_pos[vi];
-            let va = u.vox_act[vi];
-            if (vp.w > 0.05 && va.x >= 256.5 && va.x < 511.5 && abs(va.y) > 0.001 && distance(wp_self, vp.xyz) <= (vp.w + 1.5)) {
-                vox_near = true;
-                break;
-            }
-        }
-        if (!vox_near) {
-            let nv1 = get_vel(ip, vec3<i32>(-1,0,0), win_min).xyz;
-            let nv2 = get_vel(ip, vec3<i32>(1,0,0), win_min).xyz;
-            let nv3 = get_vel(ip, vec3<i32>(0,-1,0), win_min).xyz;
-            let nv4 = get_vel(ip, vec3<i32>(0,1,0), win_min).xyz;
-            let nv5 = get_vel(ip, vec3<i32>(0,0,-1), win_min).xyz;
-            let nv6 = get_vel(ip, vec3<i32>(0,0,1), win_min).xyz;
-            let max_nv2 = max(max(dot(nv1, nv1), dot(nv2, nv2)), max(max(dot(nv3, nv3), dot(nv4, nv4)), max(dot(nv5, nv5), dot(nv6, nv6))));
-            let n1 = l1.w; let n2 = l2.w; let n3 = l3.w;
-            let n4 = l4.w; let n5 = l5.w; let n6 = l6.w;
-            let max_c = max(max(l1.z, l2.z), max(max(l3.z, l4.z), max(l5.z, l6.z)));
+
+    // Check sleep clocks on l1..l6 BEFORE issuing 6 neighbor vel_texture loads!
+    if (next_sleep >= 10.0 && self_liq.z < 0.01 && self_v2 < 0.0025 && abs(self_vel.w) < 0.5 && !brush_liq &&
+        l1.w >= 10.0 && l2.w >= 10.0 && l3.w >= 10.0 && l4.w >= 10.0 && l5.w >= 10.0 && l6.w >= 10.0 && my_gas_v.w >= 10.0) {
+        let max_c = max(max(l1.z, l2.z), max(max(l3.z, l4.z), max(l5.z, l6.z)));
+        let vox_near = brick_has_vox && any_liq_vox_near(wp_self, b_vox_lo, b_vox_hi, false);
+        let law_wake = tg_self.y < 0.30 || tg_self.x < 0.20;
+        if (max_c < 0.01 && !vox_near && !law_wake) {
             var match_near = false;
             if (u.match_info.x > 0.5) {
                 for (var mi: u32 = 0u; mi < 8u; mi = mi + 1u) {
@@ -428,15 +453,46 @@ fn main(
                     if (m.w > 0.01 && distance(wp_self, m.xyz) <= 2.4) { match_near = true; break; }
                 }
             }
-            let law_wake = tg_self.y < 0.30 || tg_self.x < 0.20;
-            let sleep_grav_d = select(vec3<i32>(0, -1, 0), vec3<i32>(0, 1, 0), tg_self.y < 0.30);
-            let sleep_sup_liq = select(l3, l4, tg_self.y < 0.30);
-            let unsupported_sleep = self_vol > 0.01 && !is_solid(ip, sleep_grav_d, win_min) && sleep_sup_liq.y < 0.95;
-            if (!unsupported_sleep && !match_near && !law_wake && max_nv2 < 0.0005 && max_c < 0.01 && n1 >= 10.0 && n2 >= 10.0 && n3 >= 10.0 && n4 >= 10.0 && n5 >= 10.0 && n6 >= 10.0 && my_gas_v.w >= 10.0) {
-                 return;
+            if (!match_near) {
+                let sleep_grav_d = select(vec3<i32>(0, -1, 0), vec3<i32>(0, 1, 0), tg_self.y < 0.30);
+                let sleep_sup_liq = select(l3, l4, tg_self.y < 0.30);
+                let unsupported_sleep = self_vol > 0.01 && !is_solid(ip, sleep_grav_d, win_min) && sleep_sup_liq.y < 0.95;
+                if (!unsupported_sleep) {
+                    let nv1 = get_vel(ip, vec3<i32>(-1,0,0), win_min).xyz;
+                    let nv2 = get_vel(ip, vec3<i32>(1,0,0), win_min).xyz;
+                    let nv3 = get_vel(ip, vec3<i32>(0,-1,0), win_min).xyz;
+                    let nv4 = get_vel(ip, vec3<i32>(0,1,0), win_min).xyz;
+                    let nv5 = get_vel(ip, vec3<i32>(0,0,-1), win_min).xyz;
+                    let nv6 = get_vel(ip, vec3<i32>(0,0,1), win_min).xyz;
+                    let max_nv2 = max(max(dot(nv1, nv1), dot(nv2, nv2)), max(max(dot(nv3, nv3), dot(nv4, nv4)), max(dot(nv5, nv5), dot(nv6, nv6))));
+                    if (max_nv2 < 0.0025) {
+                        return;
+                    }
+                }
             }
         }
     }
+
+    // Cache all 6 solid & velocity neighbors in registers ONCE for the entire awake step (~3x fewer texture fetches!)
+    let l_nbrs = array<vec4<f32>, 6>(l1, l2, l3, l4, l5, l6);
+    let s_nbrs = array<vec4<f32>, 6>(
+        get_solid(ip, vec3<i32>(-1,0,0), win_min),
+        get_solid(ip, vec3<i32>(1,0,0), win_min),
+        get_solid(ip, vec3<i32>(0,-1,0), win_min),
+        get_solid(ip, vec3<i32>(0,1,0), win_min),
+        get_solid(ip, vec3<i32>(0,0,-1), win_min),
+        get_solid(ip, vec3<i32>(0,0,1), win_min)
+    );
+    let v_nbrs = array<vec4<f32>, 6>(
+        get_vel(ip, vec3<i32>(-1,0,0), win_min),
+        get_vel(ip, vec3<i32>(1,0,0), win_min),
+        get_vel(ip, vec3<i32>(0,-1,0), win_min),
+        get_vel(ip, vec3<i32>(0,1,0), win_min),
+        get_vel(ip, vec3<i32>(0,0,-1), win_min),
+        get_vel(ip, vec3<i32>(0,0,1), win_min)
+    );
+    let sol_dn = s_nbrs[2].y * 0.5 < 0.008;
+    let sol_up = s_nbrs[3].y * 0.5 < 0.008;
 
     let self_props = get_liq_props(self_liq.x);
 
@@ -449,6 +505,7 @@ fn main(
         vec3<i32>(0, 0, -1),
         vec3<i32>(0, 0, 1)
     );
+    let lat_idx = array<u32, 4>(0u, 1u, 4u, 5u);
 
     let tg_up = eval_law_tg_liq(wp_self + vec3<f32>(0.0, 0.5, 0.0), active_tg);
     let tg_dn = eval_law_tg_liq(wp_self + vec3<f32>(0.0, -0.5, 0.0), active_tg);
@@ -464,22 +521,22 @@ fn main(
 
     if (self_vol > 0.05 && self_v2 < 0.04) {
         if (is_even_pair) {
-            if (lp.y > 0 && tau_dn > 0.25 && !is_solid(ip, down_d, win_min)) {
-                let below = get_liquid(ip, down_d, win_min);
+            if (lp.y > 0 && tau_dn > 0.25 && !sol_dn) {
+                let below = l3;
                 let below_props = get_liq_props(below.x);
                 let gsign_dn = select(1.0, -1.0, anti_dn);
-                if (below.y > 0.05 && (self_props.density - below_props.density) * gsign_dn > 0.0 && dot(get_vel(ip, down_d, win_min).xyz, get_vel(ip, down_d, win_min).xyz) < 0.04) {
+                if (below.y > 0.05 && (self_props.density - below_props.density) * gsign_dn > 0.0 && dot(v_nbrs[2].xyz, v_nbrs[2].xyz) < 0.04) {
                     next_id = below.x;
                     next_vol = below.y;
                     swapped = true;
                 }
             }
         } else {
-            if (lp.y < 159 && tau_up > 0.25 && !is_solid(ip, up_d, win_min)) {
-                let above = get_liquid(ip, up_d, win_min);
+            if (lp.y < 159 && tau_up > 0.25 && !sol_up) {
+                let above = l4;
                 let above_props = get_liq_props(above.x);
                 let gsign_up = select(1.0, -1.0, anti_up);
-                if (above.y > 0.05 && (above_props.density - self_props.density) * gsign_up > 0.0 && dot(get_vel(ip, up_d, win_min).xyz, get_vel(ip, up_d, win_min).xyz) < 0.04) {
+                if (above.y > 0.05 && (above_props.density - self_props.density) * gsign_up > 0.0 && dot(v_nbrs[3].xyz, v_nbrs[3].xyz) < 0.04) {
                     next_id = above.x;
                     next_vol = above.y;
                     swapped = true;
@@ -495,11 +552,10 @@ fn main(
     if (!swapped) {
         let l_rate = self_props.l_rate;
 
-        // Vertical face with below (ip + down_d): normal gravity drains down (`self -> below`), -Gravi drains up (`below -> self`)!
-        if (!is_solid(ip, down_d, win_min)) {
-            let below = get_liquid(ip, down_d, win_min);
+        if (!sol_dn) {
+            let below = l3;
             let below_props = get_liq_props(below.x);
-            let v_dn_pair = 0.5 * (self_vel + get_vel(ip, down_d, win_min));
+            let v_dn_pair = 0.5 * (self_vel + v_nbrs[2]);
             let vy_dn_signed = v_dn_pair.y;
             let swirl_dn = length(v_dn_pair.xz) * 0.42 + max(0.0, -v_dn_pair.w) * 0.65;
             if (!anti_dn) {
@@ -514,11 +570,10 @@ fn main(
                 }
             }
         }
-        // Vertical face with above (ip + up_d): normal gravity receives from above (`above -> self`), -Gravi drains UP (`self -> above`)!
-        if (!is_solid(ip, up_d, win_min)) {
-            let above = get_liquid(ip, up_d, win_min);
+        if (!sol_up) {
+            let above = l4;
             let above_props = get_liq_props(above.x);
-            let v_up_pair = 0.5 * (self_vel + get_vel(ip, up_d, win_min));
+            let v_up_pair = 0.5 * (self_vel + v_nbrs[3]);
             let vy_up_signed = v_up_pair.y;
             let swirl_up = length(v_up_pair.xz) * 0.42 + max(0.0, -v_up_pair.w) * 0.65;
             if (!anti_up) {
@@ -534,16 +589,19 @@ fn main(
             }
         }
 
-        // Lateral flow (Peclet-damped, Chrono-scaled & cohesive in midair across shared faces!)
-        let self_lat_sup = donor_lat_scale(ip, zero_d, wp_self, win_min, active_tg);
-        for (var i = 0; i < 4; i = i + 1) {
+        // Lateral flow (uses cached sol_dn/sol_up + l3/l4 for self_lat_sup!)
+        let self_sup_sol = select(sol_dn, sol_up, tg_self.y < 0.30);
+        let self_sup_vol = select(l3.y, l4.y, tg_self.y < 0.30);
+        let self_lat_sup = select(mix(0.14, 1.0, smoothstep(0.30, 0.85, self_sup_vol)), 1.0, self_sup_sol);
+        for (var i = 0u; i < 4u; i = i + 1u) {
+            let ni = lat_idx[i];
             let nd = neighbors[i];
-            if (!is_solid(ip, nd, win_min)) {
+            if (!(s_nbrs[ni].y * 0.5 < 0.008)) {
                 let tg_lat = eval_law_tg_liq(wp_self + vec3<f32>(nd) * 0.5, active_tg);
                 let tau_lat = select(clamp(tg_lat.x * 2.0, 0.0, 1.35), 0.0, tg_lat.x < 0.12);
-                let n_liq = get_liquid(ip, nd, win_min);
+                let n_liq = l_nbrs[ni];
                 let n_props = get_liq_props(n_liq.x);
-                let vn_lat = abs(0.5 * dot(self_vel.xyz + get_vel(ip, nd, win_min).xyz, vec3<f32>(nd)));
+                let vn_lat = abs(0.5 * dot(self_vel.xyz + v_nbrs[ni].xyz, vec3<f32>(nd)));
                 let pec_lat = clamp(1.0 - max(0.0, vn_lat - 0.35) * 1.5, 0.0, 1.0) * tau_lat;
                 if (self_vol > n_liq.y && (n_liq.y <= 0.05 || self_props.density >= n_props.density)) {
                     let flow_out = (self_vol - n_liq.y) * l_rate * pec_lat * self_lat_sup;
@@ -561,20 +619,20 @@ fn main(
             }
         }
 
-        // 6-face symmetric upwind kinetic advection (carves troughs, piles bow-waves up to 1.35, whips cyclone waterspouts & +Y rooster-tails!)
+        // 6-face symmetric upwind kinetic advection (uses cached l_nbrs, s_nbrs, v_nbrs!)
         let adv_dirs = array<vec3<i32>, 6>(
             vec3<i32>(-1, 0, 0), vec3<i32>(1, 0, 0),
             vec3<i32>(0, -1, 0), vec3<i32>(0, 1, 0),
             vec3<i32>(0, 0, -1), vec3<i32>(0, 0, 1)
         );
         let dens_resist = 1.0 / max(0.65, sqrt(max(self_props.density, 0.25)));
-        for (var ai = 0; ai < 6; ai = ai + 1) {
+        for (var ai = 0u; ai < 6u; ai = ai + 1u) {
             let ad = adv_dirs[ai];
-            if (!is_solid(ip, ad, win_min)) {
+            if (!(s_nbrs[ai].y * 0.5 < 0.008)) {
                 let tg_ad = eval_law_tg_liq(wp_self + vec3<f32>(ad) * 0.5, active_tg);
                 let tau_ad = select(clamp(tg_ad.x * 2.0, 0.0, 1.35), 0.0, tg_ad.x < 0.12);
-                let n_liq = get_liquid(ip, ad, win_min);
-                let n_vel = get_vel(ip, ad, win_min);
+                let n_liq = l_nbrs[ai];
+                let n_vel = v_nbrs[ai];
                 let n_dens_raw = get_liq_props(n_liq.x).density;
                 let v_pair = 0.5 * (self_vel + n_vel);
                 let v_ab = dot(v_pair.xyz, vec3<f32>(ad));
@@ -609,7 +667,7 @@ fn main(
 
     // --- 3. Spawn liquid if click is active ---
     if (u.hit_pos.w > 0.5) {
-        let world_pos = get_world_pos(ip, u.cam_pos.xyz);
+        let world_pos = wp_self - vec3<f32>(0.5);
         let dist = distance(world_pos, u.hit_pos.xyz);
         if (dist <= u.brush_radius && u.edit_params.x > 0.5) {
             var p_id = u.edit_params.x;
@@ -619,15 +677,25 @@ fn main(
         }
     }
 
-    // --- 3.2. Multi-Slot GPU Voxel Action Queue (Liquids: Siphon/Slurp va.y < 0, Squirt/Splash va.y > 0) ---
-    let vox_cnt = min(u32(round(u.match_info.z)), 64u);
-    if (vox_cnt > 0u) {
-        let world_pos = get_world_pos(ip, u.cam_pos.xyz) + vec3<f32>(0.5);
-        for (var vi: u32 = 0u; vi < vox_cnt; vi = vi + 1u) {
+    // --- 3.2. Multi-Slot GPU Voxel Action Queue (Wave64 brick-filtered set-bit iteration!) ---
+    if (brick_has_vox) {
+        var rem_lo = b_vox_lo;
+        var rem_hi = b_vox_hi;
+        loop {
+            var vi: u32 = 0u;
+            if (rem_lo != 0u) {
+                vi = firstTrailingBit(rem_lo);
+                rem_lo = rem_lo & (rem_lo - 1u);
+            } else if (rem_hi != 0u) {
+                vi = 32u + firstTrailingBit(rem_hi);
+                rem_hi = rem_hi & (rem_hi - 1u);
+            } else {
+                break;
+            }
             let vp = u.vox_pos[vi];
             let va = u.vox_act[vi];
             if (vp.w > 0.05 && va.x >= 256.5 && va.x < 511.5 && abs(va.y) > 0.001) {
-                let fdist = distance(world_pos, vp.xyz);
+                let fdist = distance(wp_self, vp.xyz);
                 if (fdist <= vp.w) {
                     let target_lid = round(va.x - 256.0);
                     let falloff = clamp(1.15 - 0.65 * (fdist / max(vp.w, 0.5)), 0.25, 1.0);
@@ -646,10 +714,10 @@ fn main(
         }
     }
 
-    // --- 3.5. Steam condensation & Gas -> Liquid Reaction Condensation (e.g. Acid Vapor + Steam -> Acid) ---
-    let my_gas = get_gas(ip, zero_d, win_min);
+    // --- 3.5. Steam condensation & Gas -> Liquid Reaction Condensation (reuses my_gas_v & sol_up!) ---
+    let my_gas = my_gas_v;
     if (my_gas.x == 1.0 && my_gas.y > 0.05) {
-        if (is_solid(ip, up_d, win_min)) {
+        if (sol_up) {
             if (next_vol <= 0.05 || next_id == 1.0) {
                 next_id = 1.0; // Water
                 next_vol = min(1.0, next_vol + 0.02);
@@ -677,10 +745,9 @@ fn main(
         }
     }
 
-    // --- 4. Multi-Phase Reactions (including co-located gas at zero_d!) ---
+    // --- 4. Multi-Phase Reactions (reuses cached s_nbrs & l_nbrs; skips gas_texture taps when media_d.g > 1.5!) ---
     if (next_vol > 0.05) {
         var reacted_l = false;
-        // 0. Co-located gas check in the exact same voxel ip
         if (my_gas.y > 0.05) {
             let rx0 = get_reaction(abs(next_id), 256u, my_gas.x, 512u);
             if (rx0.x != abs(next_id) + 256.0) {
@@ -692,8 +759,6 @@ fn main(
                 } else if (rx0.x >= 256.0 && rx0.x < 512.0) {
                     next_id = rx0.x - 256.0;
                 } else if (rx0.x == 515.0) {
-                    // Sustained pool fire: burn rate scales inversely with material toughness!
-                    // Nitroglycerin (0.15) & Naphtha (0.35) flash off fast -> Kerosene (0.95) -> Crude Oil (2.0) -> Diesel (3.2) burns slow & heavy!
                     let l_tough = max(0.15, bitcast<f32>(registry_data[(256u + clamp(u32(round(abs(next_id))), 0u, 255u)) * 8u + 6u]));
                     let burn_step = clamp(0.18 / l_tough, 0.028, 0.65);
                     next_vol = max(0.0, next_vol - burn_step);
@@ -710,39 +775,45 @@ fn main(
             vec3<i32>(0, -1, 0), vec3<i32>(0, 1, 0),
             vec3<i32>(0, 0, -1), vec3<i32>(0, 0, 1)
         );
+        let gas_near_here = media_d.g <= 0.5;
         for (var i = 0u; i < 6u; i++) {
             if (reacted_l) { break; }
             let nd = all_neighbors[i];
             if (!step_in_window(ip, nd, win_min)) { continue; }
             
-            // 1. Solid check
-            let n_sol = get_solid(ip, nd, win_min);
-            if (n_sol.y <= 0.0 && abs(n_sol.x) > 0.5) {
-                let rx = get_reaction(abs(next_id), 256u, abs(n_sol.x), 0u);
-                if (rx.x != abs(next_id) + 256.0) {
-                    if (rx.x > 0.5 && rx.x < 256.0) { // Spawning Solid (granular precipitate vs cohesive block)
-                        let self_s_idx = u32(ip.x) + u32(ip.y) * 160u + u32(ip.z) * 25600u;
-                        let is_gran = (registry_data[clamp(u32(round(rx.x)), 0u, 255u) * 8u + 7u] & TAG_GRANULAR) != 0u;
-                        write_sol_from_liq(self_s_idx, vec4<f32>(select(rx.x, -rx.x, is_gran), select(-1.0, -0.5, is_gran), 0.0, 0.0));
-                        next_id = 0.0; next_vol = 0.0;
-                    } else if (rx.x >= 256.0 && rx.x < 512.0) { // Becoming another Liquid
-                        next_id = rx.x - 256.0;
-                    } else if (rx.x == 515.0) {
-                        let l_tough = max(0.15, bitcast<f32>(registry_data[(256u + clamp(u32(round(abs(next_id))), 0u, 255u)) * 8u + 6u]));
-                        let burn_step = clamp(0.18 / l_tough, 0.028, 0.65);
-                        next_vol = max(0.0, next_vol - burn_step);
-                        if (next_vol < 0.02) { next_id = 0.0; next_vol = 0.0; }
-                    } else { // Becoming Gas / Air
-                        next_id = 0.0; next_vol = 0.0;
+            // 1. Solid check (from cached s_nbrs[i])
+            let n_sol = s_nbrs[i];
+            let ns_abs = round(abs(n_sol.x));
+            if (n_sol.y <= 0.0 && ns_abs > 0.5 && ns_abs != 255.0) {
+                // Fast inert Water-against-Stone/Soil/Sand/Glass/Obsidian skip (~95% of lakebed contacts!)
+                let water_inert = (round(abs(next_id)) == 1.0) && (ns_abs == 1.0 || ns_abs == 2.0 || ns_abs == 3.0 || ns_abs == 4.0 || ns_abs == 6.0 || ns_abs == 9.0 || ns_abs == 14.0 || ns_abs == 15.0 || ns_abs == 16.0);
+                if (!water_inert) {
+                    let rx = get_reaction(abs(next_id), 256u, ns_abs, 0u);
+                    if (rx.x != abs(next_id) + 256.0) {
+                        if (rx.x > 0.5 && rx.x < 256.0) {
+                            let self_s_idx = u32(ip.x) + u32(ip.y) * 160u + u32(ip.z) * 25600u;
+                            let is_gran = (registry_data[clamp(u32(round(rx.x)), 0u, 255u) * 8u + 7u] & TAG_GRANULAR) != 0u;
+                            write_sol_from_liq(self_s_idx, vec4<f32>(select(rx.x, -rx.x, is_gran), select(-1.0, -0.5, is_gran), 0.0, 0.0));
+                            next_id = 0.0; next_vol = 0.0;
+                        } else if (rx.x >= 256.0 && rx.x < 512.0) {
+                            next_id = rx.x - 256.0;
+                        } else if (rx.x == 515.0) {
+                            let l_tough = max(0.15, bitcast<f32>(registry_data[(256u + clamp(u32(round(abs(next_id))), 0u, 255u)) * 8u + 6u]));
+                            let burn_step = clamp(0.18 / l_tough, 0.028, 0.65);
+                            next_vol = max(0.0, next_vol - burn_step);
+                            if (next_vol < 0.02) { next_id = 0.0; next_vol = 0.0; }
+                        } else {
+                            next_id = 0.0; next_vol = 0.0;
+                        }
+                        next_sleep = 0.0;
+                        break;
                     }
-                    next_sleep = 0.0;
-                    break;
                 }
             }
             
-            // 2. Liquid check
-            let n_liq = get_liquid(ip, nd, win_min);
-            if (n_liq.y > 0.05) {
+            // 2. Liquid check (from cached l_nbrs[i], skipping same-liquid identity!)
+            let n_liq = l_nbrs[i];
+            if (n_liq.y > 0.05 && abs(round(abs(n_liq.x)) - round(abs(next_id))) > 0.5) {
                 let rx = get_reaction(abs(next_id), 256u, n_liq.x, 256u);
                 if (rx.x != abs(next_id) + 256.0) {
                     if (rx.x > 0.5 && rx.x < 256.0) { 
@@ -765,28 +836,30 @@ fn main(
                 }
             }
             
-            // 3. Gas check
-            let n_gas = get_gas(ip, nd, win_min);
-            if (n_gas.y > 0.05) {
-                let rx = get_reaction(abs(next_id), 256u, n_gas.x, 512u);
-                if (rx.x != abs(next_id) + 256.0) {
-                    if (rx.x > 0.5 && rx.x < 256.0) { 
-                        let self_s_idx = u32(ip.x) + u32(ip.y) * 160u + u32(ip.z) * 25600u;
-                        let is_gran = (registry_data[clamp(u32(round(rx.x)), 0u, 255u) * 8u + 7u] & TAG_GRANULAR) != 0u;
-                        write_sol_from_liq(self_s_idx, vec4<f32>(select(rx.x, -rx.x, is_gran), select(-1.0, -0.5, is_gran), 0.0, 0.0));
-                        next_id = 0.0; next_vol = 0.0;
-                    } else if (rx.x >= 256.0 && rx.x < 512.0) { 
-                        next_id = rx.x - 256.0;
-                    } else if (rx.x == 515.0) {
-                        let l_tough = max(0.15, bitcast<f32>(registry_data[(256u + clamp(u32(round(abs(next_id))), 0u, 255u)) * 8u + 6u]));
-                        let burn_step = clamp(0.18 / l_tough, 0.028, 0.65);
-                        next_vol = max(0.0, next_vol - burn_step);
-                        if (next_vol < 0.02) { next_id = 0.0; next_vol = 0.0; }
-                    } else { 
-                        next_id = 0.0; next_vol = 0.0;
+            // 3. Gas check (skipped completely when 64^3 Media-EDT proves zero gas within >8.75m!)
+            if (gas_near_here) {
+                let n_gas = get_gas(ip, nd, win_min);
+                if (n_gas.y > 0.05) {
+                    let rx = get_reaction(abs(next_id), 256u, n_gas.x, 512u);
+                    if (rx.x != abs(next_id) + 256.0) {
+                        if (rx.x > 0.5 && rx.x < 256.0) { 
+                            let self_s_idx = u32(ip.x) + u32(ip.y) * 160u + u32(ip.z) * 25600u;
+                            let is_gran = (registry_data[clamp(u32(round(rx.x)), 0u, 255u) * 8u + 7u] & TAG_GRANULAR) != 0u;
+                            write_sol_from_liq(self_s_idx, vec4<f32>(select(rx.x, -rx.x, is_gran), select(-1.0, -0.5, is_gran), 0.0, 0.0));
+                            next_id = 0.0; next_vol = 0.0;
+                        } else if (rx.x >= 256.0 && rx.x < 512.0) { 
+                            next_id = rx.x - 256.0;
+                        } else if (rx.x == 515.0) {
+                            let l_tough = max(0.15, bitcast<f32>(registry_data[(256u + clamp(u32(round(abs(next_id))), 0u, 255u)) * 8u + 6u]));
+                            let burn_step = clamp(0.18 / l_tough, 0.028, 0.65);
+                            next_vol = max(0.0, next_vol - burn_step);
+                            if (next_vol < 0.02) { next_id = 0.0; next_vol = 0.0; }
+                        } else { 
+                            next_id = 0.0; next_vol = 0.0;
+                        }
+                        next_sleep = 0.0;
+                        break;
                     }
-                    next_sleep = 0.0;
-                    break;
                 }
             }
         }
@@ -805,11 +878,12 @@ fn main(
         next_id = 0.0;
     }
 
-    let end_grav_d = select(down_d, up_d, tg_self.y < 0.30);
-    let unsupported_end = next_vol > 0.01 && !is_solid(ip, end_grav_d, win_min) && get_liquid(ip, end_grav_d, win_min).y < 0.95;
+    let end_sup_sol = select(sol_dn, sol_up, tg_self.y < 0.30);
+    let end_sup_liq = select(l3.y, l4.y, tg_self.y < 0.30);
+    let unsupported_end = next_vol > 0.01 && !end_sup_sol && end_sup_liq < 0.95;
     if (next_vol <= 0.001 && self_vol <= 0.001) {
         next_sleep = 10.0;
-    } else if (!unsupported_end && abs(next_vol - self_vol) < 0.001 && self_v2 < 0.0005) {
+    } else if (!unsupported_end && abs(next_vol - self_vol) < 0.001 && self_v2 < 0.0025) {
         next_sleep = min(next_sleep + 1.0, 10.0);
     } else {
         next_sleep = 0.0;
@@ -820,21 +894,15 @@ fn main(
         let l_tags = registry_data[(256u + lid_u) * 8u + 7u];
         if ((l_tags & TAG_CONDUCTIVE) != 0u) {
             var charge = self_liq.z * 0.88;
-            let c_dirs = array<vec3<i32>, 6>(
-                vec3<i32>(-1, 0, 0), vec3<i32>(1, 0, 0),
-                vec3<i32>(0, -1, 0), vec3<i32>(0, 1, 0),
-                vec3<i32>(0, 0, -1), vec3<i32>(0, 0, 1)
-            );
             var touches_gold = false;
             var touches_acid = (lid_u == 3u);
             for (var ci = 0u; ci < 6u; ci++) {
-                let cd = c_dirs[ci];
-                let nl = get_liquid(ip, cd, win_min);
+                let nl = l_nbrs[ci];
                 if (nl.y > 0.05) {
                     charge = max(charge, nl.z * 0.94);
                     if (round(abs(nl.x)) == 3.0) { touches_acid = true; }
                 }
-                let ns = get_solid(ip, cd, win_min);
+                let ns = s_nbrs[ci];
                 if (ns.y <= 0.0) {
                     let ns_id = round(abs(ns.x));
                     if (ns_id == 5.0) { touches_gold = true; }

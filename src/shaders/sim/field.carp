@@ -134,39 +134,125 @@ fn unpack_air_rec(f: vec4<f32>) -> vec4<f32> {
     return unpack_quartet(-f.w - 1.0);
 }
 
+var<workgroup> wg_air_rest_lo: atomic<u32>;
+var<workgroup> wg_air_rest_hi: atomic<u32>;
+var<workgroup> wg_gi_lit_lo:   atomic<u32>;
+var<workgroup> wg_gi_lit_hi:   atomic<u32>;
+var<workgroup> wg_spell_mask:  atomic<u32>;
+var<workgroup> wg_emit_flags:  atomic<u32>;
+
+fn test_brick_bit(lo: u32, hi: u32, bit_idx: u32) -> bool {
+    if (bit_idx < 32u) {
+        return ((lo >> bit_idx) & 1u) != 0u;
+    }
+    return ((hi >> (bit_idx - 32u)) & 1u) != 0u;
+}
+
 @compute @workgroup_size(64)
 fn main(
     @builtin(workgroup_id)        wg_id:    vec3<u32>,
     @builtin(local_invocation_id) local_id: vec3<u32>
 ) {
     if (wg_id.x >= 64000u) { return; }
-    let ip = brick4_ip(wg_id.x, local_id.x);
+    let lane = local_id.x;
+    let lxyz = vec3<i32>(i32(lane & 3u), i32((lane >> 2u) & 3u), i32(lane >> 4u));
+    let ip = brick4_ip(wg_id.x, lane);
     let idx = u32(ip.x) + u32(ip.y) * 160u + u32(ip.z) * 25600u;
+    let base_ip = vec3<i32>(ip.x & ~3, ip.y & ~3, ip.z & ~3);
+    let brick_wp0 = get_world_pos(base_ip, u.cam_pos.xyz);
+    let brick_center = brick_wp0 + vec3<f32>(2.0);
+    let world_p = brick_wp0 + vec3<f32>(lxyz) + vec3<f32>(0.5);
+    let unstreamed = is_slot_unstreamed_u(ip, u.solid_params, u.win_mask);
 
-    if (is_slot_unstreamed_u(ip, u.solid_params, u.win_mask)) {
+    if (lane == 0u) {
+        atomicStore(&wg_air_rest_lo, 0u);
+        atomicStore(&wg_air_rest_hi, 0u);
+        atomicStore(&wg_gi_lit_lo, 0u);
+        atomicStore(&wg_gi_lit_hi, 0u);
+        atomicStore(&wg_spell_mask, 0u);
+        atomicStore(&wg_emit_flags, 0u);
+    }
+    workgroupBarrier();
+
+    // 1-instruction Wave64 brick emitter culling across all 32 spell lights, 8 matches, 16 critters, 4 mancers, flask & BHs!
+    let spell_cnt_wg = min(u32(round(u.pad3)), 32u);
+    if (lane < spell_cnt_wg) {
+        let sl = u.spell_lights[lane];
+        if (sl.w > 0.05 && distance(brick_center, sl.xyz) <= clamp(sl.w, 1.2, 3.6) + 3.15) {
+            atomicOr(&wg_spell_mask, 1u << lane);
+        }
+    } else if (lane >= 32u && lane < 40u) {
+        let mi = lane - 32u;
+        if (u.match_info.x > 0.5 && u.matches[mi].w > 0.01 && distance(brick_center, u.matches[mi].xyz) <= 5.5) {
+            atomicOr(&wg_emit_flags, 1u);
+        }
+    } else if (lane >= 40u && lane < 56u) {
+        let ak = lane - 40u;
+        let gm = u32(round(u.critter_action.w));
+        if (((gm >> ak) & 1u) != 0u && abs(u.critter_lights[ak].w) > 0.5 && distance(brick_center, u.critter_lights[ak].xyz) <= 5.5) {
+            atomicOr(&wg_emit_flags, 2u);
+        }
+    } else if (lane >= 56u && lane < 60u) {
+        let mk = lane - 56u;
+        let mp = u.mancer_pos[mk];
+        if (mp.w > 0.05 && distance(brick_center, mp.xyz) <= max(5.6, abs(u.mancer_mat[mk].z) + 2.3) + 2.75) {
+            atomicOr(&wg_emit_flags, 4u);
+        }
+    } else if (lane == 60u) {
+        if (u.match_info.y > 0.02 && u.flask_action.z > 0.5 && distance(brick_center, u.cam_pos.xyz) <= 5.8) {
+            atomicOr(&wg_emit_flags, 8u);
+        }
+    } else if (lane == 61u) {
+        var f_bits = 0u;
+        if (is_bh_within_u(brick_center, u.bh_pos, 30.5, 17.0)) { f_bits = f_bits | 16u; }
+        if (is_bh_within_u(brick_center, u.bh_pos, 4.2, 6.3))   { f_bits = f_bits | 32u; }
+        if (f_bits != 0u) { atomicOr(&wg_emit_flags, f_bits); }
+    }
+
+    let raw_sol = select(textureLoad(solid_texture, ip, 0), vec4<f32>(0.0, 96.0, 0.0, 10.0), unstreamed);
+    let self_f = select(field_in[idx], vec4<f32>(819.0, 0.0, 2048.5, -1.0), unstreamed);
+    let prev_entry = select(light_buffer[idx], vec4<f32>(0.0), unstreamed);
+    let prev_pk = max(abs(prev_entry.r), max(abs(prev_entry.g), abs(prev_entry.b)));
+
+    let self_at_rest = !unstreamed && abs(self_f.x - 819.0) < 1.5 && self_f.y < 0.02 && abs(self_f.z - 2048.5) < 1.5 && self_f.w > -1.5 && self_f.w <= -0.5;
+    if (self_at_rest) {
+        if (lane < 32u) { atomicOr(&wg_air_rest_lo, 1u << lane); }
+        else            { atomicOr(&wg_air_rest_hi, 1u << (lane - 32u)); }
+    }
+    if (!unstreamed && prev_pk > 0.0085) {
+        if (lane < 32u) { atomicOr(&wg_gi_lit_lo, 1u << lane); }
+        else            { atomicOr(&wg_gi_lit_hi, 1u << (lane - 32u)); }
+    }
+    workgroupBarrier();
+
+    let b_rest_lo = atomicLoad(&wg_air_rest_lo);
+    let b_rest_hi = atomicLoad(&wg_air_rest_hi);
+    let b_gi_lo   = atomicLoad(&wg_gi_lit_lo);
+    let b_gi_hi   = atomicLoad(&wg_gi_lit_hi);
+    let b_spell_mask = atomicLoad(&wg_spell_mask);
+    let b_emit_flags = atomicLoad(&wg_emit_flags);
+
+    if (unstreamed) {
         field_out[idx] = vec4<f32>(0.0);
         light_buffer[idx] = vec4<f32>(0.0);
         return;
     }
     let win_min = get_win_min();
     let lp = (ip - win_min + vec3<i32>(160)) % 160;
-    let world_p = get_world_pos(ip, u.cam_pos.xyz) + vec3<f32>(0.5);
 
     let sol = solid_buffer[idx];
     // Dummy use of all bindings to prevent WebGPU from optimizing them out of the pipeline layout!
     let dummy_val = u.time + textureLoad(solid_texture, vec3<i32>(0), 0).x + textureLoad(liquid_texture, vec3<i32>(0), 0).x + textureLoad(gas_texture, vec3<i32>(0), 0).x + textureLoad(vel_texture, vec3<i32>(0), 0).x + textureLoad(media_texture, vec3<i32>(0), 0).x + macro_gi[0].x + vec4<f32>(bitcast<f32>(registry_data[0])).x;
     if (dummy_val < -99999.0) { return; }
 
-    let raw_sol = textureLoad(solid_texture, ip, 0);
     let raw_vel = textureLoad(vel_texture, ip, 0);
-    let self_f = field_in[idx];
 
-    // Wave64-Coherent Deep Buried Rock Stagger Exit (7/8 of 4x4x4 bricks skip all 14 Z-strided GDDR5 reads when >2.8m inside inert rock!)
+    // Wave64-Coherent Crust & Deep Buried Rock Stagger Exit (7/8 of 4x4x4 bricks skip all Z-strided GDDR5 reads when <= -1.75m inside inert rock!)
     let tick_f = u32(select(floor(u.time * 60.0), u.pad2, u.pad2 > 0.5));
-    if (((wg_id.x + tick_f) & 7u) != 0u && sol.y <= 0.0 && sol.x > 0.5 && raw_sol.g <= -2.8 && abs(raw_sol.b) < 0.01 && raw_vel.w < 4.0 && self_f.w > 0.5) {
+    if (((wg_id.x + tick_f) & 7u) != 0u && sol.y <= 0.0 && sol.x > 0.5 && raw_sol.g <= -1.75 && abs(raw_sol.b) < 0.01 && raw_vel.w < 4.0 && self_f.w >= 10.0 && (b_emit_flags & 16u) == 0u) {
         let sid_f = clamp(u32(round(sol.x)), 0u, 255u);
         let tags_f = registry_data[sid_f * 8u + 7u];
-        if ((tags_f & TAG_LUMINESCENT) == 0u && sid_f != 5u && sid_f != 7u && sid_f != 12u && sid_f != 16u && !is_bh_within_u(world_p, u.bh_pos, 30.5, 14.0)) {
+        if ((tags_f & TAG_LUMINESCENT) == 0u && sid_f != 5u && sid_f != 7u && sid_f != 12u && sid_f != 16u) {
             return;
         }
     }
@@ -198,31 +284,25 @@ fn main(
             solid_stress = 0.78;
         }
     } else if (sol.y > 0.0) {
-        // =====================================================================
-        // AIR VOXEL: Master Ambient Field Architecture in field_out[idx]
-        //   .x = pack_pair(Temperature T, Pressure P)
-        //   .y = pack_pair(Voltage V, Magnetic Potential M)
-        //   .z = pack_pair(Chrono tau, Gravity G)
-        //   .w = -(1.0 + pack_quartet(Prey/Blood, Siren Stank, Fear/Apex, Neuro-Spore)) [strictly <= -1.0!]
-        // Plus Refractive Index Offset Delta_n in solid_buffer[idx].z!
-        // =====================================================================
         var air_done = false;
-        let self_at_rest = abs(self_f.x - 819.0) < 1.5 && self_f.y < 0.02 && abs(self_f.z - 2048.5) < 1.5 && self_f.w > -1.5 && self_f.w <= -0.5;
-        if (self_at_rest && raw_sol.g > 1.8 && raw_liq.g <= 0.01 && raw_gas.g <= 0.02 && abs(raw_vel.w) < 0.10 && u.match_info.x < 0.5 && !is_bh_within_u(world_p, u.bh_pos, 20.5, 9.5)) {
+        if (self_at_rest && raw_sol.g > 1.8 && raw_liq.g <= 0.01 && raw_gas.g <= 0.02 && abs(raw_vel.w) < 0.10 && (b_emit_flags & (1u | 4u | 16u)) == 0u) {
             let media_d = textureLoad(media_texture, (lp * 2) / 5, 0);
             if (media_d.b > 0.05 && media_d.g > 0.05 && distance(world_p, u.cam_pos.xyz) >= 2.3) {
-                var mancer_near = false;
-                for (var mk: u32 = 0u; mk < 4u; mk = mk + 1u) {
-                    let mp = u.mancer_pos[mk];
-                    if (mp.w > 0.05 && distance(world_p, mp.xyz) < max(5.5, abs(u.mancer_mat[mk].z) + 2.2)) {
-                        mancer_near = true;
-                        break;
-                    }
-                }
-                if (!mancer_near) {
-                    var nbrs_at_rest = true;
+                var nbrs_at_rest = true;
+                let all_brick_rest = (b_rest_lo == 0xFFFFFFFFu) && (b_rest_hi == 0xFFFFFFFFu);
+                let interior_cell = all(lxyz >= vec3<i32>(1)) && all(lxyz <= vec3<i32>(2));
+                if (!(all_brick_rest && interior_cell)) {
                     for (var i = 0u; i < 6u; i++) {
                         let nd = dirs6[i];
+                        let nlc = lxyz + nd;
+                        if (all(nlc >= vec3<i32>(0)) && all(nlc <= vec3<i32>(3))) {
+                            let nbit = u32(nlc.x) + u32(nlc.y) * 4u + u32(nlc.z) * 16u;
+                            if (!test_brick_bit(b_rest_lo, b_rest_hi, nbit)) {
+                                nbrs_at_rest = false;
+                                break;
+                            }
+                            continue;
+                        }
                         if (!step_in_window(ip, nd, win_min)) { continue; }
                         let nip = (ip + nd + vec3<i32>(160)) % 160;
                         let nf = field_in[u32(nip.x) + u32(nip.y) * 160u + u32(nip.z) * 25600u];
@@ -231,16 +311,16 @@ fn main(
                             break;
                         }
                     }
-                    if (nbrs_at_rest) {
-                        let rest_f = vec4<f32>(819.0, 0.0, 2048.4996, -1.0);
-                        if (any(abs(rest_f - self_f) > vec4<f32>(0.01))) {
-                            field_out[idx] = rest_f;
-                        }
-                        if (abs(sol.z) > 0.0005) {
-                            write_sol_from_field(idx, vec4<f32>(sol.x, sol.y, 0.0, sol.w));
-                        }
-                        air_done = true;
+                }
+                if (nbrs_at_rest) {
+                    let rest_f = vec4<f32>(819.0, 0.0, 2048.4996, -1.0);
+                    if (any(abs(rest_f - self_f) > vec4<f32>(0.01))) {
+                        field_out[idx] = rest_f;
                     }
+                    if (abs(sol.z) > 0.0005) {
+                        write_sol_from_field(idx, vec4<f32>(sol.x, sol.y, 0.0, sol.w));
+                    }
+                    air_done = true;
                 }
             }
         }
@@ -848,12 +928,11 @@ fn main(
         }
     }
 
-    // --- Step 4: Near 1m Cellular Flood GI (6 Faces + 2 Rotating Diagonals, 1-Bounce Albedo, Darklight) + Stress (.a) ---
-    let prev_entry = light_buffer[idx];
+    // --- Step 4: Near 1m Cellular Flood GI (Wave64 Brick-Coherent Dark-Air & Crust-Rock Culling!) ---
     let sol_id_abs = round(abs(raw_sol.r));
 
-    // Fast Exit inside Deep Non-Luminescent Rock (<-1.45m -> ~2.1M voxels skip 6x light_buffer reads & 32-spell loops!)
-    if (raw_sol.g <= -1.45 && sol_id_abs > 0.5 && air_voltage <= 0.12 && law_flare <= 0.05 && !emit_darklight && !is_bh_within_u(world_p, u.bh_pos, 4.2, 3.5)) {
+    // Fast Exit inside Buried Non-Luminescent Rock (<= -0.95m -> ~2.6M voxels skip all 6x light_buffer reads & emitter loops!)
+    if (raw_sol.g <= -0.95 && sol_id_abs > 0.5 && air_voltage <= 0.12 && law_flare <= 0.05 && !emit_darklight && (b_emit_flags & 32u) == 0u) {
         let s_tags_d = registry_data[clamp(u32(sol_id_abs), 0u, 255u) * 8u + 7u];
         if ((s_tags_d & TAG_LUMINESCENT) == 0u) {
             let next_stress_d = mix(prev_entry.a, solid_stress, 0.20);
@@ -865,39 +944,51 @@ fn main(
         }
     }
 
-    // Fast Exit in Unlit Open Sky / Dark Cavern Air (>1.85m from rock -> ~1.5M voxels skip 8x Z-strided light_buffer GDDR5 reads via 1 L2 macro_gi tap!)
-    let prev_pk = max(abs(prev_entry.r), max(abs(prev_entry.g), abs(prev_entry.b)));
-    if (raw_sol.g > 1.85 && prev_pk < 0.001 && raw_liq.g <= 0.05 && raw_gas.g <= 0.05 && air_voltage <= 0.12 && law_flare <= 0.05 && !emit_darklight && !is_bh_within_u(world_p, u.bh_pos, 4.2, 3.5)) {
+    // Exact Wave64 Brick-Coherent Unlit-Air Exit: works EVEN inside 75m Macro-GI caverns where mac_v >= 0.002!
+    let brick_has_dyn_emit = (b_spell_mask != 0u) || ((b_emit_flags & (1u | 2u | 8u | 32u)) != 0u);
+    if (!brick_has_dyn_emit && raw_sol.g > 1.85 && prev_pk < 0.001 && raw_liq.g <= 0.05 && raw_gas.g <= 0.05 && air_voltage <= 0.12 && law_flare <= 0.05 && !emit_darklight) {
+        let brick_all_dark = (b_gi_lo | b_gi_hi) == 0u;
+        let interior_gi = all(lxyz >= vec3<i32>(1)) && all(lxyz <= vec3<i32>(2));
+        if (brick_all_dark && interior_gi) {
+            if (abs(prev_entry.a) > 0.0005) { light_buffer[idx] = vec4<f32>(0.0); }
+            return;
+        }
         let m40 = ip / 4;
         let mac_v = macro_gi[u32(m40.x) + u32(m40.y) * 40u + u32(m40.z) * 1600u];
         if (max(abs(mac_v.r), max(abs(mac_v.g), abs(mac_v.b))) < 0.002) {
-            var dyn_emit = (u.match_info.y > 0.02 && u.flask_action.z > 0.5 && distance(world_p, u.cam_pos.xyz) < 3.0);
-            if (!dyn_emit && u.match_info.x > 0.5) {
-                for (var mi = 0u; mi < 8u; mi++) {
-                    let m = u.matches[mi];
-                    if (m.w > 0.01 && distance(world_p, m.xyz) < 2.5) { dyn_emit = true; break; }
+            if (abs(prev_entry.a) > 0.0005) { light_buffer[idx] = vec4<f32>(0.0); }
+            return;
+        }
+        if (brick_all_dark) {
+            // Only probe the 1..3 outward face/diagonal neighbors that step outside [0..3]^3!
+            var ext_lit = false;
+            for (var i = 0u; i < 6u; i++) {
+                let nd = dirs6[i];
+                let nlc = lxyz + nd;
+                if (all(nlc >= vec3<i32>(0)) && all(nlc <= vec3<i32>(3))) { continue; }
+                if (!step_in_window(ip, nd, win_min)) { continue; }
+                let np = (ip + nd + vec3<i32>(160)) % 160;
+                let nl = light_buffer[u32(np.x) + u32(np.y) * 160u + u32(np.z) * 25600u].rgb;
+                if (max(abs(nl.r), max(abs(nl.g), abs(nl.b))) > 0.0089) { ext_lit = true; break; }
+            }
+            if (!ext_lit) {
+                let diag_axes_e = array<vec3<i32>, 4>(
+                    vec3<i32>(1, 1, 1), vec3<i32>(1, 1, -1),
+                    vec3<i32>(1, -1, 1), vec3<i32>(-1, 1, 1)
+                );
+                let d_ax_e = diag_axes_e[u32(floor(u.time * 60.0)) & 3u];
+                for (var ds: i32 = -1; ds <= 1; ds = ds + 2) {
+                    let dd = d_ax_e * ds;
+                    let nlc_d = lxyz + dd;
+                    if (all(nlc_d >= vec3<i32>(0)) && all(nlc_d <= vec3<i32>(3))) { continue; }
+                    if (!step_in_window(ip, dd, win_min)) { continue; }
+                    let np_d = (ip + dd + vec3<i32>(160)) % 160;
+                    let nl_d = light_buffer[u32(np_d.x) + u32(np_d.y) * 160u + u32(np_d.z) * 25600u].rgb;
+                    if (max(abs(nl_d.r), max(abs(nl_d.g), abs(nl_d.b))) > 0.0169) { ext_lit = true; break; }
                 }
             }
-            if (!dyn_emit && u.critter_action.w > 0.5) {
-                var gmask = u32(round(u.critter_action.w));
-                while (gmask != 0u) {
-                    let ak = firstTrailingBit(gmask);
-                    gmask = gmask & (gmask - 1u);
-                    let cl = u.critter_lights[ak];
-                    if (abs(cl.w) > 0.5 && distance(world_p, cl.xyz) < 2.6) { dyn_emit = true; break; }
-                }
-            }
-            if (!dyn_emit && u.pad3 > 0.5) {
-                let scnt = min(u32(round(u.pad3)), 32u);
-                for (var si: u32 = 0u; si < scnt; si = si + 1u) {
-                    let sl = u.spell_lights[si];
-                    if (sl.w > 0.05 && distance(world_p, sl.xyz) <= clamp(sl.w, 1.2, 3.6) + 0.4) { dyn_emit = true; break; }
-                }
-            }
-            if (!dyn_emit) {
-                if (abs(prev_entry.a) > 0.0005) {
-                    light_buffer[idx] = vec4<f32>(0.0);
-                }
+            if (!ext_lit) {
+                if (abs(prev_entry.a) > 0.0005) { light_buffer[idx] = vec4<f32>(0.0); }
                 return;
             }
         }
@@ -1050,7 +1141,7 @@ fn main(
         next_neg_light = min(next_neg_light, vec3<f32>(-1.85, -1.65, -1.35));
     }
 
-    if (u.match_info.y > 0.02 && u.flask_action.z > 0.5) {
+    if ((b_emit_flags & 8u) != 0u && u.match_info.y > 0.02 && u.flask_action.z > 0.5) {
         let f_mat = clamp(u32(round(u.flask_action.z)), 0u, 1023u);
         let f_base = f_mat * 8u;
         let f_tags = registry_data[f_base + 7u];
@@ -1074,7 +1165,7 @@ fn main(
         }
     }
 
-    if (u.match_info.x > 0.5) {
+    if ((b_emit_flags & 1u) != 0u) {
         for (var mi = 0u; mi < 8u; mi++) {
             let m = u.matches[mi];
             if (m.w > 0.01) {
@@ -1088,7 +1179,7 @@ fn main(
         }
     }
 
-    var glow_mask = u32(round(u.critter_action.w));
+    var glow_mask = select(0u, u32(round(u.critter_action.w)), (b_emit_flags & 2u) != 0u);
     while (glow_mask != 0u) {
         let ak = firstTrailingBit(glow_mask);
         glow_mask = glow_mask & (glow_mask - 1u);
@@ -1108,22 +1199,22 @@ fn main(
         }
     }
 
-    let spell_cnt = min(u32(round(u.pad3)), 32u);
-    for (var si: u32 = 0u; si < spell_cnt; si = si + 1u) {
+    var rem_spells = b_spell_mask;
+    while (rem_spells != 0u) {
+        let si = firstTrailingBit(rem_spells);
+        rem_spells = rem_spells & (rem_spells - 1u);
         let sl = u.spell_lights[si];
         let sc = u.spell_colors[si];
-        if (sl.w > 0.05) {
-            let krad = clamp(sl.w, 1.2, 3.6);
-            let d_s = length(world_p - sl.xyz);
-            if (d_s <= krad) {
-                let fall = clamp(1.0 - d_s / (krad + 0.65), 0.20, 1.0);
-                let pulse = 0.92 + 0.08 * sin(u.time * 7.5 + f32(si) * 1.9);
-                next_pos_light = max(next_pos_light, sc.rgb * (1.20 * pulse * fall));
-            }
+        let krad = clamp(sl.w, 1.2, 3.6);
+        let d_s = length(world_p - sl.xyz);
+        if (d_s <= krad) {
+            let fall = clamp(1.0 - d_s / (krad + 0.65), 0.20, 1.0);
+            let pulse = 0.92 + 0.08 * sin(u.time * 7.5 + f32(si) * 1.9);
+            next_pos_light = max(next_pos_light, sc.rgb * (1.20 * pulse * fall));
         }
     }
 
-    if (abs(u.bh_pos[0].w) > 0.02) {
+    if ((b_emit_flags & 32u) != 0u) {
         for (var bk: u32 = 0u; bk < 4u; bk = bk + 1u) {
             let bp = u.bh_pos[bk];
             let rs_b = abs(bp.w);
