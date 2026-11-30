@@ -38,6 +38,11 @@
   win-cz Int
   slot-pending (Array Bool)
   slot-modified (Array Bool)
+  far-build-slot Int
+  far-build-fqx Int
+  far-build-fqy Int
+  far-build-fqz Int
+  far-build-oct Int
 ])(deftype ChunkCoord [x Int y Int z Int])
 
 (deftemplate world-l0-decode-scratch-ptr (Fn [] (Ptr Float))
@@ -82,40 +87,45 @@
         (when (not (ChunkArchive.load! archive qx qy qz p-data stamp))
           (Terrain.generate! noise-state strata qx qy qz p-data)))))
 
-  ;; Populates a 32^3 (`128m`) L1 far-clipmap chunk `(fqx, fqy, fqz)` across its 4x4x4 L0 octants,
+  ;; Time-sliced octant builder `[oct-start .. oct-end)` (`0..64`) for 32^3 (`128m`) L1 far-clipmap chunks,
   ;; reusing resident L0 chunks or `ChunkArchive` edits when present!
-  (defn populate-far! [far-chunk-ref l0-chunks noise-state strata archive fqx fqy fqz stamp]
+  (defn populate-far-slice! [far-chunk-ref l0-chunks noise-state strata archive fqx fqy fqz stamp oct-start oct-end]
     (let [far-ptr (Array.unsafe-raw (Chunk.voxel-data far-chunk-ref))
           scratch (world-l0-decode-scratch-ptr)
-          n-l0 (Array.length l0-chunks)]
-      (do
-        (Chunk.set-coord-x! far-chunk-ref fqx)
-        (Chunk.set-coord-y! far-chunk-ref fqy)
-        (Chunk.set-coord-z! far-chunk-ref fqz)
-        (for [sub-z 0 4]
-          (for [sub-y 0 4]
-            (for [sub-x 0 4]
-              (let [qx (+ (* fqx 4) sub-x)
-                    qy (+ (* fqy 4) sub-y)
-                    qz (+ (* fqz 4) sub-z)
-                    rmod-x (let [r (Int.mod qx 5)] (if (< r 0) (+ r 5) r))
-                    rmod-y (let [r (Int.mod qy 5)] (if (< r 0) (+ r 5) r))
-                    rmod-z (let [r (Int.mod qz 5)] (if (< r 0) (+ r 5) r))
-                    l0-slot (+ rmod-x (+ (* rmod-y 5) (* rmod-z 25)))
-                    used-resident? false]
-                (do
-                  (when (< l0-slot n-l0)
-                    (let [c0 (Array.unsafe-nth l0-chunks l0-slot)]
-                      (when (and (= @(Chunk.coord-x c0) qx)
-                                 (and (= @(Chunk.coord-y c0) qy)
-                                      (= @(Chunk.coord-z c0) qz)))
-                        (do
-                          (Terrain.downsample-l0-subblock! (Array.unsafe-raw (Chunk.voxel-data c0)) sub-x sub-y sub-z far-ptr)
-                          (set! used-resident? true)))))
-                  (when (not used-resident?)
-                    (if (ChunkArchive.load! archive qx qy qz scratch stamp)
-                      (Terrain.downsample-l0-subblock! scratch sub-x sub-y sub-z far-ptr)
-                      (Terrain.generate-far-subblock! noise-state strata qx qy qz sub-x sub-y sub-z far-ptr)))))))))))
+          n-l0 (Array.length l0-chunks)
+          hi (if (> oct-end 64) 64 oct-end)]
+      (for [oct oct-start hi]
+        (let [sub-x (Int.bit-and oct 3)
+              sub-y (Int.bit-and (Int.bit-shift-right oct 2) 3)
+              sub-z (Int.bit-and (Int.bit-shift-right oct 4) 3)
+              qx (+ (* fqx 4) sub-x)
+              qy (+ (* fqy 4) sub-y)
+              qz (+ (* fqz 4) sub-z)
+              rmod-x (let [r (Int.mod qx 5)] (if (< r 0) (+ r 5) r))
+              rmod-y (let [r (Int.mod qy 5)] (if (< r 0) (+ r 5) r))
+              rmod-z (let [r (Int.mod qz 5)] (if (< r 0) (+ r 5) r))
+              l0-slot (+ rmod-x (+ (* rmod-y 5) (* rmod-z 25)))
+              used-resident? false]
+          (do
+            (when (< l0-slot n-l0)
+              (let [c0 (Array.unsafe-nth l0-chunks l0-slot)]
+                (when (and (= @(Chunk.coord-x c0) qx)
+                           (and (= @(Chunk.coord-y c0) qy)
+                                (= @(Chunk.coord-z c0) qz)))
+                  (do
+                    (Terrain.downsample-l0-subblock! (Array.unsafe-raw (Chunk.voxel-data c0)) sub-x sub-y sub-z far-ptr)
+                    (set! used-resident? true)))))
+            (when (not used-resident?)
+              (if (ChunkArchive.load! archive qx qy qz scratch stamp)
+                (Terrain.downsample-l0-subblock! scratch sub-x sub-y sub-z far-ptr)
+                (Terrain.generate-far-subblock! noise-state strata qx qy qz sub-x sub-y sub-z far-ptr))))))))
+
+  (defn populate-far! [far-chunk-ref l0-chunks noise-state strata archive fqx fqy fqz stamp]
+    (do
+      (Chunk.set-coord-x! far-chunk-ref fqx)
+      (Chunk.set-coord-y! far-chunk-ref fqy)
+      (Chunk.set-coord-z! far-chunk-ref fqz)
+      (Chunk.populate-far-slice! far-chunk-ref l0-chunks noise-state strata archive fqx fqy fqz stamp 0 64)))
 
   (defn create-far [l0-chunks noise-state strata archive fqx fqy fqz stamp]
     (let [size (* 32 (* 32 (* 32 4)))
@@ -189,7 +199,8 @@
           (Array.replicate 768 &0.0)
           1 1 1
           (Array.replicate 125 &false)
-          (Array.replicate 125 &false)))))
+          (Array.replicate 125 &false)
+          -1 0 0 0 0))))
 
   ;; +/- 6.0m deadband past 32m chunk borders prevents jump/bob boundary thrashing (snaps on >48m warps)
   (defn step-hysteresis [prev-c pos-d]

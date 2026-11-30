@@ -124,11 +124,12 @@
 (deftemplate run-unified-scene-pass
   (Fn [(Ptr WGPUFrameState)
        (Ptr WGPURenderPipelineWrapper) WGPUBindGroup
+       WGPURenderPipeline WGPUBindGroup
        WGPURenderPipeline WGPUBindGroup Uint32
        WGPURenderPipeline WGPUBindGroup Uint32
-       WGPURenderPipeline WGPUBindGroup Uint32
+       WGPUBuffer
        (Ptr WGPUDepthTexture)] ())
-  "void $NAME(WGPUFrameState* frame, WGPURenderPipelineWrapper* voxel_pipe, WGPUBindGroup voxel_bg, WGPURenderPipeline flora_pipe, WGPUBindGroup flora_bg, uint32_t flora_count, WGPURenderPipeline bolt_pipe, WGPUBindGroup bolt_bg, uint32_t bolt_count, WGPURenderPipeline part_pipe, WGPUBindGroup part_bg, uint32_t part_count, WGPUDepthTexture* depth)"
+  "void $NAME(WGPUFrameState* frame, WGPURenderPipelineWrapper* voxel_pipe, WGPUBindGroup voxel_bg, WGPURenderPipeline flora_pipe, WGPUBindGroup flora_bg, WGPURenderPipeline bolt_pipe, WGPUBindGroup bolt_bg, uint32_t bolt_count, WGPURenderPipeline part_pipe, WGPUBindGroup part_bg, uint32_t part_awake, WGPUBuffer indirect_buf, WGPUDepthTexture* depth)"
   "$DECL {
       if (!frame || !voxel_pipe || !depth) return;
       WGPUTextureView target_view = frame->swapchain_view;
@@ -168,13 +169,13 @@
       }
       wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
 
-      /* 2. Opaque 3-Blade Botanical Flora Ribbons (tests & writes Depth24Plus) */
-      if (flora_pipe && flora_count > 0) {
+      /* 2. Opaque 3-Blade Botanical Flora Ribbons (GPU-compacted DrawIndirect @ byte 0) */
+      if (flora_pipe && indirect_buf) {
           wgpuRenderPassEncoderSetPipeline(pass, flora_pipe);
           if (flora_bg) {
               wgpuRenderPassEncoderSetBindGroup(pass, 0, flora_bg, 0, NULL);
           }
-          wgpuRenderPassEncoderDraw(pass, flora_count * 54, 1, 0, 0);
+          wgpuRenderPassEncoderDrawIndirect(pass, indirect_buf, 0);
       }
 
       /* 3. Depth-Tested Analytical 3D Bolt / Lance / Gyre Impostors */
@@ -186,13 +187,13 @@
           wgpuRenderPassEncoderDraw(pass, bolt_count * 6, 1, 0, 0);
       }
 
-      /* 4. Depth-Tested Premultiplied-Alpha Sparks, Smoke, Droplets & Debris */
-      if (part_pipe && part_count > 0) {
+      /* 4. Depth-Tested Premultiplied-Alpha Particles (GPU-compacted DrawIndirect @ byte 16) */
+      if (part_pipe && part_awake > 0 && indirect_buf) {
           wgpuRenderPassEncoderSetPipeline(pass, part_pipe);
           if (part_bg) {
               wgpuRenderPassEncoderSetBindGroup(pass, 0, part_bg, 0, NULL);
           }
-          wgpuRenderPassEncoderDraw(pass, part_count * 6, 1, 0, 0);
+          wgpuRenderPassEncoderDrawIndirect(pass, indirect_buf, 16);
       }
 
       wgpuRenderPassEncoderEnd(pass);
@@ -328,6 +329,7 @@
   edt-media-z-pipeline WGPUComputePipeline
   edt-media-z-bind-group WGPUBindGroup
   solid-edt-dirty Int
+  chunk-streamed-dirty Bool
   sim-tick Int
   macro-gi-buffer-a M-VertexBuffer
   macro-gi-buffer-b M-VertexBuffer
@@ -534,6 +536,7 @@
                            (builder-add-buffer b @&liquid-half-raw)
                            (builder-add-buffer b @&gas-half-raw)
                            (builder-add-buffer b @&light-half-raw)
+                           (builder-add-buffer b @&staging-raw)
                            (let [pcbg (builder-build-compute ctx pack-chunk-pipe b)]
                              (do
                                (builder-free b)
@@ -838,7 +841,7 @@
                                             media-tex media-half-buf edt-scratch-a edt-scratch-b
                                             edt-ss-pipe edt-ss-bg edt-sx-pipe edt-sx-bg edt-sy-pipe edt-sy-bg edt-sz-pipe edt-sz-bg
                                             edt-ms-pipe edt-ms-bg edt-mx-pipe edt-mx-bg edt-my-pipe edt-my-bg edt-mz-pipe edt-mz-bg
-                                            2 0
+                                            2 false 0
                                             macro-gi-a macro-gi-b macro-gi-pipe macro-gi-bg-ab macro-gi-bg-ba light-macro-pack-pipe))]
         (Result.Success ren))))
 
@@ -900,6 +903,23 @@
             (GPUBatcher.batch-dispatch batch-encoder @(Renderer.pack-chunk-pipeline ren) @(Renderer.pack-chunk-bind-group ren) 512)
             (GPUBatcher.end-batch ctx batch-encoder))))))
 
+  (defn clear-chunk-slots-batch! [eng ren coords-arr chunk-count]
+    (when (> chunk-count 0)
+      (let [ctx @(M-WGPUContext.p (Engine.ctx eng))
+            staging-buf @(M-VertexBuffer.p (Renderer.voxel-staging-buffer ren))
+            copy-ub @(M-UniformBuffer.p (Renderer.copy-uniform-buffer ren))
+            params-arr [(Float.from-int chunk-count) 0.0f 0.0f 2.0f]
+            wg-count (* chunk-count 512)]
+        (do
+          (Renderer.set-solid-edt-dirty! ren 2)
+          (WGPURender.update-vertex-buffer ctx staging-buf coords-arr)
+          (Engine.update-uniform-buffer eng copy-ub &params-arr)
+          (let [batch-encoder (GPUBatcher.begin-batch ctx)]
+            (do
+              (GPUBatcher.batch-dispatch batch-encoder @(Renderer.copy-pipeline ren) @(Renderer.copy-bind-group ren) wg-count)
+              (GPUBatcher.batch-dispatch batch-encoder @(Renderer.pack-chunk-pipeline ren) @(Renderer.pack-chunk-bind-group ren) wg-count)
+              (GPUBatcher.end-batch ctx batch-encoder)))))))
+
   (defn pack-solid-texture-only! [eng ren]
     (let [ctx @(M-WGPUContext.p (Engine.ctx eng))
           batch-encoder (GPUBatcher.begin-batch ctx)]
@@ -958,10 +978,39 @@
           next-tick (+ @(Renderer.sim-tick ren) 1)
           even-step? (= (Int.bit-and next-tick 1) 0)
           dirty-cnt @(Renderer.solid-edt-dirty ren)
+          was-streamed-dirty? @(Renderer.chunk-streamed-dirty ren)
           batch-encoder (GPUBatcher.begin-batch ctx)]
       (do
         (Renderer.set-sim-tick! ren next-tick)
         (gpu-readback-tick ctx)
+        ;; Flush streamed/evicted chunk f16 mirrors into 3D textures on the main sim encoder (0 extra submits!)
+        (when was-streamed-dirty?
+          (do
+            (GPUBatcher.batch-copy-texture batch-encoder
+                                           (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p (Renderer.voxel-half-buffer ren)))
+                                           0l
+                                           @(M-RenderTexture.p (Renderer.voxel-texture ren))
+                                           0 0 0
+                                           160 160 160)
+            (GPUBatcher.batch-copy-texture batch-encoder
+                                           (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p (Renderer.liquid-half-buffer ren)))
+                                           0l
+                                           @(M-RenderTexture.p (Renderer.liquid-texture ren))
+                                           0 0 0
+                                           160 160 160)
+            (GPUBatcher.batch-copy-texture batch-encoder
+                                           (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p (Renderer.gas-half-buffer ren)))
+                                           0l
+                                           @(M-RenderTexture.p (Renderer.gas-texture ren))
+                                           0 0 0
+                                           160 160 160)
+            (GPUBatcher.batch-copy-texture batch-encoder
+                                           (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p (Renderer.light-half-buffer ren)))
+                                           0l
+                                           @(M-RenderTexture.p (Renderer.light-texture ren))
+                                           0 0 0
+                                           160 160 160)
+            (Renderer.set-chunk-streamed-dirty! ren false)))
         (if even-step?
           (do
             ;; Even Frame: Inline-Packed Aero Velocity + Gas + Full-Rate 60Hz Solid CA + 64^3 Media EDT (0 standalone pack passes!)
@@ -1057,7 +1106,19 @@
                                              0l
                                              @(M-RenderTexture.p (Renderer.light-texture ren))
                                              0 0 0
-                                             160 160 160))))
+                                             160 160 160)
+              (when was-streamed-dirty?
+                (do
+                  (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-media-seed-pipeline ren) @(Renderer.edt-media-seed-bind-group ren) 4096)
+                  (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-media-x-pipeline ren)    @(Renderer.edt-media-x-bind-group ren)    512)
+                  (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-media-y-pipeline ren)    @(Renderer.edt-media-y-bind-group ren)    512)
+                  (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-media-z-pipeline ren)    @(Renderer.edt-media-z-bind-group ren)    512)
+                  (GPUBatcher.batch-copy-texture batch-encoder
+                                                 (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p (Renderer.media-half-buffer ren)))
+                                                 0l
+                                                 @(M-RenderTexture.p (Renderer.media-texture ren))
+                                                 0 0 0
+                                                 64 64 64))))))
         (if (gpu-readback-is-mapping)
           ()
           (do
@@ -1145,17 +1206,18 @@
                 line-count (LinePass.update! ctx (Renderer.line-pass ren) vp-data (Renderer.lines ren))
                 depth @(M-DepthTexture.p (Renderer.depth-texture ren))
                 bc @(ParticleSystem.bolt-count ps)
-                p-cnt (if (> @(ParticleSystem.active-frames ps) 0) PARTICLE-MAX 0)]
+                p-awake (if (> @(ParticleSystem.active-frames ps) 0) 1 0)]
             (do
               (ParticleSystem.prepare-render-uniforms! ctx ps cam)
-              ;; 1. Single Unified Render Pass: Voxel Raymarch + Opaque Flora + Bolts + Particles (DepthStoreOp_Discard!)
+              ;; 1. Single Unified Render Pass: Voxel Raymarch + DrawIndirect Flora + Bolts + DrawIndirect Particles!
               (Diagnostics.with-zone diag "WGPU Unified Scene Pass"
                 (run-unified-scene-pass
                   frame
                   @(M-RenderPipeline.p (Renderer.pipeline ren)) @(Renderer.bind-group ren)
-                  @(ParticleSystem.flora-render-pipeline ps) @(ParticleSystem.flora-render-bg ps) (Uint32.from-long (Long.from-int FLORA-MAX))
+                  @(ParticleSystem.flora-render-pipeline ps) @(ParticleSystem.flora-render-bg ps)
                   @(ParticleSystem.bolt-pipeline ps) @(ParticleSystem.bolt-bg ps) (Uint32.from-long (Long.from-int bc))
-                  @(ParticleSystem.render-pipeline ps) @(ParticleSystem.render-bg ps) (Uint32.from-long (Long.from-int p-cnt))
+                  @(ParticleSystem.render-pipeline ps) @(ParticleSystem.render-bg ps) (Uint32.from-long (Long.from-int p-awake))
+                  @(ParticleSystem.indirect-buf ps)
                   depth))
 
               ;; 2. Debug Wireframe Line Overlay (only opens a pass when `line-count > 0`)

@@ -8,6 +8,7 @@
       (if (< r 0) (+ r m) r)))
 
   ;; Streams 128m (`32^3` x `4m` texel) L1 toroidal clipmap slabs around `cam-pos` (`640m` total span!)
+  ;; Time-slices runtime generation into 4 octants/frame (~4 ms max instead of 102 ms synchronous spikes!).
   (defn stream-far-chunks-limit! [world eng ren cam-pos max-far-loads]
     (let [fcx (Double.to-int (Double.floor (/ @(Vector3.x cam-pos) 128.0)))
           fcy (Double.to-int (Double.floor (/ @(Vector3.y cam-pos) 128.0)))
@@ -16,28 +17,97 @@
           fchunks (World.far-chunks world)
           noise (World.noise-state world)
           strata (World.strata world)
-          archive (World.archive world)
-          far-loaded 0]
-      (for [ly 0 5]
-        (for [lz 0 5]
-          (for [lx 0 5]
-            (when (< far-loaded max-far-loads)
-              (let [fqx (- (+ fcx lx) 2)
-                    fqy (- (+ fcy ly) 2)
-                    fqz (- (+ fcz lz) 2)
-                    ftx (EngineState.positive-mod fqx 5)
-                    fty (EngineState.positive-mod fqy 5)
-                    ftz (EngineState.positive-mod fqz 5)
-                    slot-idx (+ ftx (+ (* fty 5) (* ftz 25)))
-                    fc (Array.unsafe-nth fchunks slot-idx)]
-                (when (or (/= @(Chunk.coord-x fc) fqx)
-                          (or (/= @(Chunk.coord-y fc) fqy)
-                              (/= @(Chunk.coord-z fc) fqz)))
-                  (let [stamp (World.next-archive-stamp! world)]
+          archive (World.archive world)]
+      (if (> max-far-loads 10)
+        (let [far-loaded 0]
+          (for [ly 0 5]
+            (for [lz 0 5]
+              (for [lx 0 5]
+                (when (< far-loaded max-far-loads)
+                  (let [fqx (- (+ fcx lx) 2)
+                        fqy (- (+ fcy ly) 2)
+                        fqz (- (+ fcz lz) 2)
+                        ftx (EngineState.positive-mod fqx 5)
+                        fty (EngineState.positive-mod fqy 5)
+                        ftz (EngineState.positive-mod fqz 5)
+                        slot-idx (+ ftx (+ (* fty 5) (* ftz 25)))
+                        fc (Array.unsafe-nth fchunks slot-idx)]
+                    (when (or (/= @(Chunk.coord-x fc) fqx)
+                              (or (/= @(Chunk.coord-y fc) fqy)
+                                  (/= @(Chunk.coord-z fc) fqz)))
+                      (let [stamp (World.next-archive-stamp! world)]
+                        (do
+                          (Chunk.populate-far! fc l0-chunks noise strata archive fqx fqy fqz stamp)
+                          (Renderer.update-far-chunk-texture eng ren fqx fqy fqz (Chunk.voxel-data fc))
+                          (set! far-loaded (inc far-loaded)))))))))))
+        (let [cur-slot @(World.far-build-slot world)
+              target-slot -1
+              target-fqx 0
+              target-fqy 0
+              target-fqz 0]
+          (do
+            ;; Validate active incremental build slot against current L1 window
+            (when (and (>= cur-slot 0) (< cur-slot 125))
+              (let [bfqx @(World.far-build-fqx world)
+                    bfqy @(World.far-build-fqy world)
+                    bfqz @(World.far-build-fqz world)]
+                (if (and (>= bfqx (- fcx 2)) (and (<= bfqx (+ fcx 2))
+                    (and (>= bfqy (- fcy 2)) (and (<= bfqy (+ fcy 2))
+                    (and (>= bfqz (- fcz 2)) (<= bfqz (+ fcz 2)))))))
+                  (do
+                    (set! target-slot cur-slot)
+                    (set! target-fqx bfqx)
+                    (set! target-fqy bfqy)
+                    (set! target-fqz bfqz))
+                  (do
+                    (World.set-far-build-slot! world -1)
+                    (World.set-far-build-oct! world 0)))))
+
+            ;; Pick next stale L1 slot when idle
+            (when (< target-slot 0)
+              (for [ly 0 5]
+                (for [lz 0 5]
+                  (for [lx 0 5]
+                    (when (< target-slot 0)
+                      (let [fqx (- (+ fcx lx) 2)
+                            fqy (- (+ fcy ly) 2)
+                            fqz (- (+ fcz lz) 2)
+                            ftx (EngineState.positive-mod fqx 5)
+                            fty (EngineState.positive-mod fqy 5)
+                            ftz (EngineState.positive-mod fqz 5)
+                            slot-idx (+ ftx (+ (* fty 5) (* ftz 25)))
+                            fc (Array.unsafe-nth fchunks slot-idx)]
+                        (when (or (/= @(Chunk.coord-x fc) fqx)
+                                  (or (/= @(Chunk.coord-y fc) fqy)
+                                      (/= @(Chunk.coord-z fc) fqz)))
+                          (do
+                            (set! target-slot slot-idx)
+                            (set! target-fqx fqx)
+                            (set! target-fqy fqy)
+                            (set! target-fqz fqz)
+                            (World.set-far-build-slot! world slot-idx)
+                            (World.set-far-build-fqx! world fqx)
+                            (World.set-far-build-fqy! world fqy)
+                            (World.set-far-build-fqz! world fqz)
+                            (World.set-far-build-oct! world 0)))))))))
+
+            ;; Process at most 4 octants (~3.5 ms) this frame!
+            (when (>= target-slot 0)
+              (let [fc (Array.unsafe-nth fchunks target-slot)
+                    oct0 @(World.far-build-oct world)
+                    oct1 (if (> (+ oct0 4) 64) 64 (+ oct0 4))
+                    stamp (World.next-archive-stamp! world)]
+                (do
+                  (Chunk.populate-far-slice! fc l0-chunks noise strata archive target-fqx target-fqy target-fqz stamp oct0 oct1)
+                  (if (>= oct1 64)
                     (do
-                      (Chunk.populate-far! fc l0-chunks noise strata archive fqx fqy fqz stamp)
-                      (Renderer.update-far-chunk-texture eng ren fqx fqy fqz (Chunk.voxel-data fc))
-                      (set! far-loaded (inc far-loaded))))))))))))
+                      (Chunk.set-coord-x! fc target-fqx)
+                      (Chunk.set-coord-y! fc target-fqy)
+                      (Chunk.set-coord-z! fc target-fqz)
+                      (Renderer.update-far-chunk-texture eng ren target-fqx target-fqy target-fqz (Chunk.voxel-data fc))
+                      (World.set-far-build-slot! world -1)
+                      (World.set-far-build-oct! world 0))
+                    (World.set-far-build-oct! world oct1))))))))))
 
   (defn stream-chunks-limit! [world eng ren cam-pos max-loads]
     (let [snap? (> max-loads 10)
@@ -58,6 +128,7 @@
           strata (World.strata world)
           archive (World.archive world)
           far-dirty (Array.replicate 125 &false)
+          clear-coords (the (Array Float) [])
           any-far-dirty false
           evicted-count 0
           loaded-count 0
@@ -67,9 +138,7 @@
         (World.set-win-cy! world cy)
         (World.set-win-cz! world cz)
 
-        ;; Pass A (Frame-0 Evict & Instant GPU Slab Clear):
-        ;; Only RLE-archive & downsample chunks that were actually modified (`slot-modified == true`),
-        ;; eliminating 819k-voxel RLE compression & 13.1MB far-texture stalls on untouched procedural slabs!
+        ;; Pass A (Frame-0 Evict & Single-Submit Batched GPU Slab Clear):
         (for [ly 0 5]
           (for [lz 0 5]
             (for [lx 0 5]
@@ -105,9 +174,15 @@
                       (Chunk.set-coord-z! current-chunk -999999)
                       (Array.aset! modified slot-idx false)
                       (Array.aset! pending slot-idx true)
-                      (Renderer.clear-chunk-slot! eng ren tx ty tz)
+                      (Array.push-back! &clear-coords (Float.from-int (* tx 32)))
+                      (Array.push-back! &clear-coords (Float.from-int (* ty 32)))
+                      (Array.push-back! &clear-coords (Float.from-int (* tz 32)))
+                      (Array.push-back! &clear-coords 0.0f)
                       (set! evicted-count (inc evicted-count))
                       (set! any-gpu-change true))))))))
+
+        (when (> evicted-count 0)
+          (Renderer.clear-chunk-slots-batch! eng ren &clear-coords evicted-count))
 
         (when any-far-dirty
           (for [fs 0 125]
@@ -115,8 +190,8 @@
               (let [fc (Array.unsafe-nth fchunks fs)]
                 (Renderer.update-far-chunk-texture eng ren @(Chunk.coord-x fc) @(Chunk.coord-y fc) @(Chunk.coord-z fc) (Chunk.voxel-data fc))))))
 
-        ;; Pass B: Stream bottom-to-top (`ly = 0 -> 4`), pacing Frame-0 slab evictions to 1 load so frame time stays flat!
-        (let [budget (if snap? max-loads (if (> evicted-count 0) 1 max-loads))
+        ;; Pass B: Stream bottom-to-top (`ly = 0 -> 4`), pacing Frame-0 slab evictions cleanly!
+        (let [budget (if snap? max-loads (if (> evicted-count 0) 0 max-loads))
               far-budget (if snap? 125 (if (> evicted-count 0) 0 1))]
           (do
             (for [ly 0 5]
@@ -149,7 +224,9 @@
                             (set! loaded-count (inc loaded-count))
                             (set! any-gpu-change true)))))))))
             (when any-gpu-change
-              (Renderer.pack-buffers-to-textures! eng ren))
+              (if snap?
+                (Renderer.pack-buffers-to-textures! eng ren)
+                (Renderer.set-chunk-streamed-dirty! ren true)))
             (when (and (> far-budget 0) (or snap? (and (= evicted-count 0) (= loaded-count 0))))
               (EngineState.stream-far-chunks-limit! world eng ren cam-pos far-budget)))))))
 

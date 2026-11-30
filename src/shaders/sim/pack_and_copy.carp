@@ -18,19 +18,37 @@
 @group(0) @binding(5) var<storage, read_write> liquid_half_out:   array<vec2<u32>>;
 @group(0) @binding(6) var<storage, read_write> gas_half_out:      array<vec2<u32>>;
 @group(0) @binding(7) var<storage, read_write> light_half_out:    array<vec2<u32>>;
+@group(0) @binding(8) var<storage, read>       staging_buffer:    array<vec4<f32>>;
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let idx = global_id.x;
-    if (idx >= 32768u) { return; }
+    let raw_idx = global_id.x;
+    let is_batch_clear = p._pad > 1.5;
+    let chunk_cnt = select(1u, max(1u, u32(round(p.offset_x))), is_batch_clear);
+    if (raw_idx >= chunk_cnt * 32768u) { return; }
 
+    let chunk_k = raw_idx / 32768u;
+    let idx = raw_idx % 32768u;
     let lx = idx % 32u;
     let ly = (idx / 32u) % 32u;
     let lz = idx / 1024u;
-    let gx = (u32(p.offset_x) + lx) % 160u;
-    let gy = (u32(p.offset_y) + ly) % 160u;
-    let gz = (u32(p.offset_z) + lz) % 160u;
+
+    let c_off = select(vec3<f32>(p.offset_x, p.offset_y, p.offset_z), staging_buffer[chunk_k].xyz, is_batch_clear);
+    let gx = (u32(c_off.x) + lx) % 160u;
+    let gy = (u32(c_off.y) + ly) % 160u;
+    let gz = (u32(c_off.z) + lz) % 160u;
     let g_idx = gx + gy * 160u + gz * 25600u;
+
+    // Fast Zero-Read Batch Slab Clear: write known f16 rest constants directly!
+    if (is_batch_clear) {
+        let air_h = vec2<u32>(pack2x16float(vec2<f32>(0.0, 96.0)), pack2x16float(vec2<f32>(0.0, 10.0)));
+        let slp_h = vec2<u32>(pack2x16float(vec2<f32>(0.0, 0.0)),  pack2x16float(vec2<f32>(0.0, 10.0)));
+        voxel_half_out[g_idx] = air_h;
+        liquid_half_out[g_idx] = slp_h;
+        gas_half_out[g_idx] = slp_h;
+        light_half_out[g_idx] = vec2<u32>(0u, 0u);
+        return;
+    }
 
     let v = voxel_gpu_buffer[g_idx];
     voxel_half_out[g_idx] = vec2<u32>(pack2x16float(v.xy), pack2x16float(v.zw));
@@ -41,7 +59,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let g = gas_gpu_buffer[g_idx];
     gas_half_out[g_idx] = vec2<u32>(pack2x16float(g.xy), pack2x16float(g.zw));
 
-    if (p._pad < 0.5 || p._pad > 1.5) {
+    if (p._pad < 0.5) {
         light_half_out[g_idx] = vec2<u32>(0u, 0u);
     }
 }
@@ -67,12 +85,36 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let idx = global_id.x;
-    if (idx >= 32768u) { return; }
+    let raw_idx = global_id.x;
+    let is_batch_clear = p._pad > 1.5;
+    let chunk_cnt = select(1u, max(1u, u32(round(p.offset_x))), is_batch_clear);
+    if (raw_idx >= chunk_cnt * 32768u) { return; }
 
+    let chunk_k = raw_idx / 32768u;
+    let idx = raw_idx % 32768u;
     let lx = idx % 32u;
     let ly = (idx / 32u) % 32u;
     let lz = idx / 1024u;
+
+    // Mode 2.0 (`p._pad > 1.5`): Batched Frame-0 GPU Slab Clear across `chunk_cnt` newly shifted toroidal slots!
+    let sleep_zero = vec4<f32>(0.0, 0.0, 0.0, 10.0);
+    let air_rest_f = vec4<f32>(819.0, 0.0, 2047.9996, -1.0);
+    if (is_batch_clear) {
+        let c_off = staging_buffer[chunk_k].xyz;
+        let gx = (u32(c_off.x) + lx) % 160u;
+        let gy = (u32(c_off.y) + ly) % 160u;
+        let gz = (u32(c_off.z) + lz) % 160u;
+        let g_idx = gx + gy * 160u + gz * 25600u;
+        let air_vox = vec4<f32>(0.0, 96.0, 0.0, 10.0);
+        voxel_gpu_buffer_read[g_idx] = air_vox;
+        voxel_gpu_buffer_write[g_idx] = air_vox;
+        field_gpu_buffer_read[g_idx] = air_rest_f;
+        field_gpu_buffer_write[g_idx] = air_rest_f;
+        liquid_gpu_buffer[g_idx] = sleep_zero;
+        gas_gpu_buffer[g_idx] = sleep_zero;
+        light_gpu_buffer[g_idx] = vec4<f32>(0.0);
+        return;
+    }
 
     let cpu_val = staging_buffer[idx];
     let seed_fluid = cpu_val.z;
@@ -85,21 +127,6 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let gy = oy + ly;
     let gz = oz + lz;
     let g_idx = gx + gy * 160u + gz * 25600u;
-
-    // Mode 2.0 (`p._pad > 1.5`): Instant Frame-0 GPU Slab Clear on newly shifted toroidal slot!
-    let sleep_zero = vec4<f32>(0.0, 0.0, 0.0, 10.0);
-    let air_rest_f = vec4<f32>(819.0, 0.0, 2047.9996, -1.0);
-    if (p._pad > 1.5) {
-        let air_vox = vec4<f32>(0.0, 96.0, 0.0, 10.0);
-        voxel_gpu_buffer_read[g_idx] = air_vox;
-        voxel_gpu_buffer_write[g_idx] = air_vox;
-        field_gpu_buffer_read[g_idx] = air_rest_f;
-        field_gpu_buffer_write[g_idx] = air_rest_f;
-        liquid_gpu_buffer[g_idx] = sleep_zero;
-        gas_gpu_buffer[g_idx] = sleep_zero;
-        light_gpu_buffer[g_idx] = vec4<f32>(0.0);
-        return;
-    }
     
     // Surgical Solid Patch Mode (`p._pad > 0.5`):
     //   cpu_val.x < -8000.0 -> NO-OP (leave GPU solid, sand, stress, fluids & light 100% untouched!)

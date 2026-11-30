@@ -35,6 +35,37 @@
   "WGPUBuffer $NAME(WGPUUniformBufferWrapper* w)"
   "$DECL { return w->buffer; }")
 
+(deftemplate particle-create-zeroed-storage-buf (Fn [(Ptr WGPUContext) Int] (Ptr WGPUVertexBufferWrapper))
+  "WGPUVertexBufferWrapper* $NAME(WGPUContext* ctx, int byte_size)"
+  "$DECL {
+      return wgpu_create_storage_vertex_buffer(ctx, NULL, (uint64_t)byte_size);
+  }")
+
+(deftemplate particle-create-indirect-buffer (Fn [(Ptr WGPUContext)] WGPUBuffer)
+  "WGPUBuffer $NAME(WGPUContext* ctx)"
+  "$DECL {
+      if (!ctx || !ctx->device) return NULL;
+      WGPUBufferDescriptor desc = {
+          .usage = WGPUBufferUsage_Indirect | WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst,
+          .size = 32,
+          .mappedAtCreation = false,
+      };
+      WGPUBuffer buf = wgpuDeviceCreateBuffer(ctx->device, &desc);
+      if (buf && ctx->queue) {
+          static const uint32_t init_args[8] = { 54u, 0u, 0u, 0u, 6u, 0u, 0u, 0u };
+          wgpuQueueWriteBuffer(ctx->queue, buf, 0, init_args, sizeof(init_args));
+      }
+      return buf;
+  }")
+
+(deftemplate particle-reset-indirect-buffer! (Fn [(Ptr WGPUContext) WGPUBuffer] ())
+  "void $NAME(WGPUContext* ctx, WGPUBuffer buf)"
+  "$DECL {
+      if (!ctx || !ctx->queue || !buf) return;
+      static const uint32_t init_args[8] = { 54u, 0u, 0u, 0u, 6u, 0u, 0u, 0u };
+      wgpuQueueWriteBuffer(ctx->queue, buf, 0, init_args, sizeof(init_args));
+  }")
+
 ;; Create billboard render pipeline (no vertex buffers, triangle-list, premultiplied alpha blend)
 (deftemplate particle-create-billboard-pipeline (Fn [(Ptr WGPUContext) (Ptr CChar) (Ptr CChar)] WGPURenderPipeline)
   "WGPURenderPipeline $NAME(WGPUContext* ctx, const char* src, const char* fmt_str)"
@@ -115,50 +146,6 @@
       return pipeline;
   }")
 
-;; Execute billboard render pass
-(deftemplate particle-run-billboard-pass (Fn [(Ptr WGPUFrameState) WGPURenderPipeline WGPUBindGroup (Ptr WGPUDepthTexture) Uint32] ())
-  "void $NAME(WGPUFrameState* frame, WGPURenderPipeline pipeline, WGPUBindGroup bind_group, WGPUDepthTexture* depth, uint32_t particle_count)"
-  "$DECL {
-      if (!frame || !pipeline || !depth) return;
-      WGPUTextureView target_view = frame->swapchain_view;
-
-      WGPURenderPassColorAttachment color_att = {
-          .view = target_view,
-          .loadOp = WGPULoadOp_Load,
-          .storeOp = WGPUStoreOp_Store,
-          .clearValue = { .r = 0.0, .g = 0.0, .b = 0.0, .a = 1.0 },
-          .depthSlice = WGPU_DEPTH_SLICE_UNDEFINED,
-      };
-
-      WGPURenderPassDepthStencilAttachment depth_att = {
-          .view = depth->view,
-          .depthLoadOp = WGPULoadOp_Load,
-          .depthStoreOp = WGPUStoreOp_Store,
-          .depthClearValue = 1.0f,
-          .stencilLoadOp = WGPULoadOp_Undefined,
-          .stencilStoreOp = WGPUStoreOp_Undefined,
-          .depthReadOnly = false,
-          .stencilReadOnly = false,
-      };
-
-      WGPURenderPassDescriptor pass_desc = {
-          .colorAttachmentCount = 1,
-          .colorAttachments = &color_att,
-          .depthStencilAttachment = &depth_att,
-      };
-
-      WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(frame->encoder, &pass_desc);
-      if (!pass) return;
-
-      wgpuRenderPassEncoderSetPipeline(pass, pipeline);
-      if (bind_group) {
-          wgpuRenderPassEncoderSetBindGroup(pass, 0, bind_group, 0, NULL);
-      }
-      wgpuRenderPassEncoderDraw(pass, particle_count * 6, 1, 0, 0);
-      wgpuRenderPassEncoderEnd(pass);
-      wgpuRenderPassEncoderRelease(pass);
-  }")
-
 ;; Create opaque depth-writing render pipeline for 4-segment curved botanical ribbons
 (deftemplate particle-create-flora-pipeline (Fn [(Ptr WGPUContext) (Ptr CChar) (Ptr CChar)] WGPURenderPipeline)
   "WGPURenderPipeline $NAME(WGPUContext* ctx, const char* src, const char* fmt_str)"
@@ -226,50 +213,6 @@
       return pipeline;
   }")
 
-;; Execute 4-segment (24-vertex) curved botanical ribbon pass (writes Depth24Plus before transparent passes!)
-(deftemplate particle-run-flora-pass (Fn [(Ptr WGPUFrameState) WGPURenderPipeline WGPUBindGroup (Ptr WGPUDepthTexture) Uint32] ())
-  "void $NAME(WGPUFrameState* frame, WGPURenderPipeline pipeline, WGPUBindGroup bind_group, WGPUDepthTexture* depth, uint32_t flora_count)"
-  "$DECL {
-      if (!frame || !pipeline || !depth) return;
-      WGPUTextureView target_view = frame->swapchain_view;
-
-      WGPURenderPassColorAttachment color_att = {
-          .view = target_view,
-          .loadOp = WGPULoadOp_Load,
-          .storeOp = WGPUStoreOp_Store,
-          .clearValue = { .r = 0.0, .g = 0.0, .b = 0.0, .a = 1.0 },
-          .depthSlice = WGPU_DEPTH_SLICE_UNDEFINED,
-      };
-
-      WGPURenderPassDepthStencilAttachment depth_att = {
-          .view = depth->view,
-          .depthLoadOp = WGPULoadOp_Load,
-          .depthStoreOp = WGPUStoreOp_Store,
-          .depthClearValue = 1.0f,
-          .stencilLoadOp = WGPULoadOp_Undefined,
-          .stencilStoreOp = WGPUStoreOp_Undefined,
-          .depthReadOnly = false,
-          .stencilReadOnly = false,
-      };
-
-      WGPURenderPassDescriptor pass_desc = {
-          .colorAttachmentCount = 1,
-          .colorAttachments = &color_att,
-          .depthStencilAttachment = &depth_att,
-      };
-
-      WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(frame->encoder, &pass_desc);
-      if (!pass) return;
-
-      wgpuRenderPassEncoderSetPipeline(pass, pipeline);
-      if (bind_group) {
-          wgpuRenderPassEncoderSetBindGroup(pass, 0, bind_group, 0, NULL);
-      }
-      wgpuRenderPassEncoderDraw(pass, flora_count * 54, 1, 0, 0);
-      wgpuRenderPassEncoderEnd(pass);
-      wgpuRenderPassEncoderRelease(pass);
-  }")
-
 ;; Constants
 (def PARTICLE-MAX 262144)
 (def PARTICLE-MAX-SPAWN-REQUESTS 4096)
@@ -284,19 +227,24 @@
 (def PARTICLE-TYPE-MAGIC 4.0f)
 
 (deftype ParticleSystem [
+  spawn-pipeline WGPUComputePipeline
   compute-pipeline WGPUComputePipeline
   render-pipeline WGPURenderPipeline
   bolt-pipeline WGPURenderPipeline
   flora-compute-pipeline WGPUComputePipeline
   flora-render-pipeline WGPURenderPipeline
-  particle-buffer (Ptr WGPUVertexBufferWrapper)     ;; storage + vertex (256K * 32 bytes)
+  particle-buffer (Ptr WGPUVertexBufferWrapper)     ;; storage (256K * 32 bytes)
   bolt-buffer (Ptr WGPUVertexBufferWrapper)         ;; storage: 8192 * 48 bytes (BoltGPU)
   flora-buffer (Ptr WGPUVertexBufferWrapper)        ;; storage: 65536 * 32 bytes (FloraStrand)
+  particle-active-ids-buf (Ptr WGPUVertexBufferWrapper) ;; storage: 262144 * u32 compacted live particle IDs
+  flora-active-ids-buf (Ptr WGPUVertexBufferWrapper)    ;; storage: 65536 * u32 compacted visible flora IDs
+  indirect-buf WGPUBuffer                           ;; Indirect | Storage | CopyDst: 32 bytes (flora @ 0, particle @ 16)
   write-head-buf (Ptr WGPUVertexBufferWrapper)       ;; storage: atomic u32
   spawn-queue-buf (Ptr WGPUVertexBufferWrapper)      ;; storage: SpawnRequest array (4096 * 48 bytes)
   spawn-count-buf (Ptr WGPUVertexBufferWrapper)      ;; storage: f32 (spawn count)
-  dt-buf (Ptr WGPUVertexBufferWrapper)               ;; storage: 12 x f32 (dt, cam_pos, env_time, player_vxz, frame, ent_cnt, awake)
+  dt-buf (Ptr WGPUVertexBufferWrapper)               ;; storage: 16 x f32 (dt, cam_pos, env_time, player_vxz, frame, ent_cnt, awake, bh)
   vp-buffer (Ptr WGPUUniformBufferWrapper)           ;; render: 112 bytes (view_proj + cam_right + cam_up + cam_pos)
+  spawn-bg WGPUBindGroup
   compute-bg WGPUBindGroup
   render-bg WGPUBindGroup
   bolt-bg WGPUBindGroup
@@ -325,61 +273,57 @@
   ;; Create the particle + tethered flora system: allocates all GPU buffers, pipelines, bind groups
   ;; -------------------------------------------------------------------------
   (defn create [ctx format solid-tex vel-tex light-tex liquid-tex gas-tex ent-buf curl-tex]
-    ;; 1. Allocate initial particle data (all zeros = all dead)
-    (let [particle-floats (* PARTICLE-MAX 8)  ;; 8 floats per particle (32 bytes)
-          initial-particles (the (Array Float) (Array.replicate particle-floats &0.0f))
+    (let [;; 1. Unmapped GPU-zeroed storage buffers (avoids temporary multi-MB CPU allocations)
+          particle-buf-ptr (particle-create-zeroed-storage-buf ctx (* PARTICLE-MAX 32))
+          bolt-buf-ptr (particle-create-zeroed-storage-buf ctx (* BOLT-RENDER-MAX 48))
+          flora-buf-ptr (particle-create-zeroed-storage-buf ctx (* FLORA-MAX 32))
+          particle-active-ids-ptr (particle-create-zeroed-storage-buf ctx (* PARTICLE-MAX 4))
+          flora-active-ids-ptr (particle-create-zeroed-storage-buf ctx (* FLORA-MAX 4))
+          indirect-buf (particle-create-indirect-buffer ctx)
+          write-head-ptr (particle-create-zeroed-storage-buf ctx 16)
+          spawn-queue-ptr (particle-create-zeroed-storage-buf ctx (* PARTICLE-MAX-SPAWN-REQUESTS 48))
+          spawn-count-ptr (particle-create-zeroed-storage-buf ctx 16)
 
-          ;; 2. Create storage-vertex buffer for particles (dual compute + storage read in render)
-          particle-buf-ptr (Result.unsafe-from-success (WGPURender.create-storage-vertex-buffer ctx &initial-particles))
-
-          ;; 2b. Create 8,192-bolt GPU storage buffer (8192 * 12 floats = 393,216 bytes)
-          initial-bolts (the (Array Float) (Array.replicate (* BOLT-RENDER-MAX 12) &0.0f))
-          bolt-buf-ptr (Result.unsafe-from-success (WGPURender.create-storage-vertex-buffer ctx &initial-bolts))
-
-          ;; 2c. Create 65,536-strand toroidal flora buffer (65536 * 8 floats = 2,097,152 bytes)
-          initial-flora (the (Array Float) (Array.replicate (* FLORA-MAX 8) &0.0f))
-          flora-buf-ptr (Result.unsafe-from-success (WGPURender.create-storage-vertex-buffer ctx &initial-flora))
-
-          ;; 3. Write head buffer (single u32, initialized to 0, 16-byte aligned)
-          write-head-data (the (Array Float) [0.0f 0.0f 0.0f 0.0f])
-          write-head-ptr (Result.unsafe-from-success (WGPURender.create-storage-vertex-buffer ctx &write-head-data))
-
-          ;; 4. Spawn queue buffer (4096 requests * 12 floats each = 48 bytes per request)
-          spawn-queue-data (the (Array Float) (Array.replicate (* PARTICLE-MAX-SPAWN-REQUESTS 12) &0.0f))
-          spawn-queue-ptr (Result.unsafe-from-success (WGPURender.create-storage-vertex-buffer ctx &spawn-queue-data))
-
-          ;; 5. Spawn count buffer (single f32, 16-byte aligned)
-          spawn-count-data (the (Array Float) [0.0f 0.0f 0.0f 0.0f])
-          spawn-count-ptr (Result.unsafe-from-success (WGPURender.create-storage-vertex-buffer ctx &spawn-count-data))
-
-          ;; 6. Delta-time + camera world origin + time + player velocity + entity count + Black Hole buffer (16 x f32 = 64 bytes)
+          ;; 2. Delta-time + camera world origin + time + player velocity + entity count + Black Hole buffer (16 x f32 = 64 bytes)
           dt-data (the (Array Float) [0.016f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f])
           dt-ptr (Result.unsafe-from-success (WGPURender.create-storage-vertex-buffer ctx &dt-data))
 
-          ;; 7. VP + Camera basis + Camera pos uniform buffer (28 x f32 = 112 bytes)
+          ;; 3. VP + Camera basis + Camera pos uniform buffer (28 x f32 = 112 bytes)
           vp-ptr (Result.unsafe-from-success (WGPURender.create-uniform-buffer ctx 112))
 
-          ;; 8. Create compute pipelines (transient particles + toroidal tethered flora)
+          ;; 4. Create compute pipelines (64-lane parallel spawn + compacted particle sim + compacted flora sim)
+          spawn-pipe (Result.unsafe-from-success (WGPU.create-pipeline ctx particle-spawn-wgsl "compute_main"))
           compute-pipe (Result.unsafe-from-success (WGPU.create-pipeline ctx particle-compute-wgsl "compute_main"))
           flora-compute-pipe (Result.unsafe-from-success (WGPU.create-pipeline ctx flora-compute-wgsl "compute_main"))
 
-          ;; 9. Build particle compute bind group:
-          ;;    0=particles, 1=write_head, 2=spawn_queue, 3=spawn_count, 4=dt+cam, 5=solid_texture, 6=vel_texture, 7=curl_texture
+          ;; 5a. Build particle spawn bind group:
+          ;;     0=particles, 1=write_head, 2=spawn_queue, 3=spawn_params, 4=solid_texture
+          b-sp (builder-new)
+          _sp (do
+              (builder-add-buffer b-sp (particle-get-v-buffer particle-buf-ptr))
+              (builder-add-buffer b-sp (particle-get-v-buffer write-head-ptr))
+              (builder-add-buffer b-sp (particle-get-v-buffer spawn-queue-ptr))
+              (builder-add-buffer b-sp (particle-get-v-buffer spawn-count-ptr))
+              (builder-add-texture b-sp solid-tex))
+          spawn-bg (builder-build-compute ctx spawn-pipe b-sp)
+          _free-sp (builder-free b-sp)
+
+          ;; 5b. Build particle compute bind group:
+          ;;     0=particles, 1=time_params, 2=solid_texture, 3=vel_texture, 4=curl_texture, 5=particle_active_ids, 6=indirect_args
           b (builder-new)
           _ (do
               (builder-add-buffer b (particle-get-v-buffer particle-buf-ptr))
-              (builder-add-buffer b (particle-get-v-buffer write-head-ptr))
-              (builder-add-buffer b (particle-get-v-buffer spawn-queue-ptr))
-              (builder-add-buffer b (particle-get-v-buffer spawn-count-ptr))
               (builder-add-buffer b (particle-get-v-buffer dt-ptr))
               (builder-add-texture b solid-tex)
               (builder-add-texture b vel-tex)
-              (builder-add-texture b curl-tex))
+              (builder-add-texture b curl-tex)
+              (builder-add-buffer b (particle-get-v-buffer particle-active-ids-ptr))
+              (builder-add-buffer b indirect-buf))
           compute-bg (builder-build-compute ctx compute-pipe b)
           _free (builder-free b)
 
-          ;; 9b. Build flora compute bind group:
-          ;;     0=flora, 1=particles, 2=write_head, 3=time_params, 4=solid_texture, 5=vel_texture, 6=liquid_texture, 7=gas_texture, 8=s_entities, 9=curl_texture
+          ;; 5c. Build flora compute bind group:
+          ;;     0=flora, 1=particles, 2=write_head, 3=time_params, 4=solid_texture, 5=vel_texture, 6=liquid_texture, 7=gas_texture, 8=s_entities, 9=curl_texture, 10=flora_active_ids, 11=indirect_args
           b-fc (builder-new)
           _fc (do
               (builder-add-buffer b-fc (particle-get-v-buffer flora-buf-ptr))
@@ -391,24 +335,27 @@
               (builder-add-texture b-fc liquid-tex)
               (builder-add-texture b-fc gas-tex)
               (builder-add-buffer b-fc (particle-get-v-buffer ent-buf))
-              (builder-add-texture b-fc curl-tex))
+              (builder-add-texture b-fc curl-tex)
+              (builder-add-buffer b-fc (particle-get-v-buffer flora-active-ids-ptr))
+              (builder-add-buffer b-fc indirect-buf))
           flora-compute-bg (builder-build-compute ctx flora-compute-pipe b-fc)
           _free-fc (builder-free b-fc)
 
-          ;; 10. Create render pipelines (flora opaque depth-write + bolts + particles)
+          ;; 6. Create render pipelines (flora opaque depth-write + bolts + particles)
           render-pipe (particle-create-billboard-pipeline ctx (String.cstr particle-render-wgsl) (String.cstr format))
           bolt-pipe (particle-create-billboard-pipeline ctx (String.cstr bolt-render-wgsl) (String.cstr format))
           flora-render-pipe (particle-create-flora-pipeline ctx (String.cstr flora-render-wgsl) (String.cstr format))
 
-          ;; 11. Create billboard render bind group: 0=uniforms, 1=particles storage
+          ;; 7a. Create billboard render bind group: 0=uniforms, 1=particles, 2=particle_active_ids
           b-ren (builder-new)
           _ren (do
               (builder-add-buffer b-ren (particle-get-u-buffer vp-ptr))
-              (builder-add-buffer b-ren (particle-get-v-buffer particle-buf-ptr)))
+              (builder-add-buffer b-ren (particle-get-v-buffer particle-buf-ptr))
+              (builder-add-buffer b-ren (particle-get-v-buffer particle-active-ids-ptr)))
           render-bg (builder-build-render ctx render-pipe b-ren)
           _free-ren (builder-free b-ren)
 
-          ;; 11b. Create 8,192-bolt impostor bind group: 0=uniforms, 1=bolts storage
+          ;; 7b. Create 8,192-bolt impostor bind group: 0=uniforms, 1=bolts storage
           b-blt (builder-new)
           _blt (do
               (builder-add-buffer b-blt (particle-get-u-buffer vp-ptr))
@@ -416,7 +363,7 @@
           bolt-bg (builder-build-render ctx bolt-pipe b-blt)
           _free-blt (builder-free b-blt)
 
-          ;; 11c. Create flora ribbon render bind group: 0=uniforms, 1=flora, 2=light_tex, 3=liquid_tex, 4=solid_tex, 5=gas_tex
+          ;; 7c. Create flora ribbon render bind group: 0=uniforms, 1=flora, 2=light_tex, 3=liquid_tex, 4=solid_tex, 5=gas_tex, 6=flora_active_ids
           b-fren (builder-new)
           _fren (do
               (builder-add-buffer b-fren (particle-get-u-buffer vp-ptr))
@@ -424,14 +371,16 @@
               (builder-add-texture b-fren light-tex)
               (builder-add-texture b-fren liquid-tex)
               (builder-add-texture b-fren solid-tex)
-              (builder-add-texture b-fren gas-tex))
+              (builder-add-texture b-fren gas-tex)
+              (builder-add-buffer b-fren (particle-get-v-buffer flora-active-ids-ptr)))
           flora-render-bg (builder-build-render ctx flora-render-pipe b-fren)
           _free-fren (builder-free b-fren)
 
-          ;; 12. CPU-side spawn queue (pre-allocate)
+          ;; 8. CPU-side spawn queue (pre-allocate)
           cpu-spawn-queue (the (Array Float) [])]
 
       (ParticleSystem.init
+        spawn-pipe
         compute-pipe
         render-pipe
         bolt-pipe
@@ -440,11 +389,15 @@
         particle-buf-ptr
         bolt-buf-ptr
         flora-buf-ptr
+        particle-active-ids-ptr
+        flora-active-ids-ptr
+        indirect-buf
         write-head-ptr
         spawn-queue-ptr
         spawn-count-ptr
         dt-ptr
         vp-ptr
+        spawn-bg
         compute-bg
         render-bg
         bolt-bg
@@ -585,26 +538,34 @@
         (ParticleSystem.set-prev-cz! ps cz)
         (ParticleSystem.set-frame-step! ps (Int.mod (+ fstep 1) 1000000))
 
+        ;; Reset 32-byte DrawIndirect args ({54, 0, 0, 0, 6, 0, 0, 0}) before GPU atomic compaction
+        (particle-reset-indirect-buffer! ctx @(ParticleSystem.indirect-buf ps))
+
         ;; Upload 16-float time/camera/slipstream/entity-count/black-hole buffer (64 bytes)
         (WGPURender.update-vertex-buffer ctx @(ParticleSystem.dt-buf ps) &dt-arr)
 
-        ;; 1. Always dispatch lightweight 65,536-slot toroidal tethered flora compute (1,024 workgroups)
+        ;; 1. Always dispatch lightweight 65,536-slot toroidal tethered flora compute (1,024 WGs -> compacts visible flora)
         (GPUBatcher.batch-dispatch batch-encoder
           @(ParticleSystem.flora-compute-pipeline ps)
           @(ParticleSystem.flora-compute-bg ps)
           (/ (+ FLORA-MAX 63) 64))
 
-        ;; 2. Dispatch transient 262,144-particle pool only when active or spawning
+        ;; 2. Dispatch 64-lane parallel particle spawn + 262,144-slot simulation only when active or spawning
         (when (or (> sc 0) (> af 0))
           (do
             (if (> af 0)
               (ParticleSystem.set-active-frames! ps (dec af))
               ())
-            (let [sc-arr [(Float.from-int sc) 0.0f 0.0f 0.0f]]
-              (WGPURender.update-vertex-buffer ctx @(ParticleSystem.spawn-count-buf ps) &sc-arr))
             (when (> sc 0)
-              (let [sq (ParticleSystem.spawn-queue ps)]
-                (WGPURender.update-vertex-buffer ctx @(ParticleSystem.spawn-queue-buf ps) sq)))
+              (let [sc-arr [(Float.from-int sc) 0.0f 0.0f 0.0f]
+                    sq (ParticleSystem.spawn-queue ps)]
+                (do
+                  (WGPURender.update-vertex-buffer ctx @(ParticleSystem.spawn-count-buf ps) &sc-arr)
+                  (WGPURender.update-vertex-buffer ctx @(ParticleSystem.spawn-queue-buf ps) sq)
+                  (GPUBatcher.batch-dispatch batch-encoder
+                    @(ParticleSystem.spawn-pipeline ps)
+                    @(ParticleSystem.spawn-bg ps)
+                    1))))
             (GPUBatcher.batch-dispatch batch-encoder
               @(ParticleSystem.compute-pipeline ps)
               @(ParticleSystem.compute-bg ps)

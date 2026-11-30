@@ -8,7 +8,7 @@
 ;; Particle struct is 32 bytes: pos(vec3) + life(f32) + vel(vec3) + max_life_type(f32)
 ;; max_life_type packs (f16 max_life, f16 ptype) into a single 32-bit float
 ;; ---------------------------------------------------------------------------
-(def particle-compute-wgsl
+(def particle-spawn-wgsl
   "const MAX_PARTICLES: u32 = 262144u;
 const MAX_SPAWN_REQUESTS: u32 = 4096u;
 
@@ -34,10 +34,113 @@ struct SpawnRequest {
 @group(0) @binding(1) var<storage, read_write> write_head: atomic<u32>;
 @group(0) @binding(2) var<storage, read> spawn_queue: array<SpawnRequest>;
 @group(0) @binding(3) var<storage, read> spawn_params: array<f32>;
-@group(0) @binding(4) var<storage, read> time_params: array<f32>;
-@group(0) @binding(5) var solid_texture: texture_3d<f32>;
-@group(0) @binding(6) var vel_texture: texture_3d<f32>;
-@group(0) @binding(7) var curl_texture: texture_3d<f32>;
+@group(0) @binding(4) var solid_texture: texture_3d<f32>;
+
+fn hash(seed: u32) -> f32 {
+    var s = seed;
+    s = ((s >> 16u) ^ s) * 0x45d9f3bu;
+    s = ((s >> 16u) ^ s) * 0x45d9f3bu;
+    s = (s >> 16u) ^ s;
+    return f32(s & 0xFFFFu) / 65535.0;
+}
+
+fn random_in_sphere(seed: u32) -> vec3<f32> {
+    let u = hash(seed) * 2.0 - 1.0;
+    let v = hash(seed + 1u) * 2.0 - 1.0;
+    let w = hash(seed + 2u) * 2.0 - 1.0;
+    let vec = vec3<f32>(u, v, w);
+    let len = length(vec);
+    if (len < 0.001) { return vec3<f32>(0.0, 1.0, 0.0); }
+    return vec / len;
+}
+
+fn wrap_coord_160(p: vec3<f32>) -> vec3<i32> {
+    let w = p - floor(p / 160.0) * 160.0;
+    return vec3<i32>(clamp(w, vec3<f32>(0.0), vec3<f32>(159.0)));
+}
+
+fn check_collision(pos: vec3<f32>) -> bool {
+    if (pos.y <= -192.0) { return true; }
+    let vox = textureLoad(solid_texture, wrap_coord_160(pos), 0);
+    return abs(vox.r) > 0.5 && vox.g <= 0.0;
+}
+
+fn get_normal(pos: vec3<f32>) -> vec3<f32> {
+    if (pos.y <= -191.8) { return vec3<f32>(0.0, 1.0, 0.0); }
+    let eps = 0.5;
+    var n = vec3<f32>(
+        f32(i32(check_collision(pos - vec3<f32>(eps, 0.0, 0.0))) - i32(check_collision(pos + vec3<f32>(eps, 0.0, 0.0)))),
+        f32(i32(check_collision(pos - vec3<f32>(0.0, eps, 0.0))) - i32(check_collision(pos + vec3<f32>(0.0, eps, 0.0)))),
+        f32(i32(check_collision(pos - vec3<f32>(0.0, 0.0, eps))) - i32(check_collision(pos + vec3<f32>(0.0, 0.0, eps))))
+    );
+    let len = length(n);
+    if (len < 0.1) { return vec3<f32>(0.0, 1.0, 0.0); }
+    return n / len;
+}
+
+var<workgroup> sh_base: array<u32, 64>;
+
+@compute @workgroup_size(64)
+fn compute_main(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let lane = lid.x;
+    let sc = min(u32(spawn_params[0] + 0.5), MAX_SPAWN_REQUESTS);
+    for (var rb = 0u; rb < sc; rb = rb + 64u) {
+        let r = rb + lane;
+        var rc: u32 = 0u;
+        if (r < sc) {
+            rc = u32(max(0.0, spawn_queue[r].count + 0.5));
+            if (rc > 0u) {
+                sh_base[lane] = atomicAdd(&write_head, rc);
+            }
+        }
+        workgroupBarrier();
+        let batch_n = min(64u, sc - rb);
+        for (var k = 0u; k < batch_n; k++) {
+            let req = spawn_queue[rb + k];
+            let req_count = u32(max(0.0, req.count + 0.5));
+            if (req_count > 0u) {
+                let base = sh_base[k];
+                let vel_len = length(req.vel);
+                let spread_factor = max(req.spread, 0.015);
+                for (var j = lane; j < req_count; j = j + 64u) {
+                    let slot = (base + j) % MAX_PARTICLES;
+                    let seed = (base + j) * 17u + (rb + k) * 31u + 1u;
+                    var np: Particle;
+                    let jitter = random_in_sphere(seed);
+                    let pos_jit = select(0.2, 0.09, req.ptype >= 100.0 && req.ptype < 300.0);
+                    np.pos = req.pos + jitter * pos_jit;
+                    if (req.ptype < 300.0 && check_collision(np.pos)) {
+                        np.pos += get_normal(np.pos) * 0.35;
+                    }
+                    np.vel = req.vel + jitter * max(vel_len, 2.0) * spread_factor;
+                    np.life = req.lifetime * (0.78 + hash(seed + 100u) * 0.44);
+                    np.max_life_type = bitcast<f32>(pack2x16float(vec2<f32>(np.life, req.ptype)));
+                    particles[slot] = np;
+                }
+            }
+        }
+        workgroupBarrier();
+    }
+}
+")
+
+(def particle-compute-wgsl
+  "const MAX_PARTICLES: u32 = 262144u;
+
+struct Particle {
+    pos: vec3<f32>,
+    life: f32,
+    vel: vec3<f32>,
+    max_life_type: f32,
+}
+
+@group(0) @binding(0) var<storage, read_write> particles: array<Particle>;
+@group(0) @binding(1) var<storage, read> time_params: array<f32>;
+@group(0) @binding(2) var solid_texture: texture_3d<f32>;
+@group(0) @binding(3) var vel_texture: texture_3d<f32>;
+@group(0) @binding(4) var curl_texture: texture_3d<f32>;
+@group(0) @binding(5) var<storage, read_write> particle_active_ids: array<u32>;
+@group(0) @binding(6) var<storage, read_write> indirect_args: array<atomic<u32>>;
 
 fn sample_curl_p64(q: vec3<f32>) -> vec3<f32> {
     let w = q - floor(q / 64.0) * 64.0;
@@ -148,48 +251,10 @@ fn get_normal(pos: vec3<f32>) -> vec3<f32> {
 fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let i = global_id.x;
 
-    // Keep @binding(6) vel_texture & @binding(7) curl_texture live in pipeline layout even when particles are dead
+    // Keep @binding(3) vel_texture & @binding(4) curl_texture live in pipeline layout even when particles are dead
     if (i == 0u && (textureLoad(vel_texture, vec3<i32>(0), 0).x < -999999.0
                  || textureLoad(curl_texture, vec3<i32>(0), 0).x < -999999.0)) {
-        atomicAdd(&write_head, 0u);
-    }
-
-    // Thread 0 processes any pending spawn requests
-    if (i == 0u) {
-        let sc = u32(spawn_params[0] + 0.5);
-        if (sc > 0u) {
-            for (var r = 0u; r < sc && r < MAX_SPAWN_REQUESTS; r++) {
-                let req = spawn_queue[r];
-                let req_count = u32(req.count + 0.5);
-                if (req_count > 0u) {
-                    let base = atomicAdd(&write_head, req_count);
-                    let vel_len = length(req.vel);
-                    let spread_factor = max(req.spread, 0.015);
-                    for (var j = 0u; j < req_count; j++) {
-                        let slot = (base + j) % MAX_PARTICLES;
-                        let seed = (base + j) * 17u + r * 31u + 1u;
-                        var np: Particle;
-                        let jitter = random_in_sphere(seed);
-                        let pos_jit = select(0.2, 0.09, req.ptype >= 100.0 && req.ptype < 300.0);
-                        np.pos = req.pos + jitter * pos_jit;
-                        
-                        // Push slightly out of surface if starting inside solid
-                        if (req.ptype < 300.0 && check_collision(np.pos)) {
-                            let norm = get_normal(np.pos);
-                            np.pos += norm * 0.35;
-                        }
-                        
-                        np.vel = req.vel + jitter * max(vel_len, 2.0) * spread_factor;
-                        np.life = req.lifetime * (0.78 + hash(seed + 100u) * 0.44);
-                        
-                        // Pack lifetime and ptype into max_life_type
-                        np.max_life_type = bitcast<f32>(pack2x16float(vec2<f32>(np.life, req.ptype)));
-                        
-                        particles[slot] = np;
-                    }
-                }
-            }
-        }
+        atomicAdd(&indirect_args[5], 0u);
     }
 
     if (i >= MAX_PARTICLES) { return; }
@@ -387,9 +452,14 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     // Decrement life
     p.life -= dt;
 
-    // Kill if expired or below true bedrock
+    // Kill if expired or below true bedrock, otherwise compact into DrawIndirect active list!
     if (p.life <= 0.0 || p.pos.y < -240.0) {
         p.life = 0.0;
+    } else {
+        let dst = atomicAdd(&indirect_args[5], 1u);
+        if (dst < MAX_PARTICLES) {
+            particle_active_ids[dst] = i;
+        }
     }
 
     particles[i] = p;

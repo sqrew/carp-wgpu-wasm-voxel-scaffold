@@ -42,6 +42,18 @@ struct Entity {
 @group(0) @binding(7) var gas_texture: texture_3d<f32>;
 @group(0) @binding(8) var<storage, read> s_entities: array<Entity>;
 @group(0) @binding(9) var curl_texture: texture_3d<f32>;
+@group(0) @binding(10) var<storage, read_write> flora_active_ids: array<u32>;
+@group(0) @binding(11) var<storage, read_write> indirect_args: array<atomic<u32>>;
+
+fn emit_visible_flora(slot_id: u32, root_p: vec3<f32>, cam_p: vec3<f32>) {
+    let rel = abs(root_p - cam_p);
+    if (max(rel.x, rel.z) < 31.5 && rel.y < 15.5) {
+        let dst = atomicAdd(&indirect_args[1], 1u);
+        if (dst < FLORA_MAX) {
+            flora_active_ids[dst] = slot_id;
+        }
+    }
+}
 
 fn sample_curl_f64(q: vec3<f32>) -> vec3<f32> {
     let w = q - floor(q / 64.0) * 64.0;
@@ -387,6 +399,7 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             s.disp_xz = pack2x16float(vec2<f32>(next_curl, vy));
             s.vel_xz = pack2x16float(vxz);
             flora[i] = s;
+            emit_visible_flora(i, next_p, cam_pos);
             return;
         }
 
@@ -440,6 +453,7 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             s.disp_xz = pack2x16float(vec2<f32>(disp0.x, vy0));
             s.vel_xz = pack2x16float(vxz0);
             flora[i] = s;
+            emit_visible_flora(i, s.root_pos, cam_pos);
             return;
         }
 
@@ -559,6 +573,7 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         s.disp_xz = pack2x16float(disp);
         s.vel_xz = pack2x16float(vel);
         flora[i] = s;
+        emit_visible_flora(i, s.root_pos, cam_pos);
         return;
     }
 
@@ -631,6 +646,7 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                       | (oct_u << 17u)
                       | ((out_stain & 15u) << 20u)
                       | (phase_u << 24u);
+        emit_visible_flora(i, ns.root_pos, cam_pos);
     } else {
         ns.root_pos = vec3<f32>(0.0);
         ns.len_kind = 0u;
