@@ -886,25 +886,12 @@
         (gpu-readback-tick ctx)
         (if even-step?
           (do
-            ;; Even Half-Step: Aero Velocity + Liquid + Gas + 64^3 Media EDT (single GPU submit!)
+            ;; Even Frame: Aero Velocity + Gas + Full-Rate 60Hz Solid CA + 64^3 Media EDT (~25.8 ms balanced!)
             (when (>= dirty-cnt 2)
-              (do
-                (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-solid-seed-pipeline ren) @(Renderer.edt-solid-seed-bind-group ren) 64000)
-                (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-solid-x-pipeline ren)    @(Renderer.edt-solid-x-bind-group ren)    3200)
-                (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-solid-y-pipeline ren)    @(Renderer.edt-solid-y-bind-group ren)    3200)
-                (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-solid-z-pipeline ren)    @(Renderer.edt-solid-z-bind-group ren)    3200)
-                (GPUBatcher.batch-copy-buffer batch-encoder
-                                              (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p (Renderer.voxel-gpu-buffer-write ren)))
-                                              (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p (Renderer.voxel-gpu-buffer-read ren)))
-                                              65536000l)
-                (GPUBatcher.batch-dispatch batch-encoder @(Renderer.pack-pipeline ren) @(Renderer.pack-bind-group ren) 64000)
-                (GPUBatcher.batch-copy-texture batch-encoder
-                                               (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p (Renderer.voxel-half-buffer ren)))
-                                               0l
-                                               @(M-RenderTexture.p (Renderer.voxel-texture ren))
-                                               0 0 0
-                                               160 160 160)
-                (Renderer.set-solid-edt-dirty! ren 0)))
+              (GPUBatcher.batch-copy-buffer batch-encoder
+                                            (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p (Renderer.voxel-gpu-buffer-write ren)))
+                                            (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p (Renderer.voxel-gpu-buffer-read ren)))
+                                            65536000l))
             (GPUBatcher.batch-dispatch batch-encoder @(Renderer.vel-sim-pipeline ren) @(Renderer.vel-sim-bind-group ren) 64000)
             (GPUBatcher.batch-dispatch batch-encoder @(Renderer.pack-pipeline ren) @(Renderer.vel-pack-bind-group ren) 64000)
             (GPUBatcher.batch-copy-texture batch-encoder
@@ -913,14 +900,25 @@
                                            @(M-RenderTexture.p (Renderer.vel-texture ren))
                                            0 0 0
                                            160 160 160)
-            (GPUBatcher.batch-dispatch batch-encoder @(Renderer.liquid-sim-pipeline ren) @(Renderer.liquid-sim-bind-group ren) 64000)
             (GPUBatcher.batch-dispatch batch-encoder @(Renderer.gas-sim-pipeline ren) @(Renderer.gas-sim-bind-group ren) 64000)
-            (GPUBatcher.batch-dispatch batch-encoder @(Renderer.pack-pipeline ren) @(Renderer.liquid-pack-bind-group ren) 64000)
+            (GPUBatcher.batch-dispatch batch-encoder @(Renderer.solid-sim-pipeline ren) @(Renderer.solid-sim-bind-group ren) 64000)
+            (when (>= dirty-cnt 2)
+              (do
+                (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-solid-seed-pipeline ren) @(Renderer.edt-solid-seed-bind-group ren) 64000)
+                (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-solid-x-pipeline ren)    @(Renderer.edt-solid-x-bind-group ren)    3200)
+                (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-solid-y-pipeline ren)    @(Renderer.edt-solid-y-bind-group ren)    3200)
+                (GPUBatcher.batch-dispatch batch-encoder @(Renderer.edt-solid-z-pipeline ren)    @(Renderer.edt-solid-z-bind-group ren)    3200)
+                (Renderer.set-solid-edt-dirty! ren 0)))
+            (GPUBatcher.batch-copy-buffer batch-encoder
+                                          (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p (Renderer.voxel-gpu-buffer-write ren)))
+                                          (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p (Renderer.voxel-gpu-buffer-read ren)))
+                                          65536000l)
+            (GPUBatcher.batch-dispatch batch-encoder @(Renderer.pack-pipeline ren) @(Renderer.pack-bind-group ren) 64000)
             (GPUBatcher.batch-dispatch batch-encoder @(Renderer.pack-pipeline ren) @(Renderer.gas-pack-bind-group ren) 64000)
             (GPUBatcher.batch-copy-texture batch-encoder
-                                           (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p (Renderer.liquid-half-buffer ren)))
+                                           (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p (Renderer.voxel-half-buffer ren)))
                                            0l
-                                           @(M-RenderTexture.p (Renderer.liquid-texture ren))
+                                           @(M-RenderTexture.p (Renderer.voxel-texture ren))
                                            0 0 0
                                            160 160 160)
             (GPUBatcher.batch-copy-texture batch-encoder
@@ -940,8 +938,9 @@
                                            0 0 0
                                            64 64 64))
           (let [run-edt? (or (>= dirty-cnt 2) (= (Int.mod next-tick 8) 1))]
-            ;; Odd Half-Step: Solid CA + Structural Stress & 1m Flood GI + Gated Solid EDT + Two-Scale Macro Cave GI!
+            ;; Odd Frame: Liquid + Full-Rate 60Hz Solid CA + Structural Stress & 1m Flood GI + Gated Solid EDT + Macro Cave GI!
             (do
+              (GPUBatcher.batch-dispatch batch-encoder @(Renderer.liquid-sim-pipeline ren) @(Renderer.liquid-sim-bind-group ren) 64000)
               (GPUBatcher.batch-copy-buffer batch-encoder
                                             (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p (Renderer.voxel-gpu-buffer-write ren)))
                                             (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p (Renderer.voxel-gpu-buffer-read ren)))
@@ -964,10 +963,17 @@
                                             (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p (Renderer.field-gpu-buffer-read ren)))
                                             65536000l)
               (GPUBatcher.batch-dispatch batch-encoder @(Renderer.pack-pipeline ren) @(Renderer.pack-bind-group ren) 64000)
+              (GPUBatcher.batch-dispatch batch-encoder @(Renderer.pack-pipeline ren) @(Renderer.liquid-pack-bind-group ren) 64000)
               (GPUBatcher.batch-copy-texture batch-encoder
                                              (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p (Renderer.voxel-half-buffer ren)))
                                              0l
                                              @(M-RenderTexture.p (Renderer.voxel-texture ren))
+                                             0 0 0
+                                             160 160 160)
+              (GPUBatcher.batch-copy-texture batch-encoder
+                                             (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p (Renderer.liquid-half-buffer ren)))
+                                             0l
+                                             @(M-RenderTexture.p (Renderer.liquid-texture ren))
                                              0 0 0
                                              160 160 160)
               (GPUBatcher.batch-dispatch batch-encoder @(Renderer.macro-gi-pipeline ren) @(Renderer.macro-gi-bg-ab ren) 1000)
