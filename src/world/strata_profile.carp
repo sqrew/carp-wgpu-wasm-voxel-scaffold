@@ -1,0 +1,119 @@
+;; =============================================================================
+;; world/strata_profile.carp — Run Seed, StrataConfig & 2D Spectral Landforms
+;; =============================================================================
+
+(system-include "time.h")
+
+(deftemplate fresh-run-seed (Fn [] Int)
+  "int $NAME(void)"
+  "$DECL {
+   #ifdef __EMSCRIPTEN__
+       return (int)(emscripten_random() * 899999.0f) + 100000;
+   #else
+       return ((int)time(NULL) & 0x7FFFFF) + 100000;
+   #endif
+   }")
+
+(deftype StrataConfig [
+  seed Int
+  biomes (Array Int)
+  splits (Array Double)
+  sdf-spec (Array Float)
+  landform-2d (Array Float)
+])
+
+(deftype SurfProfile [
+  h Double
+  dhx Double
+  dhz Double
+  crag Double
+])
+
+(defmodule StrataConfig
+  ;; Segment 0 uses biomes[0..4]; Segment 1 uses unseen biomes[5..9];
+  ;; Segment 2+ leads with unseen biomes[10..11] and steps by coprime 7 (guaranteed 5 unique biomes/segment!)
+  (defn biome-for [strata seg slot]
+    (let [biomes (StrataConfig.biomes strata)
+          idx (if (<= seg 0)
+                slot
+                (if (= seg 1)
+                  (+ 5 slot)
+                  (if (= seg 2)
+                    (if (= slot 0) 10 (if (= slot 1) 11 (Int.mod (* slot 3) 10)))
+                    (Int.mod (+ (* seg 5) (* slot 7)) 12))))]
+      @(Array.unsafe-nth biomes idx)))
+
+  (defn split-for [strata seg slot]
+    (let [splits (StrataConfig.splits strata)
+          s-bank (Int.mod (if (< seg 0) 0 seg) 3)]
+      @(Array.unsafe-nth splits (+ (* s-bank 4) slot))))
+)
+
+(defmodule Terrain
+  (defn smooth01 [edge0 edge1 x]
+    (let [raw (/ (- x edge0) (- edge1 edge0))
+          t (if (< raw 0.0) 0.0 (if (> raw 1.0) 1.0 raw))]
+      (* (* t t) (- 3.0 (* 2.0 t)))))
+
+  ;; Coprime 3-Layer Non-Aliasing Spectral Landform Evaluator (`384m` + `137m @ 37deg` + `53m @ 73deg`, all modes >= 4m!)
+  (defn surface-profile-at [strata fdx fdz]
+    (let [atlas (StrataConfig.landform-2d strata)
+          ;; Layer 0: L0 = 384.0m, amp0 = 14.5m, scale0 = 256/384 = 0.6666666666666666
+          s0 (SpectralDetail.sample-landform-2d atlas (* fdx 0.6666666666666666) (* fdz 0.6666666666666666))
+          h0 (* 14.5 @(LandformSample.h &s0))
+          dhx0 (* 9.666666666666666 @(LandformSample.dhx &s0))
+          dhz0 (* 9.666666666666666 @(LandformSample.dhz &s0))
+          cr0 @(LandformSample.crag &s0)
+          ;; Layer 1: L1 = 137.0m rotated 37 deg (cos=0.79863551, sin=0.60181502), amp1 = 4.6m, scale1 = 256/137 = 1.86861314
+          rx1 (- (* fdx 0.7986355100472928) (* fdz 0.6018150231520483))
+          rz1 (+ (* fdx 0.6018150231520483) (* fdz 0.7986355100472928))
+          s1 (SpectralDetail.sample-landform-2d atlas (* rx1 1.8686131386861313) (* rz1 1.8686131386861313))
+          h1 (* 4.6 @(LandformSample.h &s1))
+          du1 @(LandformSample.dhx &s1)
+          dv1 @(LandformSample.dhz &s1)
+          dhx1 (* 8.595620437956204 (+ (* du1 0.7986355100472928) (* dv1 0.6018150231520483)))
+          dhz1 (* 8.595620437956204 (- (* dv1 0.7986355100472928) (* du1 0.6018150231520483)))
+          cr1 @(LandformSample.crag &s1)
+          ;; Smooth roughness envelope: 0.16 in flat valley meadows -> 1.0 on slopes, spurs & craggy ridges
+          dhx01 (+ dhx0 dhx1)
+          dhz01 (+ dhz0 dhz1)
+          slope01 (Double.sqrt (+ (* dhx01 dhx01) (* dhz01 dhz01)))
+          rough-env (+ 0.16 (* 0.84 (Terrain.smooth01 0.20 0.68 (+ slope01 (* 0.32 (Double.max 0.0 cr0))))))
+          ;; Layer 2: L2 = 53.0m rotated 73 deg (cos=0.29237170, sin=0.95630476), scale2 = 256/53 = 4.83018868
+          rx2 (- (* fdx 0.29237170472273677) (* fdz 0.9563047559630354))
+          rz2 (+ (* fdx 0.9563047559630354) (* fdz 0.29237170472273677))
+          s2 (SpectralDetail.sample-landform-2d atlas (+ (* rx2 4.830188679245283) 41.3) (- (* rz2 4.830188679245283) 19.7))
+          amp2 (* 1.35 rough-env)
+          g2 (* amp2 4.830188679245283)
+          h2 (* amp2 @(LandformSample.h &s2))
+          du2 @(LandformSample.dhx &s2)
+          dv2 @(LandformSample.dhz &s2)
+          dhx2 (* g2 (+ (* du2 0.29237170472273677) (* dv2 0.9563047559630354)))
+          dhz2 (* g2 (- (* dv2 0.29237170472273677) (* du2 0.9563047559630354)))
+          cr2 @(LandformSample.crag &s2)
+          raw-dh (+ (+ h0 h1) h2)
+          raw-dhx (+ dhx01 dhx2)
+          raw-dhz (+ dhz01 dhz2)
+          ;; Walkable sunlit meadow clearing envelope around player spawn (32, 32) & Surface Citadel (32, 11)
+          dx-sp (- fdx 32.0)
+          dz-sp (- fdz 22.0)
+          d2-sp (+ (* dx-sp dx-sp) (* dz-sp dz-sp))
+          w-sp (Terrain.smooth01 120.0 900.0 d2-sp)
+          env (+ 0.28 (* 0.72 w-sp))
+          u-sp (/ (- d2-sp 120.0) 780.0)
+          dw-dd2 (if (and (> u-sp 0.0) (< u-sp 1.0))
+                   (/ (* 6.0 (* u-sp (- 1.0 u-sp))) 780.0)
+                   0.0)
+          denv-dx (* 1.44 (* dw-dd2 dx-sp))
+          denv-dz (* 1.44 (* dw-dd2 dz-sp))
+          h (+ 33.5 (* raw-dh env))
+          dhx (+ (* raw-dhx env) (* raw-dh denv-dx))
+          dhz (+ (* raw-dhz env) (* raw-dh denv-dz))
+          crag (* (+ (* 0.50 cr0) (+ (* 0.30 cr1) (* 0.20 cr2))) env)]
+      (SurfProfile.init h dhx dhz crag)))
+
+  (defn surface-height-at [_noise-state strata fdx fdz]
+    (let [prof (Terrain.surface-profile-at strata fdx fdz)]
+      @(SurfProfile.h &prof)))
+)
+

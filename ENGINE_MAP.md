@@ -9,7 +9,7 @@ Real-time WebGPU + Carp->C->WASM 3D voxel, cellular-automata, fluid-structure, a
 `src/main.carp` loads core data structures, shaders, renderer, and gameplay state in strict top-to-bottom Carp declaration order:
 
 1. **Math, Input & WebGPU Platform**: `Vector.carp` -> `input.carp` -> `glfw_backend.carp` -> `scaffold.carp` -> `camera.carp`
-2. **Materials & Procedural World**: `materials.carp` -> `world.carp` (`terrain.carp` -> `spectral_detail.carp`, `structures.carp` -> `structures_csg.carp` -> `csg.carp`, `flora.carp`, `chunk_archive.carp`)
+2. **Materials & Procedural World**: `materials.carp` -> `world.carp` (`spectral_detail.carp`, `csg.carp`, `world/{strata_profile,structures_types,structures_archetypes,structures_network,biomes,geysers,flora,generate,archive,state}.carp`)
 3. **3D RigidBody & ECS Physics**: `physics.carp` (`ecs_world.carp` + `carp-physics-3d/{geometry,bvh,gjk_epa,dynamics,rigidbody,collision,grid,solver,avbd}`)
 4. **WGSL Shaders & Uniform Layout**: `shaders.carp` (`shaders/common.carp`, `shaders/render.carp`, `shaders/sim.carp`, `shaders/raycast.carp`, `shaders/sync_chunk.carp`)
 5. **WebGPU Renderer & GPU Pass Graph**: `renderer.carp` (`line_pass.carp`, `particles.carp` -> `shaders/particles.carp`, `gpu_readback.h`)
@@ -46,6 +46,20 @@ Real-time WebGPU + Carp->C->WASM 3D voxel, cellular-automata, fluid-structure, a
 | `shaders/raycast.carp` | Concatenates `ShadersRaycast.raycast-wgsl` from `raycast/probes.carp` + `raycast/main.carp` (64-lane GPU->CPU readback) |
 | `shaders/sync_chunk.carp` | `ShadersSyncChunk.sync-chunk-wgsl`: packs `32^3` toroidal GPU solid + fluid chunk back to CPU archive |
 | `shaders/particles.carp` | Loads `particles/{compute,render,bolts,flora_compute,flora_render}.carp` (262k particles, 8,192 bolts, 65k flora) |
+
+### `src/world/` — Procedural Terrain, CSG Megastructures, Flora & Chunk Archive
+| File | Responsibility |
+| :--- | :--- |
+| `world/strata_profile.carp` | Run seed, `StrataConfig`, `SurfProfile`, and 2D IFFT spectral surface landforms |
+| `world/structures_types.carp` | Stack value types (`CSGSample`, `StructureDesc`, `LinkSeg`, `VertShaft`, `ChunkCSG`) |
+| `world/structures_archetypes.carp` | Supercell placement and 10 subterranean CSG megastructure vault evaluators |
+| `world/structures_network.carp` | Orthogonal dungeon corridors, helical drop-shafts, and chunk column-mask culling |
+| `world/biomes.carp` | 16 surface/subterranean biomes, fluid seeding, morph weights, and `eval-base-sdf-at` |
+| `world/geysers.carp` | `64m`-grid relaxation-oscillator geysers and subterranean fumaroles |
+| `world/flora.carp` | Stateless CSG botanical synthesizer (trees, hanging vines, glow-bulbs, briars) |
+| `world/generate.carp` | `Terrain.generate!` (`32^3` L0 `1m` chunks) and `4x4x4` L1 (`4m`) vista downsampler |
+| `world/archive.carp` | `ChunkArchive`: RLE-compressed toroidal chunk edit persistence across window shifts |
+| `world/state.carp` | `Chunk` & `World` state, L0/L1 eviction/population, and CPU solid/SDF accessors |
 
 ### `src/engine/` — Core State, Streaming, FSI & Frame Loop
 | File | Responsibility |

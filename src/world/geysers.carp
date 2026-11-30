@@ -1,0 +1,296 @@
+;; =============================================================================
+;; world/geysers.carp — 64m Grid Relaxation-Oscillator Geysers & Fumaroles
+;; =============================================================================
+
+;; =============================================================================
+;; Self-Pumping Relaxation-Oscillator Geysers & Subterranean Fumaroles (64m Grid)
+;; =============================================================================
+
+(deftype GeyserDesc [
+  active Bool
+  biome Int
+  gx Double
+  gy Double
+  gz Double
+])
+
+(deftype GeyserHit [
+  active Bool
+  sdf Double
+  mat Float
+  fluid Float
+])
+
+(deftype ChunkGeysers [
+  count Int
+  min-y Double
+  max-y Double
+  items (Array GeyserDesc)
+  col-mask (Array Int)
+])
+
+(defmodule Terrain
+  (defn floor-div [a b]
+    (let [q (/ a b)
+          r (Int.mod a b)]
+      (if (and (< r 0) (/= r 0)) (- q 1) q)))
+
+  (defn inside-vault-collar? [noise-state strata px py pz]
+    (let [rx (Terrain.floor-div (Double.to-int (Double.floor px)) 96)
+          ry (Terrain.floor-div (Double.to-int (Double.floor py)) 64)
+          rz (Terrain.floor-div (Double.to-int (Double.floor pz)) 96)
+          sd (Structures.supercell-desc noise-state strata rx ry rz)]
+      (if (not @(StructureDesc.active &sd))
+        false
+        (and (<= (Double.abs (- px @(StructureDesc.sx &sd))) (+ @(StructureDesc.hx &sd) 8.0))
+             (and (<= (Double.abs (- py @(StructureDesc.sy &sd))) (+ @(StructureDesc.hy &sd) 8.0))
+                  (<= (Double.abs (- pz @(StructureDesc.sz &sd))) (+ @(StructureDesc.hz &sd) 8.0)))))))
+
+  (defn bisect-floor-y [noise-state strata px pz y-lo s-lo y-hi]
+    (let [lo y-lo
+          slo s-lo
+          hi y-hi]
+      (do
+        (for [_i 0 4]
+          (let [mid (* 0.5 (+ lo hi))
+                 sm (Terrain.eval-base-sdf-at noise-state strata px mid pz)]
+            (if (or (and (<= slo 0.0) (<= sm 0.0))
+                    (and (> slo 0.0) (> sm 0.0)))
+              (do (set! lo mid) (set! slo sm))
+              (set! hi mid))))
+        (* 0.5 (+ lo hi)))))
+
+  ;; Deterministic Overworld Valley Hot-Spring Geyser inside 64x64 cell `(kx, kz)`
+  (defn geyser-for-overworld [noise-state strata kx kz]
+    (let [seed @(StrataConfig.seed strata)
+          h0 (csg-hash4 (+ seed 61909) kx 0 kz)]
+      (if (>= (Int.mod (Int.abs h0) 1000) 145)
+        (GeyserDesc.init false -1 0.0 0.0 0.0)
+        (let [h1 (csg-hash4 (+ seed 27457) kx 1 kz)
+              gx0 (Double.from-int (+ (* kx 64) (+ 12 (Int.mod (Int.abs h1) 40))))
+              gz0 (Double.from-int (+ (* kz 64) (+ 12 (Int.mod (Int.abs (/ h1 64)) 40))))
+              d2-sp (+ (* (- gx0 32.0) (- gx0 32.0)) (* (- gz0 22.0) (- gz0 22.0)))]
+          (if (<= d2-sp 1600.0)
+            (GeyserDesc.init false -1 0.0 0.0 0.0)
+            (let [prof (Terrain.surface-profile-at strata gx0 gz0)
+                  est-h @(SurfProfile.h &prof)
+                  dhx @(SurfProfile.dhx &prof)
+                  dhz @(SurfProfile.dhz &prof)
+                  slope (Double.sqrt (+ (* dhx dhx) (* dhz dhz)))]
+              (if (>= slope 0.42)
+                (GeyserDesc.init false -1 0.0 0.0 0.0)
+                (let [s-lo (Terrain.eval-base-sdf-at noise-state strata gx0 (- est-h 3.0) gz0)
+                      s-deep (Terrain.eval-base-sdf-at noise-state strata gx0 (- est-h 7.0) gz0)
+                      s-hi (Terrain.eval-base-sdf-at noise-state strata gx0 (+ est-h 4.0) gz0)]
+                  (if (or (> s-lo -0.6) (or (> s-deep -1.6) (< s-hi 2.0)))
+                    (GeyserDesc.init false -1 0.0 0.0 0.0)
+                    (let [flr-y (Terrain.bisect-floor-y noise-state strata gx0 gz0 (- est-h 3.0) s-lo (+ est-h 3.0))]
+                      (if (Terrain.inside-vault-collar? noise-state strata gx0 flr-y gz0)
+                        (GeyserDesc.init false -1 0.0 0.0 0.0)
+                        (GeyserDesc.init true -1 gx0 flr-y gz0))))))))))))
+
+  ;; Deterministic Subterranean Fumarole Geyser inside 64x64x64 cell `(kx, ky, kz)`
+  (defn geyser-for-cave [noise-state strata kx ky kz]
+    (let [y-base (Double.from-int (* ky 64))
+          gy-mid (+ (* ky 64) 32)
+          seg (if (>= gy-mid -192) 0 (+ 1 (/ (- -193 gy-mid) 192)))
+          local-mid (+ (+ y-base 32.0) (Double.from-int (* seg 192)))]
+      (if (or (>= y-base 32.0)
+              (or (<= local-mid -174.0)
+                  (and (> seg 0) (>= local-mid -14.0))))
+        (GeyserDesc.init false 0 0.0 0.0 0.0)
+        (let [seed @(StrataConfig.seed strata)
+              h0 (csg-hash4 (+ seed 90371) kx ky kz)]
+          (if (>= (Int.mod (Int.abs h0) 1000) 220)
+            (GeyserDesc.init false 0 0.0 0.0 0.0)
+            (let [h1 (csg-hash4 (+ seed 44711) kx ky kz)
+                  gx0 (Double.from-int (+ (* kx 64) (+ 12 (Int.mod (Int.abs h1) 40))))
+                  gz0 (Double.from-int (+ (* kz 64) (+ 12 (Int.mod (Int.abs (/ h1 64)) 40))))
+                  y0 (+ y-base 12.0)
+                  y1 (+ y-base 24.0)
+                  y2 (+ y-base 36.0)
+                  y3 (+ y-base 48.0)
+                  s0 (Terrain.eval-base-sdf-at noise-state strata gx0 y0 gz0)
+                  s1 (Terrain.eval-base-sdf-at noise-state strata gx0 y1 gz0)
+                  s2 (Terrain.eval-base-sdf-at noise-state strata gx0 y2 gz0)
+                  s3 (Terrain.eval-base-sdf-at noise-state strata gx0 y3 gz0)
+                  f01 (and (<= s0 -0.8) (>= s1 1.5))
+                  f12 (and (not f01) (and (<= s1 -0.8) (>= s2 1.5)))
+                  f23 (and (not (or f01 f12)) (and (<= s2 -0.8) (>= s3 1.5)))]
+              (if (not (or f01 (or f12 f23)))
+                (GeyserDesc.init false 0 0.0 0.0 0.0)
+                (let [ylo (if f01 y0 (if f12 y1 y2))
+                      slo (if f01 s0 (if f12 s1 s2))
+                      yhi (if f01 y1 (if f12 y2 y3))
+                      flr-y (Terrain.bisect-floor-y noise-state strata gx0 gz0 ylo slo yhi)
+                      b (Terrain.biome-at noise-state strata gx0 flr-y gz0)]
+                  (if (not (or (= b 0) (or (= b 2) (or (= b 7) (or (= b 8) (= b 11))))))
+                    (GeyserDesc.init false 0 0.0 0.0 0.0)
+                    (let [surf-h (Terrain.surface-height-at noise-state strata gx0 gz0)]
+                      (if (>= (+ flr-y 12.0) (- surf-h 8.0))
+                        (GeyserDesc.init false 0 0.0 0.0 0.0)
+                        (let [s-sub (Terrain.eval-base-sdf-at noise-state strata gx0 (- flr-y 6.5) gz0)
+                              s-head (Terrain.eval-base-sdf-at noise-state strata gx0 (+ flr-y 9.0) gz0)]
+                          (if (or (> s-sub -1.2)
+                                  (or (< s-head 1.8)
+                                      (Terrain.inside-vault-collar? noise-state strata gx0 flr-y gz0)))
+                            (GeyserDesc.init false 0 0.0 0.0 0.0)
+                            (GeyserDesc.init true b gx0 flr-y gz0))))))))))))))
+
+  ;; O(1) Query used by `Flora` so trees/toadstools never root inside an active geyser cone!
+  (defn near-geyser? [noise-state strata px py pz]
+    (let [kx (Terrain.floor-div (Double.to-int (Double.floor px)) 64)
+          ky (Terrain.floor-div (Double.to-int (Double.floor py)) 64)
+          kz (Terrain.floor-div (Double.to-int (Double.floor pz)) 64)
+          go (Terrain.geyser-for-overworld noise-state strata kx kz)
+          hit-o (if @(GeyserDesc.active &go)
+                  (and (<= (Double.abs (- px @(GeyserDesc.gx &go))) 7.5)
+                       (and (<= (Double.abs (- pz @(GeyserDesc.gz &go))) 7.5)
+                            (<= (Double.abs (- py @(GeyserDesc.gy &go))) 10.0)))
+                  false)]
+      (if hit-o
+        true
+        (let [gc (Terrain.geyser-for-cave noise-state strata kx ky kz)]
+          (if @(GeyserDesc.active &gc)
+            (and (<= (Double.abs (- px @(GeyserDesc.gx &gc))) 7.5)
+                 (and (<= (Double.abs (- pz @(GeyserDesc.gz &gc))) 7.5)
+                      (<= (Double.abs (- py @(GeyserDesc.gy &gc))) 10.0)))
+            false)))))
+
+  ;; O(1) Chunk Pre-Culler (`<= 2` geyser candidates per `32^3` chunk because `gx,gz in [12..52]` never cross `64m` walls!)
+  (defn prepare-chunk-geysers [noise-state strata qx qy qz]
+    (let [c-min-x (Double.from-int (* qx 32))
+          c-max-x (+ c-min-x 32.0)
+          c-min-y (Double.from-int (* qy 32))
+          c-max-y (+ c-min-y 32.0)
+          c-min-z (Double.from-int (* qz 32))
+          c-max-z (+ c-min-z 32.0)
+          kx (Terrain.floor-div qx 2)
+          ky (Terrain.floor-div qy 2)
+          kz (Terrain.floor-div qz 2)
+          items (the (Array GeyserDesc) [])
+          col-mask (the (Array Int) (Array.replicate 1024 &0))
+          all-min-y 99999.0
+          all-max-y -99999.0]
+      (do
+        (when (and (>= qy -1) (<= qy 2))
+          (let [go (Terrain.geyser-for-overworld noise-state strata kx kz)]
+            (when @(GeyserDesc.active &go)
+              (Array.push-back! &items go))))
+        (when (<= qy 1)
+          (let [gc (Terrain.geyser-for-cave noise-state strata kx ky kz)]
+            (when @(GeyserDesc.active &gc)
+              (Array.push-back! &items gc))))
+
+        (let [kept (the (Array GeyserDesc) [])
+              n-cand (Array.length &items)]
+          (do
+            (for [i 0 n-cand]
+              (let [gd @(Array.unsafe-nth &items i)
+                    gx0 @(GeyserDesc.gx &gd)
+                    gy0 @(GeyserDesc.gy &gd)
+                    gz0 @(GeyserDesc.gz &gd)
+                    g-min-x (- gx0 5.6)
+                    g-max-x (+ gx0 5.6)
+                    g-min-y (- gy0 8.6)
+                    g-max-y (+ gy0 5.2)
+                    g-min-z (- gz0 5.6)
+                    g-max-z (+ gz0 5.6)]
+                (when (and (<= g-min-x c-max-x)
+                           (and (>= g-max-x c-min-x)
+                                (and (<= g-min-y c-max-y)
+                                     (and (>= g-max-y c-min-y)
+                                          (and (<= g-min-z c-max-z)
+                                               (>= g-max-z c-min-z))))))
+                  (let [slot (Array.length &kept)
+                        bit (Int.bit-shift-left 1 slot)
+                        lx0 (Int.clamp 0 31 (Double.to-int (Double.floor (- g-min-x c-min-x))))
+                        lx1 (Int.clamp 0 31 (Double.to-int (Double.floor (- g-max-x c-min-x))))
+                        lz0 (Int.clamp 0 31 (Double.to-int (Double.floor (- g-min-z c-min-z))))
+                        lz1 (Int.clamp 0 31 (Double.to-int (Double.floor (- g-max-z c-min-z))))]
+                    (do
+                      (when (< g-min-y all-min-y) (set! all-min-y g-min-y))
+                      (when (> g-max-y all-max-y) (set! all-max-y g-max-y))
+                      (for [lz lz0 (+ lz1 1)]
+                        (let [z-row (* lz 32)]
+                          (for [lx lx0 (+ lx1 1)]
+                            (let [mi (+ z-row lx)]
+                              (Array.aset! &col-mask mi (Int.bit-or @(Array.unsafe-nth &col-mask mi) bit))))))
+                      (Array.push-back! &kept gd))))))
+            (ChunkGeysers.init (Array.length &kept) all-min-y all-max-y kept col-mask))))))
+
+  (defn geyser-column-mask [cg lx lz]
+    (if (= @(ChunkGeysers.count cg) 0)
+      0
+      @(Array.unsafe-nth (ChunkGeysers.col-mask cg) (+ (* lz 32) lx))))
+
+  ;; Evaluate 3-Zone CSG Sinter Cone + Buried Obsidian Boiler Flask + Self-Oscillating Fluid Charge!
+  (defn eval-single-geyser [gd fdx fdy fdz rock-sdf n-det]
+    (let [dx (- fdx @(GeyserDesc.gx gd))
+          dy (- fdy @(GeyserDesc.gy gd))
+          dz (- fdz @(GeyserDesc.gz gd))]
+      (if (or (> (Double.abs dx) 5.6)
+              (or (> (Double.abs dz) 5.6)
+                  (or (< dy -8.6) (> dy 5.2))))
+        (GeyserHit.init false rock-sdf 0.0f 0.0f)
+        (let [b @(GeyserDesc.biome gd)
+              d-cone (+ (CSG.sd-capped-cone-y dx (- dy 0.45) dz 4.0 1.68 1.80) (* 0.14 n-det))
+              d-flask-out (CSG.sd-sphere dx (+ dy 4.3) dz 3.10)
+              d-liner (CSG.sd-cyl-y dx (+ dy 1.4) dz 2.30 3.0)
+              d-shell-raw (CSG.op-smooth-union d-cone (CSG.dmin d-flask-out d-liner) 0.45)
+              d-boiler (CSG.sd-sphere dx (+ dy 4.3) dz 2.02)
+              d-torus (CSG.sd-torus-y dx (+ dy 2.3) dz 2.08 1.12)
+              d-throat (CSG.sd-cyl-y dx (+ dy 0.6) dz 1.22 3.8)
+              d-carve (CSG.dmin d-boiler (CSG.dmin d-torus d-throat))
+              d-wall (CSG.op-sub d-shell-raw d-carve)
+              merged-solid (CSG.op-smooth-union rock-sdf d-wall 0.30)
+              out-sdf (CSG.dclamp -12.0 12.0 (CSG.op-sub merged-solid d-carve))]
+          (if (> out-sdf 0.0)
+            (let [fl (if (< d-carve 0.0)
+                       (if (and (< d-boiler 0.0) (<= dy -4.5))
+                         -2.0f
+                         (if (and (< d-torus 0.0) (> dy -3.1))
+                           (if (= b 7) -3.0f (if (= b 11) -15.0f -1.0f))
+                           0.0f))
+                       0.0f)]
+              (GeyserHit.init true out-sdf 0.0f fl))
+            (let [g-mat (if (<= d-wall (+ rock-sdf 0.28))
+                          (if (< dy -1.1)
+                            16.0f
+                            (if (= b 7)
+                              (if (and (> dy 1.1) (< (CSG.len2 dx dz) 2.6)) 23.0f 16.0f)
+                              (if (or (= b 2) (= b 11))
+                                (if (> n-det 0.15) 14.0f 8.0f)
+                                (if (or (> dy 0.80) (> n-det 0.05)) 21.0f 1.0f))))
+                          0.0f)
+                  safe-d (if (and (or (= g-mat 21.0f) (= g-mat 23.0f))
+                                  (and (> out-sdf -0.55) (< out-sdf -0.45)))
+                           -0.57
+                           out-sdf)]
+              (GeyserHit.init true safe-d g-mat 0.0f)))))))
+
+  (defn eval-geyser-masked [cg mask fdx fdy fdz rock-sdf n-det]
+    (if (or (< fdy @(ChunkGeysers.min-y cg)) (> fdy @(ChunkGeysers.max-y cg)))
+      (GeyserHit.init false rock-sdf 0.0f 0.0f)
+      (let [items (ChunkGeysers.items cg)
+            cnt @(ChunkGeysers.count cg)
+            cur-sdf rock-sdf
+            cur-mat 0.0f
+            cur-fl 0.0f
+            any-hit false]
+        (do
+          (for [i 0 cnt]
+            (when (/= (Int.bit-and mask (Int.bit-shift-left 1 i)) 0)
+              (let [gd (Array.unsafe-nth items i)
+                    gh (Terrain.eval-single-geyser gd fdx fdy fdz cur-sdf n-det)]
+                (when @(GeyserHit.active &gh)
+                  (do
+                    (set! any-hit true)
+                    (set! cur-sdf @(GeyserHit.sdf &gh))
+                    (when (> @(GeyserHit.mat &gh) 0.5f)
+                      (set! cur-mat @(GeyserHit.mat &gh)))
+                    (when (/= @(GeyserHit.fluid &gh) 0.0f)
+                      (set! cur-fl @(GeyserHit.fluid &gh))))))))
+          (GeyserHit.init any-hit cur-sdf cur-mat cur-fl)))))
+)
+
