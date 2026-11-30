@@ -34,7 +34,7 @@ Real-time WebGPU + Carp->C->WASM 3D voxel, cellular-automata, fluid-structure, a
 | `  render/far_clipmap.carp` | `640m` L1 outer vista clipmap (`4m` texels) sphere-tracer and detached monolith brick shading |
 | `  render/raymarch.carp` | `fs_main`: `2.5m` brick media safe-leap raymarcher, Gargantua / Supernova lensing, volumetric haze |
 | `shaders/sim.carp` | Loads GPU simulation compute shaders from `shaders/sim/*`: |
-| `  sim/pack_and_copy.carp` | `pack-wgsl` (`f32->f16` 3D texture pack) and `copy-wgsl` (chunk upload, slab clear, surgical solid patch) |
+| `  sim/pack_and_copy.carp` | `pack-chunk-wgsl` (`32^3` scoped chunk `f32->f16` pack) and `copy-wgsl` (chunk upload, slab clear, surgical solid patch) |
 | `  sim/common.carp` | `wgsl-tag-constants`: 32-bit material tag constants, `get_reaction`, `is_slot_unstreamed_u`, `brick4_ip` |
 | `  sim/liquid.carp` | `liquid-sim-wgsl`: `4x4x4` Wave64 two-phase hydrostatic/density/reaction liquid CA |
 | `  sim/gas.carp` | `gas-sim-wgsl`: `4x4x4` Wave64 two-phase buoyant/combustible/dissipating gas & fire CA |
@@ -107,21 +107,21 @@ Real-time WebGPU + Carp->C->WASM 3D voxel, cellular-automata, fluid-structure, a
 
 To sustain 60 FPS on GCN4 / Polaris (`Radeon RX 580`, Wave64, `2 MB` L2) without choppy falling sand, `Renderer.draw` alternates **Even** and **Odd** CA half-steps (`30 Hz` each for slow fluids/fields) while running **`solid-sim` + `voxel_texture` pack every single frame (`60 Hz`)**:
 
-- **Even Frames (`sim-tick & 1 == 0`)**:
-  1. `vel-sim` (`64,000` `4x4x4` Wave64 bricks) + `pack -> vel_texture`
-  2. `gas-sim` (`64,000` `4x4x4` Wave64 bricks) + `pack -> gas_texture`
-  3. `solid-sim` (`64,000` `4x4x4` Wave64 bricks — **60 Hz every frame**) + `pack -> voxel_texture`
-  4. `edt-media` (`seed -> X -> Y -> Z+pack -> media_texture`, `64^3` bricks)
-  5. `raycast` (`1` Wave64 workgroup -> async `hit_buffer` readback)
-- **Odd Frames (`sim-tick & 1 == 1`)**:
-  1. `liquid-sim` (`64,000` `4x4x4` Wave64 bricks) + `pack -> liquid_texture`
-  2. `solid-sim` (`64,000` `4x4x4` Wave64 bricks — **60 Hz every frame**) + `pack -> voxel_texture`
-  3. `field-sim` (`64,000` `4x4x4` Wave64 bricks)
-  4. `edt-solid` (`seed -> X -> Y -> Z`, `160^3` exact sub-voxel SDF repair — **dirty-gated** via `solid-edt-dirty`)
-  5. `macro-gi-step` (x2 ping-pong at `40^3`) + `pack-light-macro -> light_texture`
-  6. `raycast` (`1` Wave64 workgroup -> async `hit_buffer` readback)
-- **Every Frame (Post-Sim Render & VFX)**:
-  - `flora-compute` -> `particle-compute` -> `voxel-raymarch` (`fs_main` writes hardware depth) -> `flora-render` -> `bolt-render` -> `particle-render` -> `line-pass`.
+- **Even Frames (`sim-tick & 1 == 0`) — Single Unified Compute Submission**:
+  1. `vel-sim` (`64,000` `4x4x4` Wave64 bricks, delta-gated inline `f16` pack) + `copy -> vel_texture`
+  2. `gas-sim` (`64,000` `4x4x4` Wave64 bricks, delta-gated inline `f16` pack)
+  3. `solid-sim` (`64,000` `4x4x4` Wave64 bricks — **60 Hz every frame**, delta-gated inline `f16` pack) + `copy -> voxel_texture` & `gas_texture`
+  4. `edt-media` (`seed -> X -> Y -> Z+pack -> media_texture`, `64^3` bricks via dedicated `edt_scratch_a/b`)
+  5. `raycast` (`1` Wave64 workgroup -> async `hit_buffer` readback) + `flora-compute` + `particle-compute` (all on the same `WGPUCommandEncoder`)
+- **Odd Frames (`sim-tick & 1 == 1`) — Single Unified Compute Submission**:
+  1. `liquid-sim` (`64,000` `4x4x4` Wave64 bricks, delta-gated inline `f16` pack)
+  2. `solid-sim` (`64,000` `4x4x4` Wave64 bricks — **60 Hz every frame**, delta-gated inline `f16` pack)
+  3. `field-sim` (`64,000` `4x4x4` Wave64 bricks, inline `voxel_half_out` sync on solid edits)
+  4. `edt-solid` (`seed -> X -> Y -> Z`, `160^3` exact sub-voxel SDF repair — **dirty-gated** via `solid-edt-dirty`, inline `f16` pack) + `copy -> voxel_texture` & `liquid_texture`
+  5. `macro-gi-step` (x2 ping-pong at `40^3`) + `pack-light-macro -> light_texture` (early-exits `sol_sdf <= -0.42`)
+  6. `raycast` (`1` Wave64 workgroup -> async `hit_buffer` readback) + `flora-compute` + `particle-compute` (all on the same `WGPUCommandEncoder`)
+- **Every Frame — Single Unified Render Pass (`run-unified-scene-pass`)**:
+  - `voxel-raymarch` (`fs_main` clears color/depth & writes hardware `frag_depth`) -> `flora-render` (tests & writes `Depth24Plus`) -> `bolt-render` -> `particle-render`, all inside **one `WGPURenderPassEncoder`** with `depthStoreOp = WGPUStoreOp_Discard` (plus `line-pass` only when debug wireframes are active).
 - **Cross-Phase Stamp Retention (`VoxelQueue.clear-phase-actions!`)**:
   - Solid actions (`|mat| < 256`) clear immediately since `solid-sim` ran this frame; liquid actions (`256..511`) injected on an Even frame survive once into the Odd `liquid-sim` frame; gas actions (`>= 512`) injected on an Odd frame survive once into the Even `gas-sim` frame.
 

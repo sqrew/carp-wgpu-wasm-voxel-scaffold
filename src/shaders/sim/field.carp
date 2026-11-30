@@ -16,6 +16,12 @@
 @group(0) @binding(9) var vel_texture:         texture_3d<f32>;
 @group(0) @binding(10) var media_texture:      texture_3d<f32>;
 @group(0) @binding(11) var<storage, read>      macro_gi: array<vec4<f32>>;
+@group(0) @binding(12) var<storage, read_write> voxel_half_out: array<vec2<u32>>;
+
+fn write_sol_from_field(idx: u32, v: vec4<f32>) {
+    solid_buffer[idx] = v;
+    voxel_half_out[idx] = vec2<u32>(pack2x16float(v.xy), pack2x16float(v.zw));
+}
 
 fn positive_mod(n: i32, m: i32) -> i32 {
     let r = n % m;
@@ -231,7 +237,7 @@ fn main(
                             field_out[idx] = rest_f;
                         }
                         if (abs(sol.z) > 0.0005) {
-                            solid_buffer[idx] = vec4<f32>(sol.x, sol.y, 0.0, sol.w);
+                            write_sol_from_field(idx, vec4<f32>(sol.x, sol.y, 0.0, sol.w));
                         }
                         air_done = true;
                     }
@@ -529,7 +535,7 @@ fn main(
             let smooth_dn = mix(prev_dn, target_dn, 0.32);
             let final_dn = select(smooth_dn, 0.0, abs(smooth_dn) < 0.002);
             if (abs(final_dn - sol.z) > 0.0005) {
-                solid_buffer[idx] = vec4<f32>(sol.x, sol.y, final_dn, sol.w);
+                write_sol_from_field(idx, vec4<f32>(sol.x, sol.y, final_dn, sol.w));
             }
         }
     } else {
@@ -826,13 +832,13 @@ fn main(
             }
 
             if (broken) {
-                solid_buffer[idx] = vec4<f32>(-abs(next_sol_id), -0.5, 0.0, 0.0);
+                write_sol_from_field(idx, vec4<f32>(-abs(next_sol_id), -0.5, 0.0, 0.0));
                 if (any(abs(self_f) > vec4<f32>(0.0001))) {
                     field_out[idx] = vec4<f32>(0.0);
                 }
             } else {
                 if (next_sol_id != sol.x || abs(next_sol_z - sol.z) > 0.0005) {
-                    solid_buffer[idx] = vec4<f32>(next_sol_id, sol.y, next_sol_z, sol.w);
+                    write_sol_from_field(idx, vec4<f32>(next_sol_id, sol.y, next_sol_z, sol.w));
                 }
                 let out_f_sol = vec4<f32>(compressive, tensile, shear, my_w);
                 if (any(abs(out_f_sol - self_f) > vec4<f32>(0.001))) {

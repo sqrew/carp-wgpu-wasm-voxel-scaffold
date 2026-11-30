@@ -563,9 +563,9 @@
         (ParticleSystem.set-active-frames! ps 90))))
 
   ;; -------------------------------------------------------------------------
-  ;; Flush CPU spawn queue to GPU and dispatch flora + transient particle passes
+  ;; Upload particle/flora params and record dispatches onto a shared encoder!
   ;; -------------------------------------------------------------------------
-  (defn flush-and-dispatch! [ctx ps dt cam-pos]
+  (defn record-compute! [ctx ps batch-encoder dt cam-pos]
     (let [sc @(ParticleSystem.spawn-count ps)
           af @(ParticleSystem.active-frames ps)
           fdt (Float.clamp 0.001f 0.05f (Double.to-float dt))
@@ -579,8 +579,7 @@
           pvz (if (= fstep 0) 0.0f (Float.clamp -18.0f 18.0f (/ (- cz old-cz) fdt)))
           awake-f (if (or (> sc 0) (> af 0)) 1.0f 0.0f)
           dt-arr [fdt cx cy cz @(ParticleSystem.env-time ps) pvx pvz (Float.from-int fstep) @(ParticleSystem.entity-count ps) awake-f 0.0f 0.0f
-                  @(ParticleSystem.bh-x ps) @(ParticleSystem.bh-y ps) @(ParticleSystem.bh-z ps) @(ParticleSystem.bh-r ps)]
-          batch-encoder (GPUBatcher.begin-batch ctx)]
+                  @(ParticleSystem.bh-x ps) @(ParticleSystem.bh-y ps) @(ParticleSystem.bh-z ps) @(ParticleSystem.bh-r ps)]]
       (do
         (ParticleSystem.set-prev-cx! ps cx)
         (ParticleSystem.set-prev-cz! ps cz)
@@ -611,15 +610,18 @@
               @(ParticleSystem.compute-bg ps)
               (/ (+ PARTICLE-MAX 63) 64))))
 
-        ;; Submit combined compute batch
-        (GPUBatcher.end-batch ctx batch-encoder)
-
         (when (> sc 0)
           (do
             (let [sq (ParticleSystem.spawn-queue ps)]
               (while (not (Array.empty? sq))
                 (ignore (Array.pop-back! sq))))
             (ParticleSystem.set-spawn-count! ps 0))))))
+
+  (defn flush-and-dispatch! [ctx ps dt cam-pos]
+    (let [batch-encoder (GPUBatcher.begin-batch ctx)]
+      (do
+        (ParticleSystem.record-compute! ctx ps batch-encoder dt cam-pos)
+        (GPUBatcher.end-batch ctx batch-encoder))))
 
   ;; -------------------------------------------------------------------------
   ;; Upload packed BoltGPU staging data (48 bytes = 12 floats per active bolt)
@@ -636,12 +638,10 @@
             (Uint64.from-long (Long.from-int (* cnt 48))))))))
 
   ;; -------------------------------------------------------------------------
-  ;; Render opaque depth-writing 3D flora ribbons, followed by bolts + particles!
+  ;; Upload shared 112-byte camera/time uniform buffer for flora, bolts & particles
   ;; -------------------------------------------------------------------------
-  (defn render [frame ctx ps cam depth]
-    (let [af @(ParticleSystem.active-frames ps)
-          bc @(ParticleSystem.bolt-count ps)
-          vp (Camera.view-projection cam)
+  (defn prepare-render-uniforms! [ctx ps cam]
+    (let [vp (Camera.view-projection cam)
           vp-data (CameraMat4.data &vp)
           c-pos (Camera.pos cam)
           right (Camera.right cam)
@@ -657,34 +657,21 @@
           cz (Double.to-float @(Vector3.z c-pos))
           u-data (the (Array Float) (Array.replicate 28 &0.0f))]
       (do
-        ;; Pack 16 floats of view_proj
         (for [i 0 16]
           (Array.aset! &u-data i @(Array.unsafe-nth vp-data i)))
-        ;; Pack cam_right (16..18) + bolt-time (19)
         (Array.aset! &u-data 16 rx)
         (Array.aset! &u-data 17 ry)
         (Array.aset! &u-data 18 rz)
         (Array.aset! &u-data 19 @(ParticleSystem.bolt-time ps))
-        ;; Pack cam_up (20..22) + env-time (23)
         (Array.aset! &u-data 20 ux)
         (Array.aset! &u-data 21 uy)
         (Array.aset! &u-data 22 uz)
         (Array.aset! &u-data 23 @(ParticleSystem.env-time ps))
-        ;; Pack cam_pos (24..26) + lantern-on (27)
         (Array.aset! &u-data 24 cx)
         (Array.aset! &u-data 25 cy)
         (Array.aset! &u-data 26 cz)
         (Array.aset! &u-data 27 @(ParticleSystem.lantern-on ps))
-        ;; Update shared 112-byte uniform buffer
-        (WGPURender.update-uniform-buffer ctx @(ParticleSystem.vp-buffer ps) &u-data)
-        ;; 1. Draw opaque depth-writing 4-segment flora ribbons FIRST so bolts & sparks depth-test against grass/vines!
-        (particle-run-flora-pass frame @(ParticleSystem.flora-render-pipeline ps) @(ParticleSystem.flora-render-bg ps) depth (Uint32.from-long (Long.from-int FLORA-MAX)))
-        ;; 2. Draw active bolts (1 hardware draw call for up to 8,192 bolts!)
-        (when (> bc 0)
-          (particle-run-billboard-pass frame @(ParticleSystem.bolt-pipeline ps) @(ParticleSystem.bolt-bg ps) depth (Uint32.from-long (Long.from-int bc))))
-        ;; 3. Draw active particles (6 vertices per particle)
-        (when (> af 0)
-          (particle-run-billboard-pass frame @(ParticleSystem.render-pipeline ps) @(ParticleSystem.render-bg ps) depth (Uint32.from-long (Long.from-int PARTICLE-MAX)))))))
+        (WGPURender.update-uniform-buffer ctx @(ParticleSystem.vp-buffer ps) &u-data))))
 
 )
 

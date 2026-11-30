@@ -14,6 +14,12 @@
 @group(0) @binding(7) var gas_texture:         texture_3d<f32>;
 @group(0) @binding(8) var vel_texture:         texture_3d<f32>;
 @group(0) @binding(9) var detail_texture:      texture_3d<f32>;
+@group(0) @binding(10) var<storage, read_write> voxel_half_out: array<vec2<u32>>;
+
+fn write_sol(idx: u32, v: vec4<f32>) {
+    output_buffer[idx] = v;
+    voxel_half_out[idx] = vec2<u32>(pack2x16float(v.xy), pack2x16float(v.zw));
+}
 
 fn positive_mod(n: i32, m: i32) -> i32 {
     let r = n % m;
@@ -320,14 +326,17 @@ fn main(
     let ip = brick4_ip(wg_id.x, local_id.x);
     let idx = u32(ip.x) + u32(ip.y) * 160u + u32(ip.z) * 25600u;
 
+    let self_sol = input_buffer[idx];
     if (is_slot_unstreamed_u(ip, u.solid_params, u.win_mask)) {
-        output_buffer[idx] = vec4<f32>(0.0, 96.0, 0.0, 10.0);
+        let air_un = vec4<f32>(0.0, 96.0, 0.0, 10.0);
+        if (any(abs(self_sol - air_un) > vec4<f32>(0.0001))) {
+            write_sol(idx, air_un);
+        }
         return;
     }
     let win_min = get_win_min();
     let zero_d = vec3<i32>(0, 0, 0);
 
-    let self_sol = input_buffer[idx];
     let self_vol = self_sol.y;
     var next_id = self_sol.x;
     var next_vol = self_vol;
@@ -714,7 +723,7 @@ fn main(
 
     let out_sol = vec4<f32>(next_id, next_vol, next_age, next_sleep);
     if (any(abs(out_sol - self_sol) > vec4<f32>(0.0001))) {
-        output_buffer[idx] = out_sol;
+        write_sol(idx, out_sol);
     }
 }
 "))

@@ -297,9 +297,15 @@ fn main(
 ;; Skips global RMW store whenever |sv.y - target_y| <= 0.05 (~85-95% write traffic cut!)
 (def edt-solid-z-wgsl
   (String.append &edt-common-wgsl "
-@group(0) @binding(0) var<storage, read>       edt_xy_in: array<f32>;
-@group(0) @binding(1) var<storage, read_write> solid_rw:  array<vec4<f32>>;
-@group(0) @binding(2) var<uniform>             u:         Uniforms;
+@group(0) @binding(0) var<storage, read>       edt_xy_in:      array<f32>;
+@group(0) @binding(1) var<storage, read_write> solid_rw:       array<vec4<f32>>;
+@group(0) @binding(2) var<uniform>             u:              Uniforms;
+@group(0) @binding(3) var<storage, read_write> voxel_half_out: array<vec2<u32>>;
+
+fn write_edt_sol(idx: u32, v: vec4<f32>) {
+    solid_rw[idx] = v;
+    voxel_half_out[idx] = vec2<u32>(pack2x16float(v.xy), pack2x16float(v.zw));
+}
 
 var<workgroup> sh_f:  array<f32, 1280>;
 var<workgroup> sh_vz: array<u32, 1280>;
@@ -371,7 +377,7 @@ fn main(
                 let sv = solid_rw[s_idx];
                 let target_y = select(96.0, -96.0, sv.y <= 0.0);
                 if (abs(sv.y - target_y) > 0.05) {
-                    solid_rw[s_idx] = vec4<f32>(sv.x, target_y, sv.z, sv.w);
+                    write_edt_sol(s_idx, vec4<f32>(sv.x, target_y, sv.z, sv.w));
                 }
             }
         } else {
@@ -398,7 +404,7 @@ fn main(
                 if (d_edt > 1.35 || abs(y_orig) > 1.65) {
                     let target_y = select(1.0, -1.0, y_orig <= 0.0) * max(d_edt, 0.04);
                     if (abs(y_orig - target_y) > 0.05) {
-                        solid_rw[s_idx] = vec4<f32>(sv.x, target_y, sv.z, sv.w);
+                        write_edt_sol(s_idx, vec4<f32>(sv.x, target_y, sv.z, sv.w));
                     }
                 }
             }

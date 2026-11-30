@@ -1,21 +1,49 @@
 ;; =============================================================================
-;; shaders/sim/pack_and_copy.carp — f32->f16 3D Texture Pack & Chunk Staging Copy
+;; shaders/sim/pack_and_copy.carp — 32^3 Chunk Staging Copy & Scoped f16 Pack
 ;; =============================================================================
 
-(def pack-wgsl
-  "@group(0) @binding(0) var<storage, read>       voxel_gpu_buffer: array<vec4<f32>>;
-@group(0) @binding(1) var<storage, read_write> voxel_half_buffer: array<vec2<u32>>;
+(def pack-chunk-wgsl
+  "struct Params {
+    offset_x: f32,
+    offset_y: f32,
+    offset_z: f32,
+    _pad: f32,
+}
+
+@group(0) @binding(0) var<storage, read>       voxel_gpu_buffer:  array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read>       liquid_gpu_buffer: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read>       gas_gpu_buffer:    array<vec4<f32>>;
+@group(0) @binding(3) var<uniform>             p:                 Params;
+@group(0) @binding(4) var<storage, read_write> voxel_half_out:    array<vec2<u32>>;
+@group(0) @binding(5) var<storage, read_write> liquid_half_out:   array<vec2<u32>>;
+@group(0) @binding(6) var<storage, read_write> gas_half_out:      array<vec2<u32>>;
+@group(0) @binding(7) var<storage, read_write> light_half_out:    array<vec2<u32>>;
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let idx = global_id.x;
-    if (idx >= 4096000u) { return; }
+    if (idx >= 32768u) { return; }
 
-    let val = voxel_gpu_buffer[idx];
-    let p1 = pack2x16float(val.xy);
-    let p2 = pack2x16float(val.zw);
+    let lx = idx % 32u;
+    let ly = (idx / 32u) % 32u;
+    let lz = idx / 1024u;
+    let gx = (u32(p.offset_x) + lx) % 160u;
+    let gy = (u32(p.offset_y) + ly) % 160u;
+    let gz = (u32(p.offset_z) + lz) % 160u;
+    let g_idx = gx + gy * 160u + gz * 25600u;
 
-    voxel_half_buffer[idx] = vec2<u32>(p1, p2);
+    let v = voxel_gpu_buffer[g_idx];
+    voxel_half_out[g_idx] = vec2<u32>(pack2x16float(v.xy), pack2x16float(v.zw));
+
+    let l = liquid_gpu_buffer[g_idx];
+    liquid_half_out[g_idx] = vec2<u32>(pack2x16float(l.xy), pack2x16float(l.zw));
+
+    let g = gas_gpu_buffer[g_idx];
+    gas_half_out[g_idx] = vec2<u32>(pack2x16float(g.xy), pack2x16float(g.zw));
+
+    if (p._pad < 0.5 || p._pad > 1.5) {
+        light_half_out[g_idx] = vec2<u32>(0u, 0u);
+    }
 }
 ")
 

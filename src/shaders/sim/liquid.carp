@@ -42,6 +42,18 @@ fn get_liq_props(id: f32) -> LiquidProps {
 @group(0) @binding(7) var gas_texture:         texture_3d<f32>;
 @group(0) @binding(8) var vel_texture:         texture_3d<f32>;
 @group(0) @binding(9) var media_texture:       texture_3d<f32>;
+@group(0) @binding(10) var<storage, read_write> liquid_half_out: array<vec2<u32>>;
+@group(0) @binding(11) var<storage, read_write> voxel_half_out:  array<vec2<u32>>;
+
+fn write_liq(idx: u32, v: vec4<f32>) {
+    output_buffer[idx] = v;
+    liquid_half_out[idx] = vec2<u32>(pack2x16float(v.xy), pack2x16float(v.zw));
+}
+
+fn write_sol_from_liq(idx: u32, v: vec4<f32>) {
+    solid_buffer[idx] = v;
+    voxel_half_out[idx] = vec2<u32>(pack2x16float(v.xy), pack2x16float(v.zw));
+}
 
 fn positive_mod(n: i32, m: i32) -> i32 {
     let r = n % m;
@@ -243,11 +255,14 @@ fn main(
     // Dummy reads to prevent compiler from optimizing out unused bindings
     let dummy_val = input_buffer[0] + solid_buffer[0] + vec4<f32>(bitcast<f32>(registry_data[0])) + textureLoad(vel_texture, vec3<i32>(0), 0) + textureLoad(media_texture, vec3<i32>(0), 0);
     if (dummy_val.x > 999999.0) {
-        output_buffer[idx] = textureLoad(gas_texture, vec3<i32>(0), 0);
+        write_liq(idx, textureLoad(gas_texture, vec3<i32>(0), 0));
     }
 
     if (is_slot_unstreamed_u(ip, u.solid_params, u.win_mask)) {
-        output_buffer[idx] = vec4<f32>(0.0, 0.0, 0.0, 10.0);
+        let ul = textureLoad(liquid_texture, ip, 0);
+        if (ul.w < 9.5 || ul.y > 0.0) {
+            write_liq(idx, vec4<f32>(0.0, 0.0, 0.0, 10.0));
+        }
         return;
     }
     let win_min = get_win_min();
@@ -269,7 +284,7 @@ fn main(
         // Fast exit for all buried/dry biome solids (Obsidian, Glass, Sulfur, Coal, Crystal, Stone, Seal, Bedrock, etc.): 0 neighbor loads!
         if (abs_sid < 0.5 || abs_sid == 255.0 || (!can_ss_melt && no_fluid_adj)) {
             if (prev_l_sol.w < 9.5 || prev_l_sol.y > 0.0) {
-                output_buffer[idx] = vec4<f32>(0.0, 0.0, 0.0, 10.0);
+                write_liq(idx, vec4<f32>(0.0, 0.0, 0.0, 10.0));
             }
             return;
         }
@@ -309,9 +324,9 @@ fn main(
             }
         }
         if (melt_liq_id > 0.5) {
-            output_buffer[idx] = vec4<f32>(melt_liq_id, 0.95, 0.0, 0.0);
+            write_liq(idx, vec4<f32>(melt_liq_id, 0.95, 0.0, 0.0));
         } else if (prev_l_sol.w < 9.5 || prev_l_sol.y > 0.0) {
-            output_buffer[idx] = vec4<f32>(0.0, 0.0, 0.0, 10.0);
+            write_liq(idx, vec4<f32>(0.0, 0.0, 0.0, 10.0));
         }
         return;
     }
@@ -341,7 +356,7 @@ fn main(
             }
             if (!act_near) {
                 if (self_liq.w < 9.5 || self_liq.x != 0.0) {
-                    output_buffer[idx] = vec4<f32>(0.0, 0.0, 0.0, 10.0);
+                    write_liq(idx, vec4<f32>(0.0, 0.0, 0.0, 10.0));
                 }
                 return;
             }
@@ -370,7 +385,7 @@ fn main(
         }
         if (!act_pos) {
             if (self_liq.w < 9.5 || self_liq.x != 0.0) {
-                output_buffer[idx] = vec4<f32>(0.0, 0.0, 0.0, 10.0);
+                write_liq(idx, vec4<f32>(0.0, 0.0, 0.0, 10.0));
             }
             return;
         }
@@ -672,7 +687,7 @@ fn main(
                 if (rx0.x > 0.5 && rx0.x < 256.0) {
                     let self_s_idx = u32(ip.x) + u32(ip.y) * 160u + u32(ip.z) * 25600u;
                     let is_gran = (registry_data[clamp(u32(round(rx0.x)), 0u, 255u) * 8u + 7u] & TAG_GRANULAR) != 0u;
-                    solid_buffer[self_s_idx] = vec4<f32>(select(rx0.x, -rx0.x, is_gran), select(-1.0, -0.5, is_gran), 0.0, 0.0);
+                    write_sol_from_liq(self_s_idx, vec4<f32>(select(rx0.x, -rx0.x, is_gran), select(-1.0, -0.5, is_gran), 0.0, 0.0));
                     next_id = 0.0; next_vol = 0.0;
                 } else if (rx0.x >= 256.0 && rx0.x < 512.0) {
                     next_id = rx0.x - 256.0;
@@ -708,7 +723,7 @@ fn main(
                     if (rx.x > 0.5 && rx.x < 256.0) { // Spawning Solid (granular precipitate vs cohesive block)
                         let self_s_idx = u32(ip.x) + u32(ip.y) * 160u + u32(ip.z) * 25600u;
                         let is_gran = (registry_data[clamp(u32(round(rx.x)), 0u, 255u) * 8u + 7u] & TAG_GRANULAR) != 0u;
-                        solid_buffer[self_s_idx] = vec4<f32>(select(rx.x, -rx.x, is_gran), select(-1.0, -0.5, is_gran), 0.0, 0.0);
+                        write_sol_from_liq(self_s_idx, vec4<f32>(select(rx.x, -rx.x, is_gran), select(-1.0, -0.5, is_gran), 0.0, 0.0));
                         next_id = 0.0; next_vol = 0.0;
                     } else if (rx.x >= 256.0 && rx.x < 512.0) { // Becoming another Liquid
                         next_id = rx.x - 256.0;
@@ -733,7 +748,7 @@ fn main(
                     if (rx.x > 0.5 && rx.x < 256.0) { 
                         let self_s_idx = u32(ip.x) + u32(ip.y) * 160u + u32(ip.z) * 25600u;
                         let is_gran = (registry_data[clamp(u32(round(rx.x)), 0u, 255u) * 8u + 7u] & TAG_GRANULAR) != 0u;
-                        solid_buffer[self_s_idx] = vec4<f32>(select(rx.x, -rx.x, is_gran), select(-1.0, -0.5, is_gran), 0.0, 0.0);
+                        write_sol_from_liq(self_s_idx, vec4<f32>(select(rx.x, -rx.x, is_gran), select(-1.0, -0.5, is_gran), 0.0, 0.0));
                         next_id = 0.0; next_vol = 0.0;
                     } else if (rx.x >= 256.0 && rx.x < 512.0) { 
                         next_id = rx.x - 256.0;
@@ -758,7 +773,7 @@ fn main(
                     if (rx.x > 0.5 && rx.x < 256.0) { 
                         let self_s_idx = u32(ip.x) + u32(ip.y) * 160u + u32(ip.z) * 25600u;
                         let is_gran = (registry_data[clamp(u32(round(rx.x)), 0u, 255u) * 8u + 7u] & TAG_GRANULAR) != 0u;
-                        solid_buffer[self_s_idx] = vec4<f32>(select(rx.x, -rx.x, is_gran), select(-1.0, -0.5, is_gran), 0.0, 0.0);
+                        write_sol_from_liq(self_s_idx, vec4<f32>(select(rx.x, -rx.x, is_gran), select(-1.0, -0.5, is_gran), 0.0, 0.0));
                         next_id = 0.0; next_vol = 0.0;
                     } else if (rx.x >= 256.0 && rx.x < 512.0) { 
                         next_id = rx.x - 256.0;
@@ -869,7 +884,7 @@ fn main(
 
     let out_liq = vec4<f32>(next_id, next_vol, next_age, next_sleep);
     if (any(abs(out_liq - self_liq) > vec4<f32>(0.0001))) {
-        output_buffer[idx] = out_liq;
+        write_liq(idx, out_liq);
     }
 }
 "))
