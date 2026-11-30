@@ -275,6 +275,17 @@ fn is_bh_within_u(wp: vec3<f32>, bh_pos: array<vec4<f32>, 4>, r_mul: f32, r_add:
     }
     return false;
 }
+
+fn brick4_ip(wg_x: u32, lane: u32) -> vec3<i32> {
+    let bx = wg_x % 40u;
+    let by = (wg_x / 40u) % 40u;
+    let bz = wg_x / 1600u;
+    return vec3<i32>(
+        i32(bx * 4u + (lane & 3u)),
+        i32(by * 4u + ((lane >> 2u) & 3u)),
+        i32(bz * 4u + (lane >> 4u))
+    );
+}
 ")
 
 (def wgsl-uniforms-struct "
@@ -550,9 +561,13 @@ fn get_world_pos(ip: vec3<i32>, _cam_pos: vec3<f32>) -> vec3<f32> {
 }
 
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let idx = global_id.x;
-    if (idx >= 4096000u) { return; }
+fn main(
+    @builtin(workgroup_id)        wg_id:    vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>
+) {
+    if (wg_id.x >= 64000u) { return; }
+    let ip = brick4_ip(wg_id.x, local_id.x);
+    let idx = u32(ip.x) + u32(ip.y) * 160u + u32(ip.z) * 25600u;
 
     // Dummy reads to prevent compiler from optimizing out unused bindings
     let dummy_val = input_buffer[0] + solid_buffer[0] + vec4<f32>(bitcast<f32>(registry_data[0])) + textureLoad(vel_texture, vec3<i32>(0), 0) + textureLoad(media_texture, vec3<i32>(0), 0);
@@ -560,10 +575,6 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         output_buffer[idx] = textureLoad(gas_texture, vec3<i32>(0), 0);
     }
 
-    let x = idx % 160u;
-    let y = (idx / 160u) % 160u;
-    let z = idx / 25600u;
-    let ip = vec3<i32>(i32(x), i32(y), i32(z));
     if (is_slot_unstreamed_u(ip, u.solid_params, u.win_mask)) {
         output_buffer[idx] = vec4<f32>(0.0, 0.0, 0.0, 10.0);
         return;
@@ -581,10 +592,11 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
     if (is_sol_block) {
         let prev_l_sol = textureLoad(liquid_texture, ip, 0);
-        let abs_sid = abs(sol_id);
-        let inert_rock = (abs_sid <= 2.5) || (abs_sid == 18.0) || (abs_sid == 255.0);
-        // Fast exit for buried rock (< -1.35m) or dry Stone/Soil far from any liquid/gas (> 6m): 0 neighbor loads!
-        if ((sol_val.y < -1.35 && inert_rock) || (far_from_media && inert_rock)) {
+        let abs_sid = round(abs(sol_id));
+        let can_ss_melt = (abs_sid == 8.0) || (abs_sid == 10.0) || (abs_sid == 21.0) || (abs_sid == 28.0);
+        let no_fluid_adj = (sol_val.y < -1.35) || far_from_media;
+        // Fast exit for all buried/dry biome solids (Obsidian, Glass, Sulfur, Coal, Crystal, Stone, Seal, Bedrock, etc.): 0 neighbor loads!
+        if (abs_sid < 0.5 || abs_sid == 255.0 || (!can_ss_melt && no_fluid_adj)) {
             if (prev_l_sol.w < 9.5 || prev_l_sol.y > 0.0) {
                 output_buffer[idx] = vec4<f32>(0.0, 0.0, 0.0, 10.0);
             }
@@ -592,25 +604,26 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         }
         // Solid -> Liquid Hand-Off: if this solid voxel is melting/reacting into a Liquid (256 <= rx.x < 512), spawn that liquid!
         var melt_liq_id = 0.0;
-        if (abs_sid > 0.5 && abs_sid != 255.0) {
-            let rx_hash_l = fract(sin(dot(vec3<f32>(ip), vec3<f32>(12.9898, 78.233, 37.719)) + floor(u.time * 60.0) * 1.17) * 43758.5453);
-            let s_id_u = clamp(u32(round(abs_sid)), 0u, 255u);
-            let s_tough = bitcast<f32>(registry_data[s_id_u * 8u + 6u]);
-            let rx_prob = clamp(1.25 / max(s_tough, 0.8), 0.12, 1.0);
-            if (rx_hash_l < rx_prob) {
-                let s_dirs = array<vec3<i32>, 6>(
-                    vec3<i32>(1,0,0), vec3<i32>(-1,0,0),
-                    vec3<i32>(0,1,0), vec3<i32>(0,-1,0),
-                    vec3<i32>(0,0,1), vec3<i32>(0,0,-1)
-                );
-                for (var si = 0u; si < 6u; si++) {
-                    let sd = s_dirs[si];
-                    if (!step_in_window(ip, sd, win_min)) { continue; }
-                    let ns = get_solid(ip, sd, win_min);
-                    if (ns.y <= 0.0 && abs(ns.x) > 0.5) {
-                        let rx = get_reaction(abs_sid, 0u, abs(ns.x), 0u);
-                        if (rx.x >= 256.0 && rx.x < 512.0) { melt_liq_id = rx.x - 256.0; break; }
-                    }
+        let rx_hash_l = fract(sin(dot(vec3<f32>(ip), vec3<f32>(12.9898, 78.233, 37.719)) + floor(u.time * 60.0) * 1.17) * 43758.5453);
+        let s_id_u = clamp(u32(abs_sid), 0u, 255u);
+        let s_tough = bitcast<f32>(registry_data[s_id_u * 8u + 6u]);
+        let rx_prob = clamp(1.25 / max(s_tough, 0.8), 0.12, 1.0);
+        if (rx_hash_l < rx_prob) {
+            let s_dirs = array<vec3<i32>, 6>(
+                vec3<i32>(1,0,0), vec3<i32>(-1,0,0),
+                vec3<i32>(0,1,0), vec3<i32>(0,-1,0),
+                vec3<i32>(0,0,1), vec3<i32>(0,0,-1)
+            );
+            for (var si = 0u; si < 6u; si++) {
+                let sd = s_dirs[si];
+                if (!step_in_window(ip, sd, win_min)) { continue; }
+                let ns = get_solid(ip, sd, win_min);
+                let ns_abs = round(abs(ns.x));
+                if (ns.y <= 0.0 && ns_abs > 0.5 && ns_abs != abs_sid) {
+                    let rx = get_reaction(abs_sid, 0u, ns_abs, 0u);
+                    if (rx.x >= 256.0 && rx.x < 512.0) { melt_liq_id = rx.x - 256.0; break; }
+                }
+                if (!no_fluid_adj) {
                     let nl = get_liquid(ip, sd, win_min);
                     if (nl.y > 0.05 && nl.x > 0.5) {
                         let rx = get_reaction(abs_sid, 0u, nl.x, 256u);
@@ -1387,9 +1400,13 @@ fn eval_law_tg_gas(world_p: vec3<f32>, active_tg: bool) -> vec2<f32> {
 }
 
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let idx = global_id.x;
-    if (idx >= 4096000u) { return; }
+fn main(
+    @builtin(workgroup_id)        wg_id:    vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>
+) {
+    if (wg_id.x >= 64000u) { return; }
+    let ip = brick4_ip(wg_id.x, local_id.x);
+    let idx = u32(ip.x) + u32(ip.y) * 160u + u32(ip.z) * 25600u;
 
     // Dummy reads to prevent compiler from optimizing out unused bindings
     let dummy_val = input_buffer[0] + solid_buffer[0] + vec4<f32>(bitcast<f32>(registry_data[0])) + textureLoad(vel_texture, vec3<i32>(0), 0) + textureLoad(media_texture, vec3<i32>(0), 0);
@@ -1397,10 +1414,6 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         output_buffer[idx] = textureLoad(liquid_texture, vec3<i32>(0), 0);
     }
 
-    let x = idx % 160u;
-    let y = (idx / 160u) % 160u;
-    let z = idx / 25600u;
-    let ip = vec3<i32>(i32(x), i32(y), i32(z));
     if (is_slot_unstreamed_u(ip, u.solid_params, u.win_mask)) {
         output_buffer[idx] = vec4<f32>(0.0, 0.0, 0.0, 10.0);
         return;
@@ -2365,14 +2378,14 @@ fn claim_source(e_ip: vec3<i32>, win_min: vec3<i32>, tick: f32, active_tg: bool)
 }
 
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let idx = global_id.x;
-    if (idx >= 4096000u) { return; }
+fn main(
+    @builtin(workgroup_id)        wg_id:    vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>
+) {
+    if (wg_id.x >= 64000u) { return; }
+    let ip = brick4_ip(wg_id.x, local_id.x);
+    let idx = u32(ip.x) + u32(ip.y) * 160u + u32(ip.z) * 25600u;
 
-    let x = idx % 160u;
-    let y = (idx / 160u) % 160u;
-    let z = idx / 25600u;
-    let ip = vec3<i32>(i32(x), i32(y), i32(z));
     if (is_slot_unstreamed_u(ip, u.solid_params, u.win_mask)) {
         output_buffer[idx] = vec4<f32>(0.0, 96.0, 0.0, 10.0);
         return;
@@ -2392,12 +2405,14 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
     let wp_s = get_world_pos(ip, u.cam_pos.xyz) + vec3<f32>(0.5);
     let vox_cnt_s = min(u32(round(u.match_info.z)), 64u);
+    let brush_sol = u.hit_pos.w > 0.5 && abs(u.solid_params.x) > 0.5 && distance(wp_s, u.hit_pos.xyz) <= (u.brush_radius + 8.8);
 
-    // Fast Open-Sky (>2.2m from any solid/sand) & Deep Cohesive Rock (<-1.45m interior Stone/Soil/Seal/Bedrock) Exit:
-    // Skips 7x vel_texture loads + 6x Z-strided input_buffer loads + 65.5 MB redundant store across ~85% of the 160^3 window!
-    if (next_sleep >= 10.0 && u.hit_pos.w < 0.5) {
+    // Fast Open-Sky (>2.2m from any solid/sand) & Deep Cohesive Rock (<-1.45m interior Stone/Soil/Obsidian/Glass/Crystal/Bedrock) Exit:
+    if (next_sleep >= 10.0 && !brush_sol) {
         let open_sky_fast = (self_vol > 2.2) && (abs(self_sol.x) < 0.1);
-        let deep_rock_fast = (self_sol.x > 0.5) && (self_vol < -1.45) && (self_sol.x <= 2.5 || self_sol.x == 18.0 || self_sol.x == 255.0) && !is_bh_within_u(wp_s, u.bh_pos, 24.5, 10.5);
+        let sid_r = round(self_sol.x);
+        let ss_reactive = (sid_r == 4.0) || (sid_r == 5.0) || (sid_r == 8.0) || (sid_r == 10.0) || (sid_r == 13.0) || (sid_r == 18.0) || (sid_r == 21.0) || (sid_r == 23.0) || (sid_r == 24.0) || (sid_r >= 26.0 && sid_r <= 28.0);
+        let deep_rock_fast = (self_sol.x > 0.5) && (self_vol < -1.45) && !ss_reactive && !is_bh_within_u(wp_s, u.bh_pos, 24.5, 10.5);
         if (open_sky_fast || deep_rock_fast) {
             var vox_hit_fast = false;
             for (var vi = 0u; vi < vox_cnt_s; vi++) {
@@ -2420,7 +2435,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let self_gv = effective_grain_vel(ip, win_min);
     let wind_wake = dot(self_gv.xyz, self_gv.xyz) > 2.25 || abs(self_gv.w) > 1.80;
 
-    if (next_sleep >= 10.0 && !wind_wake) {
+    if (next_sleep >= 10.0 && !wind_wake && !brush_sol) {
         let n1 = get_solid(ip, vec3<i32>(-1,0,0), win_min).w;
         let n2 = get_solid(ip, vec3<i32>(1,0,0), win_min).w;
         let n3 = get_solid(ip, vec3<i32>(0,-1,0), win_min).w;
@@ -2451,7 +2466,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 break;
             }
         }
-        if (n1 >= 10.0 && n2 >= 10.0 && n3 >= 10.0 && n4 >= 10.0 && n5 >= 10.0 && n6 >= 10.0 && u.hit_pos.w == 0.0 && !match_near && !vox_near && !law_near) {
+        if (n1 >= 10.0 && n2 >= 10.0 && n3 >= 10.0 && n4 >= 10.0 && n5 >= 10.0 && n6 >= 10.0 && !match_near && !vox_near && !law_near) {
              return;
         }
     }
@@ -2898,14 +2913,14 @@ fn unpack_air_rec(f: vec4<f32>) -> vec4<f32> {
 }
 
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let idx = global_id.x;
-    if (idx >= 4096000u) { return; }
+fn main(
+    @builtin(workgroup_id)        wg_id:    vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>
+) {
+    if (wg_id.x >= 64000u) { return; }
+    let ip = brick4_ip(wg_id.x, local_id.x);
+    let idx = u32(ip.x) + u32(ip.y) * 160u + u32(ip.z) * 25600u;
 
-    let x = idx % 160u;
-    let y = (idx / 160u) % 160u;
-    let z = idx / 25600u;
-    let ip = vec3<i32>(i32(x), i32(y), i32(z));
     if (is_slot_unstreamed_u(ip, u.solid_params, u.win_mask)) {
         field_out[idx] = vec4<f32>(0.0);
         light_buffer[idx] = vec4<f32>(0.0);
@@ -2921,9 +2936,21 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     if (dummy_val < -99999.0) { return; }
 
     let raw_sol = textureLoad(solid_texture, ip, 0);
+    let raw_vel = textureLoad(vel_texture, ip, 0);
+    let self_f = field_in[idx];
+
+    // Wave64-Coherent Deep Buried Rock Stagger Exit (7/8 of 4x4x4 bricks skip all 14 Z-strided GDDR5 reads when >2.8m inside inert rock!)
+    let tick_f = u32(select(floor(u.time * 60.0), u.pad2, u.pad2 > 0.5));
+    if (((wg_id.x + tick_f) & 7u) != 0u && sol.y <= 0.0 && sol.x > 0.5 && raw_sol.g <= -2.8 && abs(raw_sol.b) < 0.01 && raw_vel.w < 4.0 && self_f.w > 0.5) {
+        let sid_f = clamp(u32(round(sol.x)), 0u, 255u);
+        let tags_f = registry_data[sid_f * 8u + 7u];
+        if ((tags_f & TAG_LUMINESCENT) == 0u && sid_f != 5u && sid_f != 7u && sid_f != 12u && sid_f != 16u && !is_bh_within_u(world_p, u.bh_pos, 30.5, 14.0)) {
+            return;
+        }
+    }
+
     let raw_liq = textureLoad(liquid_texture, ip, 0);
     let raw_gas = textureLoad(gas_texture, ip, 0);
-    let raw_vel = textureLoad(vel_texture, ip, 0);
     let liq_id_u = clamp(u32(round(abs(raw_liq.r))), 0u, 255u);
     let gas_id_u = clamp(u32(round(abs(raw_gas.r))), 0u, 255u);
 
@@ -2939,7 +2966,6 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     var air_voltage: f32 = 0.0;
     var emit_darklight: bool = false;
     var law_flare: f32 = 0.0;
-    let self_f = field_in[idx];
 
     if (sol.y <= 0.0 && sol.x <= 0.0) {
         // Falling Sand or empty interior voxel: keep field_out zeroed so it never leaks into Air or Solid passes!
@@ -3992,28 +4018,28 @@ fn is_solid_ip(c_ip: vec3<i32>) -> bool {
     return textureLoad(solid_texture, c_ip, 0).g * 0.5 < 0.008;
 }
 
-fn load_vel_air(lp_c: vec3<i32>, win_min: vec3<i32>) -> vec4<f32> {
+fn load_vel_air(lp_c: vec3<i32>, win_min: vec3<i32>, check_solid: bool) -> vec4<f32> {
     let c_ip = (win_min + lp_c) % 160;
     let rv = textureLoad(vel_texture, c_ip, 0);
-    if (is_solid_ip(c_ip)) {
+    if (check_solid && is_solid_ip(c_ip)) {
         if (rv.w >= 4.3) { return vec4<f32>(0.0, 0.0, 0.0, rv.w); }
         return vec4<f32>(0.0);
     }
     return rv;
 }
 
-fn sample_vel_trilinear(back_lp: vec3<f32>, win_min: vec3<i32>) -> vec4<f32> {
+fn sample_vel_trilinear(back_lp: vec3<f32>, win_min: vec3<i32>, check_solid: bool) -> vec4<f32> {
     let b0 = clamp(back_lp - vec3<f32>(0.5), vec3<f32>(1.0), vec3<f32>(157.999));
     let i0 = vec3<i32>(floor(b0));
     let f = b0 - vec3<f32>(i0);
-    let c000 = load_vel_air(i0 + vec3<i32>(0, 0, 0), win_min);
-    let c100 = load_vel_air(i0 + vec3<i32>(1, 0, 0), win_min);
-    let c010 = load_vel_air(i0 + vec3<i32>(0, 1, 0), win_min);
-    let c110 = load_vel_air(i0 + vec3<i32>(1, 1, 0), win_min);
-    let c001 = load_vel_air(i0 + vec3<i32>(0, 0, 1), win_min);
-    let c101 = load_vel_air(i0 + vec3<i32>(1, 0, 1), win_min);
-    let c011 = load_vel_air(i0 + vec3<i32>(0, 1, 1), win_min);
-    let c111 = load_vel_air(i0 + vec3<i32>(1, 1, 1), win_min);
+    let c000 = load_vel_air(i0 + vec3<i32>(0, 0, 0), win_min, check_solid);
+    let c100 = load_vel_air(i0 + vec3<i32>(1, 0, 0), win_min, check_solid);
+    let c010 = load_vel_air(i0 + vec3<i32>(0, 1, 0), win_min, check_solid);
+    let c110 = load_vel_air(i0 + vec3<i32>(1, 1, 0), win_min, check_solid);
+    let c001 = load_vel_air(i0 + vec3<i32>(0, 0, 1), win_min, check_solid);
+    let c101 = load_vel_air(i0 + vec3<i32>(1, 0, 1), win_min, check_solid);
+    let c011 = load_vel_air(i0 + vec3<i32>(0, 1, 1), win_min, check_solid);
+    let c111 = load_vel_air(i0 + vec3<i32>(1, 1, 1), win_min, check_solid);
     let cx00 = mix(c000, c100, f.x);
     let cx10 = mix(c010, c110, f.x);
     let cx01 = mix(c001, c101, f.x);
@@ -4044,9 +4070,13 @@ fn sample_curl_64(q: vec3<f32>) -> vec3<f32> {
 }
 
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let idx = global_id.x;
-    if (idx >= 4096000u) { return; }
+fn main(
+    @builtin(workgroup_id)        wg_id:    vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>
+) {
+    if (wg_id.x >= 64000u) { return; }
+    let ip = brick4_ip(wg_id.x, local_id.x);
+    let idx = u32(ip.x) + u32(ip.y) * 160u + u32(ip.z) * 25600u;
 
     let dummy = u.time + textureLoad(solid_texture, vec3<i32>(0), 0).x +
                 textureLoad(liquid_texture, vec3<i32>(0), 0).x +
@@ -4059,10 +4089,6 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         return;
     }
 
-    let x = idx % 160u;
-    let y = (idx / 160u) % 160u;
-    let z = idx / 25600u;
-    let ip = vec3<i32>(i32(x), i32(y), i32(z));
     if (is_slot_unstreamed_u(ip, u.solid_params, u.win_mask)) {
         vel_out[idx] = vec4<f32>(0.0);
         return;
@@ -4082,7 +4108,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let self_v  = textureLoad(vel_texture, ip, 0);
     if (raw_sol.g * 0.5 < 0.008) {
         let s_early = round(abs(raw_sol.r));
-        let can_det_sol = s_early > 2.5 && s_early != 6.0 && s_early != 18.0 && s_early != 255.0;
+        let can_det_sol = (s_early == 7.0 || s_early == 12.0 || s_early == 20.0) && raw_sol.g > -1.45;
         if (!can_det_sol) {
             if (any(abs(self_v) > vec4<f32>(0.0001))) {
                 vel_out[idx] = vec4<f32>(0.0);
@@ -4231,7 +4257,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     var adv = adv_base;
     if (dot(adv_base.xyz, adv_base.xyz) > 0.000016) {
         let back_lp = clamp(p_local - adv_base.xyz * (0.65 * time_scale), vec3<f32>(1.5), vec3<f32>(158.5));
-        adv = sample_vel_trilinear(back_lp, win_min);
+        adv = sample_vel_trilinear(back_lp, win_min, raw_sol.g < 2.5);
     }
     adv.w = min(adv.w, 3.6);
 
@@ -4275,7 +4301,8 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 if (u.mancer_pos[mk].w > 0.05 && abs(u.mancer_mat[mk].z) > 0.15) { baro_active = true; break; }
             }
             if (!baro_active) {
-                if (world_p.y > 24.0) {
+                let tick_v = u32(select(floor(u.time * 60.0), u.pad2, u.pad2 > 0.5));
+                if (world_p.y > 24.0 || ((wg_id.x + tick_v) & 7u) != 0u) {
                     return;
                 }
                 let p_nbr_max = max(
@@ -5710,14 +5737,20 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 @group(0) @binding(4) var solid_texture:       texture_3d<f32>;
 
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let idx = global_id.x;
-    if (idx >= 4096000u) { return; }
-
-    let x = i32(idx % 160u);
-    let y = i32((idx / 160u) % 160u);
-    let z = i32(idx / 25600u);
-    let ip = vec3<i32>(x, y, z);
+fn main(
+    @builtin(workgroup_id)        wg_id:    vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>
+) {
+    if (wg_id.x >= 64000u) { return; }
+    let bx = wg_id.x % 40u;
+    let by = (wg_id.x / 40u) % 40u;
+    let bz = wg_id.x / 1600u;
+    let ip = vec3<i32>(
+        i32(bx * 4u + (local_id.x & 3u)),
+        i32(by * 4u + ((local_id.x >> 2u) & 3u)),
+        i32(bz * 4u + (local_id.x >> 4u))
+    );
+    let idx = u32(ip.x) + u32(ip.y) * 160u + u32(ip.z) * 25600u;
 
     if (is_slot_unstreamed_u(ip, u.solid_params, u.win_mask)) {
         light_half_out[idx] = vec2<u32>(0u, 0u);

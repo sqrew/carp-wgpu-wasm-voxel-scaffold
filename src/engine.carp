@@ -159,6 +159,29 @@
       (VoxelQueue.set-count! vq 0)
       (VoxelQueue.set-wake-count! vq 0)))
 
+  (defn clear-phase-actions! [vq even-step?]
+    (let [cnt @(VoxelQueue.count vq)
+          vpos (VoxelQueue.pos vq)
+          vact (VoxelQueue.act vq)
+          keep-cnt 0]
+      (do
+        (when even-step?
+          (VoxelQueue.set-wake-count! vq 0))
+        (for [i 0 cnt]
+          (let [src (* i 4)
+                mat-abs (Float.abs @(Array.unsafe-nth vact src))
+                keep? (if even-step? (< mat-abs 255.5f) (>= mat-abs 255.5f))]
+            (when keep?
+              (let [dst (* keep-cnt 4)]
+                (do
+                  (when (/= dst src)
+                    (for [c 0 4]
+                      (do
+                        (Array.aset! vpos (+ dst c) @(Array.unsafe-nth vpos (+ src c)))
+                        (Array.aset! vact (+ dst c) @(Array.unsafe-nth vact (+ src c))))))
+                  (set! keep-cnt (+ keep-cnt 1)))))))
+        (VoxelQueue.set-count! vq keep-cnt))))
+
   (defn enqueue-dirty-chunk! [vq qx qy qz ready-frame]
     (let [dc @(VoxelQueue.dirty-count vq)
           coords (VoxelQueue.dirty-coords vq)
@@ -2661,7 +2684,8 @@
           diag (EngineState.diag state)]
       (do
         (Engine.handle-resize platform-eng)
-        (when (or (> @(VoxelQueue.count vq) 0) (> @(VoxelQueue.expl-count vq) 0))
+        (when (and (< @(Renderer.solid-edt-dirty ren) 1)
+                   (or (> @(VoxelQueue.count vq) 0) (> @(VoxelQueue.expl-count vq) 0)))
           (Renderer.set-solid-edt-dirty! ren 1))
         (Diagnostics.start-zone! diag "Renderer & Draw")
         (EngineState.update-gpu-uniforms state))))
@@ -2679,13 +2703,14 @@
   (defn post-render! [state]
     (let [platform-eng (EngineState.eng state)
           diag (EngineState.diag state)
+          even-step? (= (Int.bit-and @(Renderer.sim-tick (EngineState.renderer state)) 1) 0)
           raf-ms (measure-raw-raf-ms!)
           ema-raf (step-raf-ema-ms! raf-ms)
           p-frames (ref-to-ptr (EngineState.frame-count state))
           curr-frames (Pointer.to-value p-frames)
           next-frames (inc curr-frames)]
       (do
-        (VoxelQueue.clear-actions! (EngineState.voxels state))
+        (VoxelQueue.clear-phase-actions! (EngineState.voxels state) even-step?)
         (Diagnostics.end-zone! diag "Renderer & Draw")
         (Engine.poll-events platform-eng)
         (Diagnostics.end-zone! diag "Total Frame Time")

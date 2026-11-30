@@ -113,8 +113,8 @@ fn intersect_box(ro: vec3<f32>, rd: vec3<f32>, box_min: vec3<f32>, box_max: vec3
 fn getShadow(ro: vec3<f32>, rd: vec3<f32>, mint: f32, maxt: f32, k: f32) -> f32 {
     var res: f32 = 1.0;
     var t = mint;
-    var ph: f32 = 1e20; // previous h
-    for (var i = 0; i < 40; i = i + 1) {
+    var ph: f32 = 1e20;
+    for (var i = 0; i < 20; i = i + 1) {
         let p = ro + rd * t;
         let wrapped_p = p - floor(p / 160.0) * 160.0;
         let uvw = clamp(wrapped_p / 160.0, vec3<f32>(0.002), vec3<f32>(0.998));
@@ -122,41 +122,35 @@ fn getShadow(ro: vec3<f32>, rd: vec3<f32>, mint: f32, maxt: f32, k: f32) -> f32 
         let h = select(raw_sg * 0.5, raw_sg * 0.88, raw_sg > 2.2);
         
         if (h < 0.008) {
-            return 0.05; // Never completely black, some scattered light
+            return 0.05;
         }
         
-        // Improved IQ Soft Shadow (prevents artifact banding on sharp edges)
         let y = (h * h) / (2.0 * ph);
         let d = sqrt(max(0.0, h * h - y * y));
         res = min(res, k * d / max(0.0, t - y));
         ph = h;
         
-        t += max(0.1, h); // Avoid marching too slowly over edges
+        t += clamp(h, 0.15, 4.8);
         if (t > maxt) {
             break;
         }
     }
-    // Boost contrast of the penumbra
     return clamp(res * res * (3.0 - 2.0 * res), 0.05, 1.0);
 }
 
 fn getAO(p: vec3<f32>, n: vec3<f32>) -> f32 {
+    let hrs = array<f32, 3>(0.30, 1.65, 3.85);
+    let wts = array<f32, 3>(1.05, 0.68, 0.42);
     var occ = 0.0;
-    var sca = 1.0;
-    // Step out significantly further. 1 voxel = 1.0 unit.
-    for (var i = 0; i < 5; i = i + 1) {
-        let hr = 0.25 + 1.25 * f32(i); // Steps: 0.25, 1.5, 2.75, 4.0, 5.25 voxels
+    for (var i = 0; i < 3; i = i + 1) {
+        let hr = hrs[i];
         let aopos = p + n * hr;
         let wrapped_p = aopos - floor(aopos / 160.0) * 160.0;
         let uvw = clamp(wrapped_p / 160.0, vec3<f32>(0.002), vec3<f32>(0.998));
         let d = textureSampleLevel(solid_texture, voxel_sampler, uvw, 0.0).g * 0.5;
-        
-        // Accumulate occlusion if the distance to surface is less than our step-out distance
-        occ += max(0.0, (hr - d)) * sca;
-        sca *= 0.7; // Falloff weight for further samples
+        occ += max(0.0, (hr - d)) * wts[i];
     }
-    // High intensity clamping for a deep, rich occlusion
-    return clamp(1.0 - occ * 0.35, 0.0, 1.0);
+    return clamp(1.0 - occ * 0.36, 0.0, 1.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -432,7 +426,7 @@ fn eval_sky_exposure(p: vec3<f32>, raw_n: vec3<f32>, box_max_y: f32) -> f32 {
     var sky_trans: f32 = 1.0;
     var t_sky: f32 = 1.10;
 
-    for (var s = 0; s < 7; s = s + 1) {
+    for (var s = 0; s < 5; s = s + 1) {
         let q = p_origin + up_dir * t_sky;
         if (q.y >= box_max_y - 1.5 || any(abs(q.xz - u.cam_pos.xz) > vec2<f32>(76.0))) {
             break;
@@ -441,17 +435,19 @@ fn eval_sky_exposure(p: vec3<f32>, raw_n: vec3<f32>, box_max_y: f32) -> f32 {
         let uvw_q = clamp(w_q / 160.0, vec3<f32>(0.002), vec3<f32>(0.998));
         let d_world = textureSampleLevel(solid_texture, voxel_sampler, uvw_q, 0.0).g;
         if (d_world < 0.12) {
-            let ip_q = vec3<i32>(clamp(w_q, vec3<f32>(0.0), vec3<f32>(159.0)));
-            var mat_q = u32(round(abs(textureLoad(solid_texture, ip_q, 0).r)));
-            if (mat_q == 0u) {
-                let ip_up = (ip_q + vec3<i32>(0, 1, 0)) % vec3<i32>(160);
-                mat_q = u32(round(abs(textureLoad(solid_texture, ip_up, 0).r)));
-            }
-            let is_canopy = (mat_q == 30u) || (mat_q == 27u) || (mat_q == 3u) || (mat_q == 29u);
-            if (is_canopy) {
-                sky_trans = max(0.50, sky_trans * 0.78);
-                t_sky = t_sky + 2.4;
-                continue;
+            if (q.y > 14.0) {
+                let ip_q = vec3<i32>(clamp(w_q, vec3<f32>(0.0), vec3<f32>(159.0)));
+                var mat_q = u32(round(abs(textureLoad(solid_texture, ip_q, 0).r)));
+                if (mat_q == 0u) {
+                    let ip_up = (ip_q + vec3<i32>(0, 1, 0)) % vec3<i32>(160);
+                    mat_q = u32(round(abs(textureLoad(solid_texture, ip_up, 0).r)));
+                }
+                let is_canopy = (mat_q == 30u) || (mat_q == 27u) || (mat_q == 3u) || (mat_q == 29u);
+                if (is_canopy) {
+                    sky_trans = max(0.50, sky_trans * 0.78);
+                    t_sky = t_sky + 2.6;
+                    continue;
+                }
             }
             sky_trans = sky_trans * smoothstep(-0.55, 0.12, d_world);
             if (sky_trans < 0.03) {
@@ -459,7 +455,7 @@ fn eval_sky_exposure(p: vec3<f32>, raw_n: vec3<f32>, box_max_y: f32) -> f32 {
                 break;
             }
         }
-        t_sky = t_sky + clamp(d_world * 0.85, 1.35, 4.8);
+        t_sky = t_sky + clamp(d_world * 0.92, 1.85, 6.5);
         if (t_sky > 28.0) {
             break;
         }
@@ -467,7 +463,7 @@ fn eval_sky_exposure(p: vec3<f32>, raw_n: vec3<f32>, box_max_y: f32) -> f32 {
     if (sky_trans > 0.03 && p.y < 64.0) {
         let far_top_y = (floor(u.cam_pos.y / 128.0) + 3.0) * 128.0 - 6.0;
         var tf_sky = max(t_sky, 28.0);
-        for (var fs = 0; fs < 3; fs = fs + 1) {
+        for (var fs = 0; fs < 2; fs = fs + 1) {
             let qf = p_origin + up_dir * tf_sky;
             if (qf.y >= far_top_y) { break; }
             let df = textureSampleLevel(far_solid_texture, detail_sampler, fract(qf * (1.0 / 640.0)), 0.0).g;
@@ -478,7 +474,7 @@ fn eval_sky_exposure(p: vec3<f32>, raw_n: vec3<f32>, box_max_y: f32) -> f32 {
                     break;
                 }
             }
-            tf_sky = tf_sky + clamp(df * 0.75, 6.0, 24.0);
+            tf_sky = tf_sky + clamp(df * 0.85, 8.0, 28.0);
         }
     }
     return base_sky * sky_trans;
@@ -487,7 +483,7 @@ fn eval_sky_exposure(p: vec3<f32>, raw_n: vec3<f32>, box_max_y: f32) -> f32 {
 // Continuous 2-octave ridged sub-voxel SDF erosion (0.30m .. 1.8m wavelengths; note d_vox = val.g * 0.5):
 // Carves crisp ~20cm rock teeth & ledges while tapering inward carve to 0 by d_vox <= -0.085 so thin ridges NEVER tunnel!
 fn eval_subvoxel_crag_sdf(p: vec3<f32>, d_vox: f32, t_ray: f32) -> f32 {
-    let dist_fade = smoothstep(44.0, 10.0, t_ray) * smoothstep(0.36, 0.16, d_vox);
+    let dist_fade = smoothstep(28.0, 8.0, t_ray) * smoothstep(0.32, 0.14, d_vox);
     if (dist_fade <= 0.005 || d_vox <= -0.095) { return 0.0; }
 
     // Smoothly zero out across Abyssal Seal bands (local_y in [-192 .. -186.2]) so runic seals stay flat
@@ -503,14 +499,16 @@ fn eval_subvoxel_crag_sdf(p: vec3<f32>, d_vox: f32, t_ray: f32) -> f32 {
     let step_u = p.y * 0.82 + s1.g * 1.35;
     let shelf1 = abs(fract(step_u) - 0.5) * 0.48;
 
-    // Octave B (~0.32m .. 0.75m, rotated 37 deg + domain-warped): razor rock chips & V-clefts
-    let pr = vec3<f32>(p.x * 0.7986 - p.z * 0.6018, p.y * 1.24, p.x * 0.6018 + p.z * 0.7986);
-    let s2 = sample_spectral_3d(pr * 5.20 + vec3<f32>(s1.b, s1.g, s1.r) * 0.68);
-    let ridge2 = sqrt(s2.r * s2.r + 0.016);
+    // Octave B (~0.32m .. 0.75m, rotated 37 deg + domain-warped): gated to <14m where 30cm chips exceed 1 pixel at 360p!
+    var ridge2_term: f32 = 0.0048;
+    if (t_ray < 14.0) {
+        let pr = vec3<f32>(p.x * 0.7986 - p.z * 0.6018, p.y * 1.24, p.x * 0.6018 + p.z * 0.7986);
+        let s2 = sample_spectral_3d(pr * 5.20 + vec3<f32>(s1.b, s1.g, s1.r) * 0.68);
+        let ridge2 = sqrt(s2.r * s2.r + 0.016);
+        ridge2_term = mix(0.0048, ridge2 * 0.038, smoothstep(14.0, 7.0, t_ray));
+    }
 
-    // Calibrated in d_vox (= 0.5 * meter) units: [-0.028 .. +0.068] -> [-5.6cm .. +13.6cm] real world teeth,
-    // with hard interior fade so d_vox <= -0.085 is guaranteed solid (0% ridge-crest tunneling)!
-    let raw_carve = clamp((ridge1 * 0.078 + shelf1 * 0.032 + ridge2 * 0.038) - 0.034, -0.028, 0.068);
+    let raw_carve = clamp((ridge1 * 0.078 + shelf1 * 0.032 + ridge2_term) - 0.034, -0.028, 0.068);
     let in_guard = smoothstep(-0.085, -0.012, d_vox);
     let guarded_carve = select(raw_carve * smoothstep(-0.095, -0.035, d_vox), raw_carve * in_guard, raw_carve > 0.0);
     return guarded_carve * env;
@@ -632,11 +630,11 @@ fn eval_spec_relief_2scale(
 }
 
 fn eval_surface_imperfection(p: vec3<f32>, raw_normal: vec3<f32>, mat_id_u: u32, tags: u32, hit_t: f32) -> SurfaceImperfection {
-    let meso_fade = smoothstep(64.0, 14.0, hit_t);
+    let meso_fade = smoothstep(38.0, 10.0, hit_t);
     if (meso_fade <= 0.004) {
         return SurfaceImperfection(vec3<f32>(0.0), 0.0, 0.0, 0.0);
     }
-    let micro_fade = exp(-hit_t * 0.038) * smoothstep(32.0, 4.0, hit_t);
+    let micro_fade = smoothstep(13.0, 3.5, hit_t);
 
     let is_brittle = (tags & 16384u) != 0u;
     let is_organic = (tags & 536870912u) != 0u;
@@ -868,16 +866,17 @@ fn eval_surface_imperfection(p: vec3<f32>, raw_normal: vec3<f32>, mat_id_u: u32,
         default: {}
     }
 
-    let eps_w = mix(0.15, 0.036, clamp(micro_fade * 1.35, 0.0, 1.0));
+    // 2D Orthonormal Tangent-Plane Gradient (3 taps instead of 4, mathematically identical projection!)
+    let eps_w = mix(0.15, 0.038, clamp(micro_fade * 1.35, 0.0, 1.0));
     let inv_eps = 1.0 / eps_w;
-    let r0 = eval_spec_relief_2scale(p, meso_sc, micro_sc, swap_xy, mode, weights, meso_fade, micro_fade);
-    let rx = eval_spec_relief_2scale(p + vec3<f32>(eps_w, 0.0, 0.0), meso_sc, micro_sc, swap_xy, mode, weights, meso_fade, micro_fade);
-    let ry = eval_spec_relief_2scale(p + vec3<f32>(0.0, eps_w, 0.0), meso_sc, micro_sc, swap_xy, mode, weights, meso_fade, micro_fade);
-    let rz = eval_spec_relief_2scale(p + vec3<f32>(0.0, 0.0, eps_w), meso_sc, micro_sc, swap_xy, mode, weights, meso_fade, micro_fade);
+    let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(raw_normal.y) > 0.90);
+    let tan1 = normalize(cross(up_ref, raw_normal));
+    let tan2 = cross(raw_normal, tan1);
+    let r0  = eval_spec_relief_2scale(p, meso_sc, micro_sc, swap_xy, mode, weights, meso_fade, micro_fade);
+    let rt1 = eval_spec_relief_2scale(p + tan1 * eps_w, meso_sc, micro_sc, swap_xy, mode, weights, meso_fade, micro_fade);
+    let rt2 = eval_spec_relief_2scale(p + tan2 * eps_w, meso_sc, micro_sc, swap_xy, mode, weights, meso_fade, micro_fade);
 
-    // True world-space height gradient tilted into tangent plane with smooth highlight-safe normal limiter
-    let grad_h = vec3<f32>(rx.x - r0.x, ry.x - r0.x, rz.x - r0.x) * inv_eps;
-    let g_tan = grad_h - raw_normal * dot(grad_h, raw_normal);
+    let g_tan = (tan1 * (rt1.x - r0.x) + tan2 * (rt2.x - r0.x)) * inv_eps;
     let raw_bump = -g_tan * bump_strength;
     let b_len = length(raw_bump);
     let tangent_bump = raw_bump / (1.0 + b_len * 1.05);
@@ -889,7 +888,7 @@ fn eval_surface_imperfection(p: vec3<f32>, raw_normal: vec3<f32>, mat_id_u: u32,
 }
 
 // Returns vec4(tangent_bevel_normal.xyz, crack_fissure_core)
-fn eval_fracture_3d(p: vec3<f32>, strain: f32, surf_n: vec3<f32>, mat_id_u: u32, tags: u32, toughness: f32) -> vec4<f32> {
+fn eval_fracture_3d(p: vec3<f32>, strain: f32, surf_n: vec3<f32>, mat_id_u: u32, tags: u32, toughness: f32, t_ray: f32) -> vec4<f32> {
     let prof = get_fracture_profile(mat_id_u, tags, toughness);
 
     // Derive both smooth organic curves, folded C0 lightning kinks, and real IFFT spectral toothiness!
@@ -915,8 +914,8 @@ fn eval_fracture_3d(p: vec3<f32>, strain: f32, surf_n: vec3<f32>, mat_id_u: u32,
     var core2: f32 = 0.0;
     var lip2:  f32 = 0.0;
     var seam_n2 = vec3<f32>(0.0);
-    if (strain > 0.26 && prof.splinter_gain > 0.05) {
-        let sub_s = smoothstep(0.26, 0.96, strain);
+    if (t_ray < 14.0 && strain > 0.42 && d1_world < 0.28 && prof.splinter_gain > 0.05) {
+        let sub_s = smoothstep(0.42, 0.96, strain) * smoothstep(14.0, 6.0, t_ray);
         let sub_scale_vec = prof.scale * (prof.sub_scale / 1.20);
         let sub_jitter = clamp(prof.jitter + 0.10, 0.28, 0.90);
         let v2 = voronoi_edge_3d(p * sub_scale_vec + warp * 1.85 + vec3<f32>(7.7, 3.1, 13.9), sub_jitter);
@@ -925,7 +924,7 @@ fn eval_fracture_3d(p: vec3<f32>, strain: f32, surf_n: vec3<f32>, mat_id_u: u32,
         seam_n2 = grad2 / grad_len2;
         let d2_world = v2.w / grad_len2;
 
-        let branch_mask = clamp(sub_s * prof.splinter_gain * (0.42 + 0.88 * smoothstep(0.36, 0.03, d1_world)), 0.0, 1.0);
+        let branch_mask = clamp(sub_s * prof.splinter_gain * (0.42 + 0.88 * smoothstep(0.28, 0.03, d1_world)), 0.0, 1.0);
         let w2 = mix(0.003, 0.022, branch_mask) * prof.width_mul;
         core2 = (1.0 - smoothstep(0.0, w2, d2_world)) * branch_mask * 0.88;
         lip2  = (1.0 - smoothstep(w2 * 0.3, w2 * 2.1, d2_world)) * branch_mask * 0.55;
@@ -1648,11 +1647,12 @@ fn sample_gi_world(q: vec3<f32>) -> vec3<f32> {
     return textureSampleLevel(light_texture, voxel_sampler, wrap_world_uvw(q), 0.0).rgb;
 }
 
-fn eval_gi_l1_world(p_surf: vec3<f32>, surf_n: vec3<f32>, c_gi: vec3<f32>) -> vec4<f32> {
-    let q = p_surf + surf_n * 0.72;
+fn eval_gi_l1_world(p_surf: vec3<f32>, surf_n: vec3<f32>, c_gi: vec3<f32>, out_lift: ptr<function, vec3<f32>>) -> vec4<f32> {
+    let q = p_surf + surf_n * 0.65;
     let qc = sample_gi_world(q);
+    *out_lift = qc;
     let c_lum = max(dot(abs(qc), vec3<f32>(0.3333)), dot(abs(c_gi), vec3<f32>(0.3333)));
-    if (c_lum < 0.014) {
+    if (c_lum < 0.032) {
         return vec4<f32>(surf_n, 0.0);
     }
     let sx = select(1.35, -1.35, surf_n.x < 0.0);
@@ -1852,18 +1852,40 @@ struct SolidSurfaceMat {
 // Erases 1x1x1 Minecraft-square material borders via 2-octave tangent-projected spectral domain warp,
 // blending earthy/botanical mats softly (pow 1.4) and crystal/ore veins crisply (pow 3.0) with 0% MAT_AIR risk!
 fn resolve_blended_solid_material(p: vec3<f32>, wrapped_p: vec3<f32>, raw_dist: f32, raw_normal: vec3<f32>, t_ray: f32) -> SolidSurfaceMat {
+    if (t_ray >= 38.0) {
+        var far_res: SolidSurfaceMat;
+        let fb_vox = resolve_solid_voxel(p, wrapped_p, raw_normal);
+        let fb_id = clamp(u32(round(abs(fb_vox.r))), 1u, 255u);
+        let fb_m = materials[fb_id];
+        let fb_col = vec3<f32>(fb_m.r, fb_m.g, fb_m.b);
+        far_res.dom_vox = fb_vox;
+        far_res.dom_id = fb_id;
+        far_res.stained_albedo = fb_col;
+        far_res.raw_base_color = fb_col;
+        far_res.emissive_base = select(vec3<f32>(0.0), fb_col * min(fb_m.a * 0.6, 1.5), (fb_m.tags & 2097152u) != 0u);
+        far_res.stain_emissive = vec3<f32>(0.0);
+        far_res.stain_spec_tint = vec3<f32>(0.0);
+        far_res.voltage_glow = select(0.0, clamp(-fb_vox.b, 0.0, 1.0), fb_vox.b < -0.08);
+        far_res.crag_weight = 0.0;
+        far_res.seam_ao = 1.0;
+        return far_res;
+    }
+
     let p_macro = p + raw_normal * clamp(-raw_dist * 2.0, -0.08, 0.24);
     let seg_m = select(0.0, floor((-192.0 - p.y) / 192.0) + 1.0, p.y < -192.0);
     let local_ym = p.y + seg_m * 192.0;
     let seal_guard_m = smoothstep(-186.8, -184.8, local_ym);
 
-    // 2-octave spectral coordinate warp (78% tangent-projected so 1m Moss carpets stay lush without digging into sub-soil!)
-    let warp_fade = smoothstep(74.0, 14.0, t_ray) * seal_guard_m;
+    // Spectral coordinate warp (78% tangent-projected; secondary high-k octave gated to <16m!)
+    let warp_fade = smoothstep(38.0, 12.0, t_ray) * seal_guard_m;
     var tan_off = vec3<f32>(0.0);
     if (warp_fade > 0.005) {
         let sw1 = sample_spectral_3d(p * 3.15 + vec3<f32>(11.3, 4.7, 23.9));
-        let sw2 = sample_spectral_3d(p * 11.8 + vec3<f32>(sw1.b, sw1.g, sw1.r) * 1.35);
-        let raw_off = sw1.rgb * 0.46 + vec3<f32>(sw2.r, sw2.a, sw2.b) * 0.16;
+        var raw_off = sw1.rgb * 0.46;
+        if (t_ray < 16.0) {
+            let sw2 = sample_spectral_3d(p * 11.8 + vec3<f32>(sw1.b, sw1.g, sw1.r) * 1.35);
+            raw_off += vec3<f32>(sw2.r, sw2.a, sw2.b) * (0.16 * smoothstep(16.0, 8.0, t_ray));
+        }
         tan_off = (raw_off - raw_normal * (dot(raw_off, raw_normal) * 0.78)) * warp_fade;
     }
 
@@ -2545,6 +2567,9 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
         var caustic_col_acc = meniscus_caustic;
         var hit_sky_exp: f32 = 1.0;
         var shell_steps: i32 = 0;
+        var safe_any_rem: f32 = 0.0;
+        var safe_gas_rem: f32 = 0.0;
+        var safe_ls_rem: f32 = 0.0;
         var bh_mask: u32 = 0u;
         var bh_min_ratio: f32 = 999.0;
         var bh_captured: bool = false;
@@ -2591,31 +2616,36 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
             var dist = raw_dist;
             let graze_floor = mix(0.012, 0.22, smoothstep(140.0, 196.0, f32(step)));
 
-            // 64^3 unwrapped safe-leap distances (in world meters): .r = any media, .g = gas, .b = liquid/schlieren
-            let m_uvw = clamp((p - box_min) * (1.0 / 160.0), vec3<f32>(0.008), vec3<f32>(0.992));
-            let media_d = textureSampleLevel(media_texture, voxel_sampler, m_uvw, 0.0);
-            let skip_ls  = !in_liq && (media_d.b > 0.35);
-            let skip_gas = media_d.g > 0.35;
+            // 64^3 Euclidean safe-leap distances cached along the ray (|grad d| <= 1 -> ~90% fewer media_texture 3D taps!)
+            if (safe_ls_rem <= 0.15 || safe_gas_rem <= 0.04) {
+                let m_uvw = clamp((p - box_min) * (1.0 / 160.0), vec3<f32>(0.008), vec3<f32>(0.992));
+                let media_d = textureSampleLevel(media_texture, voxel_sampler, m_uvw, 0.0);
+                safe_any_rem = media_d.r;
+                safe_gas_rem = media_d.g;
+                safe_ls_rem  = media_d.b;
+            }
+            let skip_ls  = !in_liq && (safe_ls_rem > 0.15);
+            let skip_gas = safe_gas_rem > 0.04;
             let can_leap = skip_ls && skip_gas && (val.g > 2.2);
 
             var step_len = clamp(raw_dist, graze_floor, 0.85);
             if (can_leap) {
-                var leap = min(val.g * 0.88, media_d.r);
+                var leap = min(val.g * 0.88, safe_any_rem);
                 let rem_box = (t_far - 0.62) - t;
                 if (rem_box > 0.85) {
                     leap = min(leap, rem_box);
                 }
                 step_len = clamp(leap, 0.85, 24.0);
-            } else if (t < 44.0 && shell_steps < 52) {
-                if (raw_dist < 0.36 && raw_dist > -0.095) {
+            } else if (t < 28.0 && shell_steps < 20) {
+                if (raw_dist < 0.32 && raw_dist > -0.095) {
                     shell_steps = shell_steps + 1;
-                    let shell_relax = smoothstep(28.0, 50.0, f32(shell_steps));
+                    let shell_relax = smoothstep(10.0, 19.0, f32(shell_steps));
                     dist = raw_dist + eval_subvoxel_crag_sdf(p, raw_dist, t) * (1.0 - shell_relax);
-                    let s_min = mix(0.015, 0.16, shell_relax);
-                    step_len = clamp(max(dist * mix(0.66, 1.0, shell_relax), s_min), s_min, 0.36);
-                } else if (raw_dist >= 0.36 && raw_dist < 0.72 && shell_steps < 32) {
-                    // Brake gently before entering the 0.36m shell so rays never vault straight past protruding teeth!
-                    step_len = clamp(max(0.18, raw_dist - 0.16), 0.015, 0.85);
+                    let s_min = mix(0.026, 0.18, shell_relax);
+                    step_len = clamp(max(dist * mix(0.68, 1.0, shell_relax), s_min), s_min, 0.36);
+                } else if (raw_dist >= 0.32 && raw_dist < 0.68 && shell_steps < 14) {
+                    // Brake gently before entering the 0.32m shell so rays never vault straight past protruding teeth!
+                    step_len = clamp(max(0.20, raw_dist - 0.14), 0.026, 0.85);
                 }
             }
 
@@ -2628,10 +2658,11 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                         let r_disk_s = rs_s * 6.8 + 0.8;
                         let r_inf_s = rs_s * 13.0 + 3.8;
                         if (rb_s < r_disk_s) {
-                            let bh_step = clamp(max(0.055, rs_s * 0.12) + max(0.0, rb_s - rs_s * 1.15) * 0.22, 0.055, 0.65);
+                            // Analytical segment-plane & periapsis intersections remain exact at larger geodesic steps!
+                            let bh_step = clamp(max(0.14, rs_s * 0.22) + max(0.0, rb_s - rs_s * 1.55) * 0.42, 0.14, 1.35);
                             step_len = min(step_len, bh_step);
                         } else if (rb_s < r_inf_s) {
-                            let far_bh = clamp(0.65 + (rb_s - r_disk_s) * 0.42, 0.65, 3.6);
+                            let far_bh = clamp(1.20 + (rb_s - r_disk_s) * 0.65, 1.20, 5.2);
                             step_len = min(step_len, far_bh);
                         } else {
                             step_len = min(step_len, max(0.85, rb_s - r_disk_s));
@@ -2732,7 +2763,8 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                     let gi_pos_m = max(vec3<f32>(0.0), l_gi);
                     let gi_peak_m = max(gi_pos_m.r, max(gi_pos_m.g, gi_pos_m.b));
                     if (gi_peak_m > 0.03) {
-                        let m_sh1 = eval_gi_l1_world(p, liq_n, l_gi);
+                        var dummy_lift_m = vec3<f32>(0.0);
+                        let m_sh1 = eval_gi_l1_world(p, liq_n, l_gi, &dummy_lift_m);
                         if (m_sh1.w > 0.04) {
                             let h_gi_m = normalize(-cur_rd + m_sh1.xyz + vec3<f32>(0.0001));
                             let gi_tight = pow(max(dot(liq_n, h_gi_m), 0.0), max(24.0, opt.spec_power * 0.58));
@@ -3082,16 +3114,16 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
             }
             
             if (dist < hit_eps) {
-                // Hit! Calculate normals using finite differences
+                // Hit! Calculate macro normal via symmetric 4-tap Tetrahedron SDF gradient (-33% 3D taps vs 6-tap!)
                 let eps = 0.5;
-                let n = vec3<f32>(
-                    textureSampleLevel(solid_texture, voxel_sampler, wrap_world_uvw(p + vec3<f32>(eps, 0.0, 0.0)), 0.0).g -
-                    textureSampleLevel(solid_texture, voxel_sampler, wrap_world_uvw(p - vec3<f32>(eps, 0.0, 0.0)), 0.0).g,
-                    textureSampleLevel(solid_texture, voxel_sampler, wrap_world_uvw(p + vec3<f32>(0.0, eps, 0.0)), 0.0).g -
-                    textureSampleLevel(solid_texture, voxel_sampler, wrap_world_uvw(p - vec3<f32>(0.0, eps, 0.0)), 0.0).g,
-                    textureSampleLevel(solid_texture, voxel_sampler, wrap_world_uvw(p + vec3<f32>(0.0, 0.0, eps)), 0.0).g -
-                    textureSampleLevel(solid_texture, voxel_sampler, wrap_world_uvw(p - vec3<f32>(0.0, 0.0, eps)), 0.0).g
-                );
+                let k0 = vec3<f32>( 1.0, -1.0, -1.0);
+                let k1 = vec3<f32>(-1.0, -1.0,  1.0);
+                let k2 = vec3<f32>(-1.0,  1.0, -1.0);
+                let k3 = vec3<f32>( 1.0,  1.0,  1.0);
+                let n = k0 * textureSampleLevel(solid_texture, voxel_sampler, wrap_world_uvw(p + k0 * eps), 0.0).g +
+                        k1 * textureSampleLevel(solid_texture, voxel_sampler, wrap_world_uvw(p + k1 * eps), 0.0).g +
+                        k2 * textureSampleLevel(solid_texture, voxel_sampler, wrap_world_uvw(p + k2 * eps), 0.0).g +
+                        k3 * textureSampleLevel(solid_texture, voxel_sampler, wrap_world_uvw(p + k3 * eps), 0.0).g;
                 let raw_normal = normalize(n);
                 var normal = raw_normal;
                 
@@ -3118,14 +3150,13 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                 let detail_fade = smoothstep(62.0, 12.0, t);
                 var geom_normal = raw_normal;
                 let crag_n_weight = smat_b.crag_weight;
-                if (t < 44.0 && crag_n_weight > 0.01) {
+                if (t < 28.0 && crag_n_weight > 0.01 && raw_dist > -0.095 && raw_dist < 0.32) {
                     let eps_g = 0.075;
-                    let d0_g = sample_displaced_solid_sdf(p, t);
-                    let gn_raw = vec3<f32>(
-                        sample_displaced_solid_sdf(p + vec3<f32>(eps_g, 0.0, 0.0), t) - d0_g,
-                        sample_displaced_solid_sdf(p + vec3<f32>(0.0, eps_g, 0.0), t) - d0_g,
-                        sample_displaced_solid_sdf(p + vec3<f32>(0.0, 0.0, eps_g), t) - d0_g
-                    );
+                    let c0_g = eval_subvoxel_crag_sdf(p, raw_dist, t);
+                    let cx_g = eval_subvoxel_crag_sdf(p + vec3<f32>(eps_g, 0.0, 0.0), raw_dist + raw_normal.x * eps_g, t);
+                    let cy_g = eval_subvoxel_crag_sdf(p + vec3<f32>(0.0, eps_g, 0.0), raw_dist + raw_normal.y * eps_g, t);
+                    let cz_g = eval_subvoxel_crag_sdf(p + vec3<f32>(0.0, 0.0, eps_g), raw_dist + raw_normal.z * eps_g, t);
+                    let gn_raw = raw_normal * eps_g + vec3<f32>(cx_g - c0_g, cy_g - c0_g, cz_g - c0_g);
                     let gn_len = length(gn_raw);
                     if (gn_len > 0.0001) {
                         geom_normal = normalize(mix(raw_normal, gn_raw / gn_len, crag_n_weight));
@@ -3136,12 +3167,13 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
 
                 var crack_core: f32 = 0.0;
                 var frac_bevel = vec3<f32>(0.0);
-                if (strain > 0.005) {
-                    let frac = eval_fracture_3d(p, strain, geom_normal, mat_id_u, mat.tags, mat.toughness);
+                if (strain > 0.025 && t < 36.0) {
+                    let eff_strain = strain * smoothstep(36.0, 22.0, t);
+                    let frac = eval_fracture_3d(p, eff_strain, geom_normal, mat_id_u, mat.tags, mat.toughness, t);
                     frac_bevel = frac.xyz;
                     crack_core = frac.w;
                 }
-                let micro_bump_scale = mix(1.0, 0.65, crag_n_weight * smoothstep(44.0, 10.0, t));
+                let micro_bump_scale = mix(1.0, 0.65, crag_n_weight * smoothstep(28.0, 8.0, t));
                 normal = normalize(geom_normal + surf_imp.tangent_bump * micro_bump_scale + frac_bevel);
                 let surf_lift = clamp(-raw_dist * 2.0, 0.0, 0.24);
                 
@@ -3152,9 +3184,9 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                 let sun_intensity = clamp(u.sun_dir.y * 4.0, 0.0, 1.0) * sky_exposure;
                 let diffuse = max(dot(normal, light_dir), 0.0);
                 
-                // Raymarched Shadows (lifted in world-meters past macro zero-isosurface so inward clefts & domes never self-acne!)
+                // Raymarched Shadows (strictly skipped on back-facing walls where diffuse == 0!)
                 var sha: f32 = 1.0;
-                if (sun_intensity > 0.001) {
+                if (sun_intensity > 0.002 && diffuse > 0.002) {
                     let shadow_pos = p + raw_normal * (surf_lift + 0.09) + geom_normal * 0.03;
                     sha = getShadow(shadow_pos, light_dir, 0.09, 40.0, 16.0);
                 }
@@ -3175,13 +3207,13 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                 let ambient = mix(cave_amb_col, mix(gnd_amb_col, sky_amb_col, hemi), sky_exposure) * ao;
                 let direct = vec3<f32>(1.0, 0.95, 0.85) * diffuse * sha * sun_intensity;
 
-                // Two-Scale Cellular Flood Cave GI (160^3 1m Near + 40^3 4m Macro) + Gradient Directional Relief & Darklight!
-                let sh1_sample = eval_gi_l1_world(p, raw_normal, light_sample.rgb);
+                // Two-Scale Cellular Flood Cave GI (160^3 1m Near + 40^3 4m Macro) + Fused Lift & Gradient Relief!
+                var gi_lift_rgb = vec3<f32>(0.0);
+                let sh1_sample = eval_gi_l1_world(p, raw_normal, light_sample.rgb, &gi_lift_rgb);
                 let sh1_dir = sh1_sample.xyz;
                 let sh1_kappa = sh1_sample.w;
                 let sh1_len = sh1_kappa;
 
-                let gi_lift_rgb = sample_gi_world(p + normal * 0.55);
                 let pos_gi_base = max(vec3<f32>(0.0), light_sample.rgb * 0.42 + gi_lift_rgb * 0.58);
                 let neg_gi = min(vec3<f32>(0.0), min(light_sample.rgb, gi_lift_rgb));
 
@@ -3276,9 +3308,12 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                 break;
             }
             
-            // Step forward along the Eikonal-bent ray!
+            // Step forward along the Eikonal-bent ray & update conservative Euclidean media bounds!
             ray_p = ray_p + cur_rd * step_len;
             t = t + step_len;
+            safe_any_rem = safe_any_rem - step_len;
+            safe_gas_rem = safe_gas_rem - step_len;
+            safe_ls_rem  = safe_ls_rem - step_len;
         }
         
         var bh_still_trapped = false;
@@ -3449,7 +3484,8 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                         let e_wrap = p - floor(p / 160.0) * 160.0;
                         let e_uvw = clamp(e_wrap / 160.0, vec3<f32>(0.002), vec3<f32>(0.998));
                         let e_gi_raw = textureSampleLevel(light_texture, voxel_sampler, e_uvw, 0.0).rgb;
-                        let e_sh1 = eval_gi_l1_world(p, normal, e_gi_raw);
+                        var dummy_lift_e = vec3<f32>(0.0);
+                        let e_sh1 = eval_gi_l1_world(p, normal, e_gi_raw, &dummy_lift_e);
                         let e_sh1_dir = e_sh1.xyz;
                         let e_sh1_len = e_sh1.w;
                         let e_ndl = clamp(dot(normal, e_sh1_dir) * 0.5 + 0.5, 0.0, 1.0);
@@ -3957,13 +3993,16 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
         }
     }
     
-    let dummy = textureSampleLevel(liquid_texture, voxel_sampler, vec3<f32>(0.0), 0.0).r +
+    var dummy: f32 = 0.0;
+    if (u.width < -999.0) {
+        dummy = textureSampleLevel(liquid_texture, voxel_sampler, vec3<f32>(0.0), 0.0).r +
                 textureSampleLevel(gas_texture, voxel_sampler, vec3<f32>(0.0), 0.0).r +
                 textureSampleLevel(vel_texture, voxel_sampler, vec3<f32>(0.0), 0.0).r +
                 textureSampleLevel(detail_texture, detail_sampler, vec3<f32>(0.0), 0.0).r +
                 textureSampleLevel(curl_texture, detail_sampler, vec3<f32>(0.0), 0.0).r +
                 textureSampleLevel(far_solid_texture, detail_sampler, vec3<f32>(0.0), 0.0).r +
                 textureSampleLevel(rigid_brick_texture, voxel_sampler, vec3<f32>(0.0), 0.0).r;
+    }
     var out: FragmentOutput;
     out.color = vec4<f32>(tonemap_pbr_neutral(color) + dummy * 0.000001, 1.0);
     out.depth = final_depth;
