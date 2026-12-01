@@ -419,6 +419,8 @@
               mz (Double.to-float @(Vector3.z mpos))
               parried? false]
           (do
+            ;; 0. Register 5.1m Telekinetic Halo Shield-Parry volume on GPU (`particle-compute` intercepts up to 1 GPU bolt/frame)!
+            (ParticleSystem.push-mancer-zone! ps mx my mz 5.1f 0 0 1.0f (+ 2.0f (Float.from-int mslot)))
             ;; 1. Scan active Wand Bolts within 5.2m hurtling toward this Ecomancer (`🔇 Suppressor` `slm == 1` or `3` ghosts past undetected!)
             (for [bi 0 b-cnt]
               (when (and (not parried?) (> @(Array.unsafe-nth b-life bi) 0.02f))
@@ -566,6 +568,65 @@
                   (ECS.add-component! ecs &ment (CompBody.init @mrb))
                   (Array.aset! (MancerBank.hurt-cd mbk) mslot 0.28f))))))))
 
+  (defn mancer-elem-mesh [omat seed]
+    (let [rm (Float.round omat)]
+      (if (= rm 10)
+        VoxelMeshes.GOLD-NUGGET
+        (if (or (= rm 6) (or (= rm 7) (or (= rm 8) (or (= rm 9) (= rm 24)))))
+          VoxelMeshes.CRYSTAL-SPIKE
+          (if (or (<= rm 5) (= rm 16))
+            (+ VoxelMeshes.ROCK-SHARD-A (Int.mod (Int.abs seed) 3))
+            VoxelMeshes.ICOSA)))))
+
+  ;; Consume 1 orbiting Halo Orb (strict Avatar conservation!) to unleash a 5-Shard 3D GPU Elemental Fan Volley!
+  (defn cast-bender-shard-volley! [state ps mslot mpos p-body p-vel oslot fc]
+    (let [mbk (EngineState.mancers state)
+          omat @(Array.unsafe-nth (MancerBank.orb-mat mbk) oslot)
+          col (Materials.slime-color omat 0)
+          nr (Float.clamp 0.10f 1.0f (Double.to-float @(Vector3.x &col)))
+          ng (Float.clamp 0.10f 1.0f (Double.to-float @(Vector3.y &col)))
+          nb (Float.clamp 0.10f 1.0f (Double.to-float @(Vector3.z &col)))
+          emiss (if (Materials.has-tag? omat Materials.LUMINESCENT) 2.65f 1.15f)
+          sx (Double.to-float @(Vector3.x mpos))
+          sy (+ (Double.to-float @(Vector3.y mpos)) 0.55f)
+          sz (Double.to-float @(Vector3.z mpos))
+          spd 36.0
+          raw-aim (Vector3.sub &(Vector3.add p-body &(Vector3.init 0.0 0.35 0.0))
+                               &(Vector3.init @(Vector3.x mpos) (+ @(Vector3.y mpos) 0.55) @(Vector3.z mpos)))
+          ad0 (Physics.dmax 0.5 (Vector3.mag &raw-aim))
+          lead-t (Physics.clamp 0.0 0.55 (* (/ ad0 spd) 0.58))
+          aim-v (Vector3.add &raw-aim &(Vector3.init (* @(Vector3.x p-vel) lead-t)
+                                                     (* (Physics.clamp -2.5 2.5 @(Vector3.y p-vel)) (* lead-t 0.30))
+                                                     (* @(Vector3.z p-vel) lead-t)))
+          ad (Physics.dmax 0.5 (Vector3.mag &aim-v))
+          fx (Double.to-float (/ @(Vector3.x &aim-v) ad))
+          fy (Double.to-float (/ @(Vector3.y &aim-v) ad))
+          fz (Double.to-float (/ @(Vector3.z &aim-v) ad))
+          hlen (MancerSystem.fmax 0.1f (Float.sqrt (+ (* fx fx) (* fz fz))))
+          rx (/ (- 0.0f fz) hlen)
+          rz (/ fx hlen)
+          grav (if (Materials.gas? omat) 0.8f (if (Materials.liquid? omat) 3.4f 4.2f))
+          arc-y (Double.to-float (* (Double.from-float (* grav 0.5f)) (/ ad spd)))
+          jpt (Materials.jet-ptype omat)]
+      (do
+        (MancerSystem.destroy-orb-slot! state oslot false)
+        (Array.aset! (MancerBank.flash mbk) mslot -1.0f)
+        (ParticleSystem.emit! ps sx sy sz (* fx 16.0f) (+ (* fy 16.0f) 2.2f) (* fz 16.0f) 1.15f 18 jpt 0.34f 0.18f)
+        (ParticleSystem.emit-sparks! ps sx sy sz fx 0.5f fz 14)
+        (for [si 0 5]
+          (let [off (* (Float.from-int (- si 2)) 0.085f)
+                dx (+ fx (* rx off))
+                dy (+ fy (if (= si 2) 0.0f 0.025f))
+                dz (+ fz (* rz off))
+                dlen (MancerSystem.fmax 0.01f (Float.sqrt (+ (+ (* dx dx) (* dy dy)) (* dz dz))))
+                iv (/ 36.0f dlen)
+                msh (MancerSystem.mancer-elem-mesh omat (+ fc si))]
+            (EngineState.spawn-enemy-projectile! state
+              (+ sx (* dx 0.82f)) (+ sy (* dy 0.45f)) (+ sz (* dz 0.82f))
+              (* dx iv) (+ (* dy iv) arc-y) (* dz iv)
+              mslot omat 1.0f
+              0.24f grav 2.35f 1 0.85f 1.15f msh nr ng nb emiss))))))
+
   ;; Geometric Lawmancer Combat Loop:
   ;;   1. Continuous 2.85m Personal +/- Forcefield Shell
   ;;   2. Expanding 3D Spherical Wavefront (0.85m -> 16.5m) on Polarity Flip
@@ -616,13 +677,28 @@
                 (Array.aset! m-timer mk cur-tm)
                 (ParticleSystem.emit! ps (+ fx rx) (+ fy 0.35f) (+ fz rz)
                   (* rx -5.5f) 1.6f (* rz -5.5f) 0.25f 4 PARTICLE-TYPE-MAGIC 0.26f 0.04f)))
-            (let [new-pol (if (>= cur-pol 0.0f) -1.0f 1.0f)]
+            (let [new-pol (if (>= cur-pol 0.0f) -1.0f 1.0f)
+                  lgi (MancerSystem.law-gi-emission mmat new-pol)
+                  lr (Float.clamp 0.18f 1.0f (* (Double.to-float (Double.abs @(Vector3.x &lgi))) 0.46f))
+                  lg (Float.clamp 0.18f 1.0f (* (Double.to-float (Double.abs @(Vector3.y &lgi))) 0.46f))
+                  lb (Float.clamp 0.18f 1.0f (* (Double.to-float (Double.abs @(Vector3.z &lgi))) 0.46f))]
               (do
                 (Array.aset! m-trap-timer mk new-pol)
                 (Array.aset! m-sup-age mk (* new-pol 0.85f))
                 (Array.aset! m-flash mk -1.0f)
                 (ParticleSystem.emit-sparks! ps fx (+ fy 0.35f) fz 0.0f 1.0f 0.0f 24)
                 (ParticleSystem.emit! ps fx (+ fy 0.35f) fz 0.0f 4.2f 0.0f 2.2f 20 PARTICLE-TYPE-MAGIC 0.38f 0.12f)
+                ;; 8-Spoke 3D Geometric Saw-Ring / Crystal Wavefront Volley!
+                (for [wi 0 8]
+                  (let [wang (+ (* (Float.from-int wi) 0.7853982f) (* (Float.from-int fc) 0.11f))
+                        wx (MancerSystem.fcos wang)
+                        wz (MancerSystem.fsin wang)
+                        wmsh (if (= (Int.mod wi 2) 0) VoxelMeshes.SAW-RING VoxelMeshes.CRYSTAL-SPIKE)]
+                    (EngineState.spawn-enemy-projectile! state
+                      (+ fx (* wx 0.92f)) (+ fy 0.36f) (+ fz (* wz 0.92f))
+                      (* wx 28.5f) 0.35f (* wz 28.5f)
+                      mk mmat new-pol
+                      0.26f 0.0f 1.85f 1 0.78f 1.10f wmsh lr lg lb 2.85f)))
                 (Array.aset! m-state mk 0)
                 (Array.aset! m-cast-cd mk 1.55f))))
 
@@ -682,6 +758,17 @@
                     (MancerSystem.apply-mancer-law! state world ecs ps mk mmat cur-pol &end-p 2.75 0.0 1.25 dt fc)
                     (ParticleSystem.emit! ps (+ fx (* dfx 0.85f)) (+ fy (* dfy 0.85f)) (+ fz (* dfz 0.85f))
                       (* dfx 24.0f) (* dfy 24.0f) (* dfz 24.0f) 0.65f 5 PARTICLE-TYPE-MAGIC 0.32f 0.02f)
+                    (when (= (Int.mod (+ fc (* mk 3)) 7) 0)
+                      (let [lgi (MancerSystem.law-gi-emission mmat cur-pol)
+                            lr (Float.clamp 0.18f 1.0f (* (Double.to-float (Double.abs @(Vector3.x &lgi))) 0.46f))
+                            lg (Float.clamp 0.18f 1.0f (* (Double.to-float (Double.abs @(Vector3.y &lgi))) 0.46f))
+                            lb (Float.clamp 0.18f 1.0f (* (Double.to-float (Double.abs @(Vector3.z &lgi))) 0.46f))
+                            lmsh (if (= (Int.mod (/ fc 7) 2) 0) VoxelMeshes.HEX-SABOT VoxelMeshes.CRYSTAL-SPIKE)]
+                        (EngineState.spawn-enemy-projectile! state
+                          (+ fx (* dfx 0.96f)) (+ fy (+ (* dfy 0.96f) 0.18f)) (+ fz (* dfz 0.96f))
+                          (* dfx 43.0f) (* dfy 43.0f) (* dfz 43.0f)
+                          mk mmat cur-pol
+                          0.22f 0.0f 1.75f 1 0.72f 1.05f lmsh lr lg lb 3.10f)))
                     (when (= (Int.mod (+ fc mk) 3) 0)
                       (ParticleSystem.emit-sparks! ps (+ fx (* dfx 0.95f)) (+ fy (* dfy 0.95f)) (+ fz (* dfz 0.95f))
                         dfx dfy dfz 6))))

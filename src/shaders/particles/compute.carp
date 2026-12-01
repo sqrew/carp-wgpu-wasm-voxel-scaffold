@@ -173,12 +173,23 @@ const FLAG_HOVER: u32         = 16u;
 const FLAG_BOOMERANG: u32     = 32u;
 const FLAG_HELIX_SINE: u32    = 64u;
 const FLAG_TRAIL_SPARKS: u32  = 128u;
+const FLAG_SILENT: u32        = 256u;
 
 struct SimParams {
-    p0: vec4<f32>, // dt, cam_x, cam_y, cam_z
-    p1: vec4<f32>, // env_time, pvx, pvz, frame
-    p2: vec4<f32>, // ent_cnt, awake, raster_cpu_cnt, raster_max_inst
-    p3: vec4<f32>, // bh_x, bh_y, bh_z, bh_r
+    p0:  vec4<f32>, // dt, cam_x, cam_y, cam_z
+    p1:  vec4<f32>, // env_time, pvx, pvz, frame
+    p2:  vec4<f32>, // ent_cnt, awake, raster_cpu_cnt, raster_max_inst
+    p3:  vec4<f32>, // bh_x, bh_y, bh_z, bh_r
+    p4:  vec4<f32>, // parry_x, parry_y, parry_z, parry_rad_or_len
+    p5:  vec4<f32>, // parry_dx, parry_dy, parry_dz, parry_mode
+    p6:  vec4<f32>, // mzone0: cx, cy, cz, signed_rad
+    p7:  vec4<f32>, // mzone0: law_a, law_b, signed_pol_str, kind_code
+    p8:  vec4<f32>, // mzone1: cx, cy, cz, signed_rad
+    p9:  vec4<f32>, // mzone1: law_a, law_b, signed_pol_str, kind_code
+    p10: vec4<f32>, // mzone2: cx, cy, cz, signed_rad
+    p11: vec4<f32>, // mzone2: law_a, law_b, signed_pol_str, kind_code
+    p12: vec4<f32>, // mzone3: cx, cy, cz, signed_rad
+    p13: vec4<f32>, // mzone3: law_a, law_b, signed_pol_str, kind_code
 }
 
 struct Particle {
@@ -426,14 +437,15 @@ fn emit_gpu_fx_burst(origin: vec3<f32>, nrm: vec3<f32>, n_sparks: u32, n_shards:
     }
 }
 
-fn push_proj_hit(slot: u32, evt: u32, wall_hit: u32, gen: u32, pos: vec3<f32>, vel: vec3<f32>, target_code: u32, dist_m: f32) {
+fn push_proj_hit(slot: u32, evt: u32, wall_hit: u32, gen: u32, pos: vec3<f32>, vel: vec3<f32>, target_code: u32, dist_m: f32, faction: u32) {
     let hi = atomicAdd(&proj_hits[0], 1u);
     if (hi < PROJ_HIT_CAP) {
         let b = 4u + hi * 8u;
         let pack0 = (slot & 0x1FFFu)
                   | ((evt & 0x7u) << 13u)
                   | ((wall_hit & 0x1u) << 16u)
-                  | ((gen & 0x7FFFu) << 17u);
+                  | ((gen & 0x3FFFu) << 17u)
+                  | ((faction & 0x1u) << 31u);
         let dm = min(u32(max(0.0, dist_m * 10.0 + 0.5)), 65535u);
         let pack1 = (target_code & 0xFFFFu) | (dm << 16u);
         atomicStore(&proj_hits[b + 0u], bitcast<u32>(pos.x));
@@ -445,6 +457,42 @@ fn push_proj_hit(slot: u32, evt: u32, wall_hit: u32, gen: u32, pos: vec3<f32>, v
         atomicStore(&proj_hits[b + 6u], bitcast<u32>(vel.z));
         atomicStore(&proj_hits[b + 7u], pack1);
     }
+}
+
+fn apply_single_law_proj(
+    law_id: i32,
+    pol_str: f32,
+    rel: vec3<f32>,
+    dist: f32,
+    dt: f32,
+    is_silent: bool,
+    vel_in: vec3<f32>,
+    fac_in: u32
+) -> vec4<f32> {
+    var v = vel_in;
+    var fac_f = f32(fac_in);
+    let pos_pol = pol_str >= 0.0;
+    let str = abs(pol_str);
+    let inv_d = select(1.0, 1.0 / dist, dist > 0.15);
+    let u = rel * inv_d;
+    if (law_id == 3) {
+        let mul = select(clamp(1.0 - 7.8 * dt, 0.16, 1.0), min(1.35, 1.0 + 2.4 * dt), pos_pol);
+        v = v * mul;
+    } else if (law_id == 4 && pos_pol && fac_in == 0u && !is_silent) {
+        if (dot(v, u) < 0.0) {
+            v = v * -1.15;
+            fac_f = 1.0;
+        }
+    } else if (law_id == 2) {
+        let ay = select(32.0, -44.0, pos_pol);
+        v.y = v.y + ay * str * dt;
+    } else if (law_id == 1 || law_id == 5) {
+        let k = select(-32.0, 34.0, pos_pol) * str * dt;
+        v = v + u * k;
+    } else if (law_id == 0 && !pos_pol) {
+        v = v * clamp(1.0 - 1.8 * dt, 0.5, 1.0);
+    }
+    return vec4<f32>(v, fac_f);
 }
 
 fn sample_near_wall_mat(pos: vec3<f32>) -> u32 {
@@ -502,21 +550,118 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         let rad = max(pmeta.phys.x, 0.05);
         let grav = pmeta.phys.y;
         let restit = pmeta.phys.z;
-        let homing = pmeta.phys.w;
+        var homing = pmeta.phys.w;
 
         let mesh_id = pmeta.ctrl.x & 0xFFu;
         let mat_id = (pmeta.ctrl.x >> 8u) & 0x3FFu;
-        let faction = (pmeta.ctrl.x >> 18u) & 0x3u;
-        let flags = pmeta.ctrl.x >> 20u;
+        var faction = (pmeta.ctrl.x >> 18u) & 0x3u;
+        var flags = pmeta.ctrl.x >> 20u;
+        let is_silent = (flags & FLAG_SILENT) != 0u;
 
         var bounces = i32(pmeta.ctrl.y & 0xFFu);
         var pierce = i32((pmeta.ctrl.y >> 8u) & 0xFFu);
-        let gen = (pmeta.ctrl.y >> 16u) & 0x7FFFu;
+        let gen = (pmeta.ctrl.y >> 16u) & 0x3FFFu;
         var is_mine = (pmeta.ctrl.y >> 31u) != 0u;
 
         let dt_tm = unpack2x16float(pmeta.ctrl.w);
         var dist_m = dt_tm.x;
         var ttimer = dt_tm.y;
+
+        // Active Player Spell / Gauntlet / Lumi-Drill / Vacuum Parry (`u_sim.p5.w > 0.5`):
+        // Flips incoming Enemy (`faction == 1u`) projectiles to Return-to-Sender (`faction = 0u`)!
+        let parry_mode = u_sim.p5.w;
+        if (faction == 1u && !is_mine && parry_mode > 0.5) {
+            let po = u_sim.p4.xyz;
+            let pr = u_sim.p4.w;
+            let pd_raw = u_sim.p5.xyz;
+            let pd_len = length(pd_raw);
+            let pd = select(vec3<f32>(0.0, 0.0, 1.0), pd_raw / max(pd_len, 0.001), pd_len > 0.01);
+            let rel_p = p.pos - po;
+            var parried = false;
+            if (parry_mode > 3.5) {
+                parried = length(rel_p) <= (pr + rad);
+            } else {
+                let along = dot(rel_p, pd);
+                let perp_v = rel_p - pd * along;
+                let perp_d = length(perp_v);
+                var max_perp: f32 = 2.35;
+                if (parry_mode > 2.5) {
+                    max_perp = 2.05;
+                } else if (parry_mode > 1.5) {
+                    max_perp = 1.75;
+                }
+                parried = (along >= -0.45) && (along <= pr) && (perp_d <= (max_perp + rad));
+            }
+            if (parried) {
+                faction = 0u;
+                flags = flags | FLAG_TRAIL_SPARKS;
+                homing = 9.5;
+                let ret_spd = max(length(p.vel) * 1.65, 64.0);
+                p.vel = pd * ret_spd;
+                p.life = max(p.life, 1.85);
+                pmeta.ctrl.z = pack4x8unorm(vec4<f32>(1.0, 0.88, 0.30, 1.0));
+                emit_gpu_fx_burst(p.pos, pd, 14u, 2u, 10u, i * 43u + frame_u);
+            }
+        }
+
+        // 4-Zone Lawmancer 6-Law Fields (`kind == 1.0`) & Ecomancer Halo Shield-Parries (`kind >= 2.0`)
+        if (!is_mine) {
+            let z_pos = array<vec4<f32>, 4>(u_sim.p6, u_sim.p8, u_sim.p10, u_sim.p12);
+            let z_cfg = array<vec4<f32>, 4>(u_sim.p7, u_sim.p9, u_sim.p11, u_sim.p13);
+            for (var zi = 0u; zi < 4u; zi = zi + 1u) {
+                let zp = z_pos[zi];
+                let zc = z_cfg[zi];
+                let zkind = zc.w;
+                if (zkind < 0.5) { continue; }
+                let rel_z = p.pos - zp.xyz;
+                let dz = length(rel_z);
+                if (zkind < 1.5) {
+                    let is_shell = zp.w < 0.0;
+                    let zr = abs(zp.w);
+                    var in_law = false;
+                    if (is_shell) {
+                        in_law = abs(dz - zr) < 1.95;
+                    } else {
+                        in_law = dz < zr;
+                    }
+                    if (in_law) {
+                        let la = i32(zc.x + 0.5);
+                        let lb = i32(zc.y + 0.5);
+                        let pstr = zc.z;
+                        let r0 = apply_single_law_proj(la, pstr, rel_z, dz, dt, is_silent, p.vel, faction);
+                        p.vel = r0.xyz;
+                        var new_fac = u32(r0.w + 0.5);
+                        if (lb != la) {
+                            let r1 = apply_single_law_proj(lb, pstr, rel_z, dz, dt, is_silent, p.vel, new_fac);
+                            p.vel = r1.xyz;
+                            new_fac = u32(r1.w + 0.5);
+                        }
+                        if (new_fac != faction) {
+                            faction = new_fac;
+                            homing = 0.0;
+                            p.life = max(p.life, 1.65);
+                            pmeta.ctrl.z = pack4x8unorm(vec4<f32>(1.0, 0.94, 0.72, 1.0));
+                            let out_z = select(vec3<f32>(0.0, 1.0, 0.0), rel_z / max(dz, 0.01), dz > 0.05);
+                            emit_gpu_fx_burst(p.pos, out_z, 12u, 0u, 8u, i * 37u + frame_u);
+                        }
+                    }
+                } else if (faction == 0u && !is_silent) {
+                    // Ecomancer Telekinetic Halo Shield-Parry (`mslot = 0..3`, max 1 intercept per Mancer per frame!)
+                    if (dz < abs(zp.w) && dot(p.vel, -rel_z) > 0.0) {
+                        let mslot_u = clamp(u32(zkind - 1.5), 0u, 3u);
+                        let mask_u = 1u << mslot_u;
+                        if ((atomicOr(&proj_hits[2], mask_u) & mask_u) == 0u) {
+                            let out_h = select(vec3<f32>(0.0, 1.0, 0.0), rel_z / max(dz, 0.01), dz > 0.05);
+                            push_proj_hit(i, 1u, 0u, gen, p.pos, p.vel, 0xFFF8u + mslot_u, dist_m, faction);
+                            emit_gpu_fx_burst(p.pos, out_h, 16u, 3u, 8u, i * 59u + frame_u);
+                            p.life = 0.0;
+                            particles[i] = p;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
 
         // Black Hole Keplerian whirlpool & Event-Horizon swallow!
         if (bh_r_signed > 50.0) {
@@ -561,7 +706,7 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                     let pl = p.pos - e.pos_type.xyz;
                     let er = e.extents_rad.w + rad + 0.95;
                     if (dot(pl, pl) <= er * er) {
-                        push_proj_hit(i, 1u, 0u, gen, p.pos, vec3<f32>(0.0, 8.0, 0.0), ei, dist_m);
+                        push_proj_hit(i, 1u, 0u, gen, p.pos, vec3<f32>(0.0, 8.0, 0.0), ei, dist_m, faction);
                         emit_gpu_fx_burst(p.pos, vec3<f32>(0.0, 1.0, 0.0), 10u, 4u, max(mat_id, 1u), i * 31u + frame_u);
                         p.life = 0.0;
                         particles[i] = p;
@@ -593,7 +738,7 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                     let to_cam = (cam_pos - vec3<f32>(0.0, 0.18, 0.0)) - p.pos;
                     let clen = length(to_cam);
                     if (clen < 1.35 && (max_l_chk - p.life) > 0.28) {
-                        push_proj_hit(i, 4u, 0u, gen, p.pos, p.vel, 0xFFFCu, dist_m);
+                        push_proj_hit(i, 4u, 0u, gen, p.pos, p.vel, 0xFFFCu, dist_m, faction);
                         p.life = 0.0;
                         particles[i] = p;
                         return;
@@ -702,7 +847,7 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
                     // 1. Cleaving Chakram / Rail-Lance (`FLAG_CLEAVE`) through creature
                     if (((flags & FLAG_CLEAVE) != 0u) && ent_hit && !wall_hit) {
-                        push_proj_hit(i, 2u, 0u, gen, nx_p, p.vel, hit_target, dist_m);
+                        push_proj_hit(i, 2u, 0u, gen, nx_p, p.vel, hit_target, dist_m, faction);
                         emit_gpu_fx_burst(nx_p, -dir_c, 8u, 2u, select(8u, mat_id, mat_id >= 1u && mat_id <= 31u), i * 53u + frame_u);
                         p.pos = nx_p + dir_c * (rad * 1.5 + 0.96);
                         if (mesh_id == 7u) {
@@ -728,7 +873,7 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                     // 2. Pierce-through
                     if (pierce > 0) {
                         pierce -= 1;
-                        push_proj_hit(i, 2u, select(0u, 1u, wall_hit && !ent_hit), gen, nx_p, p.vel, hit_target, dist_m);
+                        push_proj_hit(i, 2u, select(0u, 1u, wall_hit && !ent_hit), gen, nx_p, p.vel, hit_target, dist_m, faction);
                         emit_gpu_fx_burst(nx_p, -dir_c, 5u, 2u, select(select(8u, mat_id, mat_id >= 1u && mat_id <= 31u), sample_near_wall_mat(nx_p), wall_hit), i * 67u + frame_u);
                         p.pos = nx_p + dir_c * (rad * 1.4 + 0.62);
                         break;
@@ -751,7 +896,7 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                         let wmat = sample_near_wall_mat(nx_p);
                         emit_gpu_fx_burst(p.pos, wn, 7u, 2u, wmat, i * 79u + frame_u + u32(bounces));
                         if ((flags & FLAG_REPORT_BOUNCE) != 0u) {
-                            push_proj_hit(i, 3u, 1u, gen, p.pos, p.vel, 0xFFFFu, dist_m);
+                            push_proj_hit(i, 3u, 1u, gen, p.pos, p.vel, 0xFFFFu, dist_m, faction);
                         }
                         break;
                     }
@@ -769,7 +914,7 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                     // 5. Final Impact!
                     let out_n = select(-dir_c, get_sdf_normal(nx_p), wall_hit);
                     let sh_mat = select(select(8u, mat_id, mat_id >= 1u && mat_id <= 31u), sample_near_wall_mat(nx_p), wall_hit);
-                    push_proj_hit(i, 1u, select(0u, 1u, wall_hit && !ent_hit), gen, nx_p, p.vel, hit_target, dist_m);
+                    push_proj_hit(i, 1u, select(0u, 1u, wall_hit && !ent_hit), gen, nx_p, p.vel, hit_target, dist_m, faction);
                     emit_gpu_fx_burst(nx_p, out_n, 8u, 4u, sh_mat, i * 101u + frame_u);
                     p.life = 0.0;
                     particles[i] = p;
@@ -785,14 +930,14 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             ttimer -= dt;
             if (ttimer <= 0.0) {
                 ttimer = 0.0;
-                push_proj_hit(i, 4u, 0u, gen, p.pos, p.vel, 0xFFFFu, dist_m);
+                push_proj_hit(i, 4u, 0u, gen, p.pos, p.vel, 0xFFFFu, dist_m, faction);
             }
         }
 
         p.life -= dt;
         if (p.life <= 0.0 || p.pos.y < -240.0) {
             if ((flags & FLAG_REPORT_EXPIRE) != 0u) {
-                push_proj_hit(i, 4u, 0u, gen, p.pos, p.vel, 0xFFFDu, dist_m);
+                push_proj_hit(i, 4u, 0u, gen, p.pos, p.vel, 0xFFFDu, dist_m, faction);
             }
             p.life = 0.0;
             particles[i] = p;
@@ -810,11 +955,16 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             particles[tslot] = tp;
         }
 
-        // Save updated projectile metadata
+        // Save updated projectile metadata (including live GPU Parry / Mirror faction & homing!)
         let mine_bit = select(0u, 0x80000000u, is_mine);
+        pmeta.phys.w = homing;
+        pmeta.ctrl.x = (mesh_id & 0xFFu)
+                     | ((mat_id & 0x3FFu) << 8u)
+                     | ((faction & 0x3u) << 18u)
+                     | ((flags & 0xFFFu) << 20u);
         pmeta.ctrl.y = (u32(max(0, bounces)) & 0xFFu)
                      | ((u32(max(0, pierce)) & 0xFFu) << 8u)
-                     | (gen << 16u)
+                     | ((gen & 0x3FFFu) << 16u)
                      | mine_bit;
         pmeta.ctrl.w = pack2x16float(vec2<f32>(min(dist_m, 6500.0), max(0.0, ttimer)));
         proj_meta[i] = pmeta;

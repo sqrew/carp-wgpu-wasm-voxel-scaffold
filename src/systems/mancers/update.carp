@@ -96,6 +96,9 @@
           m-trap-timer (MancerBank.trap-timer mbk)
           active-count 0]
       (do
+        ;; Reset per-frame GPU Mancer Law & Halo Shield-Parry volumes before stepping active Mancers
+        (ParticleSystem.clear-mancer-zones! ps)
+
         ;; [U] Key: Summon an Ecomancer attuned to aimed pool/plume/rock or active Tank/palette material!
         (when (and (InputManager.action-pressed? input "spawn-mancer")
                    (> (- fc @(MancerBank.last-spawn-frame mbk)) 10))
@@ -484,6 +487,29 @@
                                                         (ECS.add-component! ecs &oent (CompBody.init @orb-rb))
                                                         (Array.aset! (MancerBank.orb-state mbk) oslot 3)
                                                         (Array.aset! (MancerBank.orb-age mbk) oslot 4.5f)
+                                                        ;; Flanking 3D Elemental Escort Shards when halo ring has 3+ orbs!
+                                                        (when (>= halo-cnt 3)
+                                                          (let [ecol (Materials.slime-color omat 0)
+                                                                er (Float.clamp 0.10f 1.0f (Double.to-float @(Vector3.x &ecol)))
+                                                                eg (Float.clamp 0.10f 1.0f (Double.to-float @(Vector3.y &ecol)))
+                                                                eb (Float.clamp 0.10f 1.0f (Double.to-float @(Vector3.z &ecol)))
+                                                                eem (if (Materials.has-tag? omat Materials.LUMINESCENT) 2.5f 1.15f)
+                                                                flvx (Double.to-float lvx)
+                                                                flvy (Double.to-float lvy)
+                                                                flvz (Double.to-float lvz)
+                                                                hlen-e (MancerSystem.fmax 0.1f (Float.sqrt (+ (* flvx flvx) (* flvz flvz))))
+                                                                rx-e (/ (- 0.0f flvz) hlen-e)
+                                                                rz-e (/ flvx hlen-e)
+                                                                emsh (MancerSystem.mancer-elem-mesh omat (+ fc mk))]
+                                                            (do
+                                                              (EngineState.spawn-enemy-projectile! state
+                                                                (+ ox (* rx-e 0.55f)) (+ oy 0.12f) (+ oz (* rz-e 0.55f))
+                                                                (+ (* flvx 1.24f) (* rx-e 2.4f)) (* flvy 1.10f) (+ (* flvz 1.24f) (* rz-e 2.4f))
+                                                                mk omat 1.0f 0.21f 3.6f 2.25f 1 0.68f 0.95f emsh er eg eb eem)
+                                                              (EngineState.spawn-enemy-projectile! state
+                                                                (- ox (* rx-e 0.55f)) (+ oy 0.12f) (- oz (* rz-e 0.55f))
+                                                                (- (* flvx 1.24f) (* rx-e 2.4f)) (* flvy 1.10f) (- (* flvz 1.24f) (* rz-e 2.4f))
+                                                                mk omat 1.0f 0.21f 3.6f 2.25f 1 0.68f 0.95f emsh er eg eb eem))))
                                                         ;; Directional muzzle shock-cone on orb launch!
                                                         (ParticleSystem.emit! ps ox oy oz
                                                           (Double.to-float (* lvx 0.52))
@@ -635,10 +661,17 @@
                                                                     (MancerSystem.destroy-orb-slot! state oslot false)
                                                                     (Array.aset! m-state mk 2)
                                                                     (Array.aset! m-timer mk 1.60f)))))
-                                                            ;; Move 1: Windup & Sling heavy physical halo orb!
-                                                            (do
-                                                              (Array.aset! m-state mk 1)
-                                                              (Array.aset! m-timer mk 0.30f)))))))))))))))
+                                                            (if (and (>= halo-cnt 2) (= roll 2))
+                                                              ;; Move 5: Consume 1 halo orb & unleash 5-Shard 3D GPU Elemental Fan Volley!
+                                                              (let [vslot (MancerSystem.find-ready-halo-orb state mk)]
+                                                                (when (>= vslot 0)
+                                                                  (do
+                                                                    (MancerSystem.cast-bender-shard-volley! state ps mk &pos &p-body &p-vel vslot fc)
+                                                                    (Array.aset! m-cast-cd mk 1.05f))))
+                                                              ;; Move 1: Windup & Sling heavy physical halo orb!
+                                                              (do
+                                                                (Array.aset! m-state mk 1)
+                                                                (Array.aset! m-timer mk 0.30f))))))))))))))))
 
                                     ;; 6. Levitating Hover & Standoff Strafing Locomotion (~1.65m hover over pools/floors!)
                                     (let [hurt-now @(Array.unsafe-nth m-hurt-cd mk)]

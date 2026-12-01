@@ -227,7 +227,7 @@
   "$DECL {
       uint32_t bnc_u = bounces < 0 ? 0u : (bounces > 255 ? 255u : (uint32_t)bounces);
       uint32_t prc_u = pierce < 0 ? 0u : (pierce > 255 ? 255u : (uint32_t)pierce);
-      uint32_t ctrl1 = bnc_u | (prc_u << 8u) | (((uint32_t)gen & 0x7FFFu) << 16u);
+      uint32_t ctrl1 = bnc_u | (prc_u << 8u) | (((uint32_t)gen & 0x3FFFu) << 16u);
       return raster_u32_as_f32(ctrl1);
   }")
 
@@ -262,7 +262,7 @@
   spawn-queue-buf (Ptr WGPUVertexBufferWrapper)      ;; storage: SpawnRequest array (4096 * 48 bytes)
   spawn-count-buf (Ptr WGPUVertexBufferWrapper)      ;; storage: 4 x f32 (fx_spawn_cnt, proj_spawn_cnt, 0, 0)
   dt-buf (Ptr WGPUVertexBufferWrapper)               ;; storage: 16 x f32 for flora-compute
-  sim-ub-buf (Ptr WGPUUniformBufferWrapper)          ;; uniform: 64 bytes (16 x f32) for particle-compute
+  sim-ub-buf (Ptr WGPUUniformBufferWrapper)          ;; uniform: 224 bytes (56 x f32) for particle-compute
   proj-meta-buf (Ptr WGPUVertexBufferWrapper)        ;; storage: 8192 * 32 bytes (ProjMeta)
   proj-spawn-queue-buf (Ptr WGPUVertexBufferWrapper) ;; storage: 1024 * 64 bytes (ProjSpawnReq)
   proj-hit-buf (Ptr WGPUVertexBufferWrapper)         ;; storage: 520 * 4 bytes (ProjHit ring + atomic header)
@@ -291,6 +291,10 @@
   bh-y Float
   bh-z Float
   bh-r Float
+  parry-ttl Float
+  parry-data (Array Float)
+  mzone-cnt Int
+  mzone-data (Array Float)
 ])
 
 (defmodule ParticleSystem
@@ -314,10 +318,10 @@
           proj-hit-ptr (particle-create-zeroed-storage-buf ctx 2080)
           proj-map-buf (gpu-readback-create-proj-map-buffer ctx)
 
-          ;; 2. Delta-time + camera world origin + time + player velocity + entity count + Black Hole buffers (64 bytes)
+          ;; 2. Delta-time + camera world origin + time + player velocity + entity count + Black Hole + Parry + 4 Mancer Zones
           dt-data (the (Array Float) [0.016f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f])
           dt-ptr (Result.unsafe-from-success (WGPURender.create-storage-vertex-buffer ctx &dt-data))
-          sim-ub-ptr (Result.unsafe-from-success (WGPURender.create-uniform-buffer ctx 64))
+          sim-ub-ptr (Result.unsafe-from-success (WGPURender.create-uniform-buffer ctx 224))
 
           ;; 3. VP + Camera basis + Camera pos uniform buffer (28 x f32 = 112 bytes)
           vp-ptr (Result.unsafe-from-success (WGPURender.create-uniform-buffer ctx 112))
@@ -466,7 +470,11 @@
         0.0f
         0.0f
         0.0f
-        0.0f)))
+        0.0f
+        0.0f
+        (Array.replicate 8 &0.0f)
+        0
+        (Array.replicate 32 &0.0f))))
 
   ;; -------------------------------------------------------------------------
   ;; Queue a particle emission event (CPU side, flushed to GPU once per frame)
@@ -612,6 +620,50 @@
       (when (and (> (Float.abs r) 0.02f) (< @(ParticleSystem.active-frames ps) 90))
         (ParticleSystem.set-active-frames! ps 90))))
 
+  ;; Activate Player Spell/Gauntlet/Saber/Vacuum Parry volume for `ttl` seconds (`Return-to-Sender` on GPU!)
+  (defn trigger-player-parry! [ps x y z rad-or-len dx dy dz mode ttl]
+    (let [pd (ParticleSystem.parry-data ps)
+          cur-ttl @(ParticleSystem.parry-ttl ps)
+          cur-mode @(Array.unsafe-nth pd 7)]
+      (when (or (<= cur-ttl 0.005f) (or (>= ttl cur-ttl) (>= mode cur-mode)))
+        (do
+          (Array.aset! pd 0 x)
+          (Array.aset! pd 1 y)
+          (Array.aset! pd 2 z)
+          (Array.aset! pd 3 rad-or-len)
+          (Array.aset! pd 4 dx)
+          (Array.aset! pd 5 dy)
+          (Array.aset! pd 6 dz)
+          (Array.aset! pd 7 mode)
+          (ParticleSystem.set-parry-ttl! ps ttl)
+          (when (< @(ParticleSystem.active-frames ps) 30)
+            (ParticleSystem.set-active-frames! ps 30))))))
+
+  (defn clear-mancer-zones! [ps]
+    (let [mz (ParticleSystem.mzone-data ps)]
+      (do
+        (ParticleSystem.set-mzone-cnt! ps 0)
+        (for [i 0 4]
+          (Array.aset! mz (+ (* i 8) 7) 0.0f)))))
+
+  (defn push-mancer-zone! [ps cx cy cz signed-rad law-a law-b signed-pol-str kind-code]
+    (let [cnt @(ParticleSystem.mzone-cnt ps)]
+      (when (< cnt 4)
+        (let [mz (ParticleSystem.mzone-data ps)
+              b (* cnt 8)]
+          (do
+            (Array.aset! mz b cx)
+            (Array.aset! mz (+ b 1) cy)
+            (Array.aset! mz (+ b 2) cz)
+            (Array.aset! mz (+ b 3) signed-rad)
+            (Array.aset! mz (+ b 4) (Float.from-int law-a))
+            (Array.aset! mz (+ b 5) (Float.from-int law-b))
+            (Array.aset! mz (+ b 6) signed-pol-str)
+            (Array.aset! mz (+ b 7) kind-code)
+            (ParticleSystem.set-mzone-cnt! ps (+ cnt 1))
+            (when (< @(ParticleSystem.active-frames ps) 15)
+              (ParticleSystem.set-active-frames! ps 15)))))))
+
   ;; -------------------------------------------------------------------------
   ;; Upload particle/projectile/flora params and record dispatches onto a shared encoder!
   ;; -------------------------------------------------------------------------
@@ -632,10 +684,24 @@
           awake-f (if any-awake? 1.0f 0.0f)
           r-cpu (Float.from-int @(RasterKit.cpu-count rk))
           r-max (Float.from-int @(RasterKit.max-instances rk))
+          next-pttl (Float.clamp 0.0f 5.0f (- @(ParticleSystem.parry-ttl ps) fdt))
+          pd (ParticleSystem.parry-data ps)
+          mz (ParticleSystem.mzone-data ps)
           dt-arr [fdt cx cy cz @(ParticleSystem.env-time ps) pvx pvz (Float.from-int fstep)
                   @(ParticleSystem.entity-count ps) awake-f r-cpu r-max
-                  @(ParticleSystem.bh-x ps) @(ParticleSystem.bh-y ps) @(ParticleSystem.bh-z ps) @(ParticleSystem.bh-r ps)]]
+                  @(ParticleSystem.bh-x ps) @(ParticleSystem.bh-y ps) @(ParticleSystem.bh-z ps) @(ParticleSystem.bh-r ps)]
+          ub-arr (the (Array Float) (Array.replicate 56 &0.0f))]
       (do
+        (ParticleSystem.set-parry-ttl! ps next-pttl)
+        (when (<= next-pttl 0.001f)
+          (Array.aset! pd 7 0.0f))
+        (for [k 0 16]
+          (Array.aset! &ub-arr k @(Array.unsafe-nth &dt-arr k)))
+        (for [k 0 8]
+          (Array.aset! &ub-arr (+ 16 k) @(Array.unsafe-nth pd k)))
+        (for [k 0 32]
+          (Array.aset! &ub-arr (+ 24 k) @(Array.unsafe-nth mz k)))
+
         (ParticleSystem.set-prev-cx! ps cx)
         (ParticleSystem.set-prev-cz! ps cz)
         (ParticleSystem.set-frame-step! ps (Int.mod (+ fstep 1) 1000000))
@@ -643,9 +709,9 @@
         ;; Reset 32-byte DrawIndirect args ({54, 0, 0, 0, 6, 0, 0, 0}) before GPU atomic compaction
         (particle-reset-indirect-buffer! ctx @(ParticleSystem.indirect-buf ps))
 
-        ;; Upload 16-float params to both flora storage buffer & particle-compute uniform buffer (64 bytes)
+        ;; Upload 16-float params to flora storage buffer & 56-float (224B) params to particle-compute uniform buffer
         (WGPURender.update-vertex-buffer ctx @(ParticleSystem.dt-buf ps) &dt-arr)
-        (WGPURender.update-uniform-buffer ctx @(ParticleSystem.sim-ub-buf ps) &dt-arr)
+        (WGPURender.update-uniform-buffer ctx @(ParticleSystem.sim-ub-buf ps) &ub-arr)
 
         ;; 1. Always dispatch lightweight 65,536-slot toroidal tethered flora compute (1,024 WGs)
         (GPUBatcher.batch-dispatch batch-encoder
@@ -672,6 +738,8 @@
                     @(ParticleSystem.spawn-pipeline ps)
                     @(ParticleSystem.spawn-bg ps)
                     1))))
+            ;; Clear per-frame atomic Mancer Halo Shield-Parry claim bitmask (`proj_hits[2]`, byte 8..12)
+            (GPUBatcher.batch-clear-buffer batch-encoder (particle-get-v-buffer @(ParticleSystem.proj-hit-buf ps)) 8l 4l)
             (GPUBatcher.batch-dispatch batch-encoder
               @(ParticleSystem.compute-pipeline ps)
               @(ParticleSystem.compute-bg ps)

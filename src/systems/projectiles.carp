@@ -32,6 +32,67 @@
             (WandSystem.apply-impact-forces-and-reactions-scaled! state world ps ecs
               hx hy hz dx dy dz 0.0f blast-r ietag iwid imat (* 0.55f dmg-m)))))))
 
+  ;; Resolve Enemy (`orig-fac == 1`) Mancer Elemental Shard / Geometric Law Projectile Impact
+  ;;   - If `parried?` (`live-fac == 0`): Return-to-Sender Counter-Strike against Mancers & Hoppers!
+  ;;   - If unparried (`live-fac == 1`): Damages Player on direct/splash hit & deposits authentic Mancer matter/Law pulse!
+  (defn resolve-enemy-proj-impact! [state world ps ecs hx hy hz dx dy dz mslot mmat pol-sign brad bdmg bblast target parried? fc]
+    (let [is-law? (MancerSystem.lawmancer? mmat)
+          pvec (Vector3.init (Double.from-float hx) (Double.from-float hy) (Double.from-float hz))
+          cam-pos (Camera.pos (Player.camera (EngineState.player state)))
+          p-body (Vector3.sub cam-pos &(Vector3.init 0.0 0.55 0.0))
+          p-dist (Double.to-float (Vector3.mag &(Vector3.sub &p-body &pvec)))
+          splash-r (+ brad 1.35f)
+          direct-p? (= target 65534)]
+      (if parried?
+        (let [etag (if is-law?
+                     (let [la (MancerSystem.law-a-of mmat)]
+                       (if (= la 0) (if (>= pol-sign 0.0f) 2 3)
+                       (if (= la 5) 6 0)))
+                     (WandSystem.mat-elem-tag mmat 0))
+              ret-mat (if is-law? 0.0f mmat)]
+          (do
+            (ParticleSystem.emit-sparks! ps hx hy hz (- 0.0f dx) 0.7f (- 0.0f dz) 24)
+            (ParticleSystem.emit! ps hx hy hz 0.0f 4.2f 0.0f 1.8f 20 PARTICLE-TYPE-MAGIC 0.45f 0.16f)
+            (when (and (not is-law?) (> mmat 0.5f))
+              (if (Materials.solid? mmat)
+                (if (Materials.granular? mmat)
+                  (EngineState.push-voxel-action! state hx (+ hy 0.25f) hz 1.55f (- 0.0f mmat) 0.90f 0.0f)
+                  (ParticleSystem.emit-shrapnel! ps hx (+ hy 0.15f) hz (* dx -5.0f) 4.5f (* dz -5.0f) 2.2f 6 (Float.round mmat) 0.48f))
+                (EngineState.push-voxel-action! state hx (+ hy 0.20f) hz 2.10f mmat 0.78f 0.0f)))
+            (WandSystem.apply-impact-forces-and-reactions-scaled! state world ps ecs
+              hx hy hz dx dy dz 24.0f (Float.clamp 2.2f 4.2f (* bblast 2.4f)) etag 2 ret-mat (* bdmg 2.65f))))
+        (do
+          (when (or direct-p? (< p-dist splash-r))
+            (let [fall (if direct-p? 1.0f (Float.clamp 0.35f 0.85f (- 1.0f (/ p-dist (+ splash-r 0.25f)))))
+                  raw-hp (* (* bdmg 11.5f) fall)
+                  kx (Double.from-float (* dx (* 9.5f fall)))
+                  ky (Double.from-float (+ (* dy (* 4.2f fall)) 3.4f))
+                  kz (Double.from-float (* dz (* 9.5f fall)))]
+              (do
+                (when (and (not is-law?)
+                           (and (>= mslot 0)
+                                (and (< mslot 4)
+                                     (or (Materials.flammable? mmat) (Materials.explosive? mmat)))))
+                  (Array.aset! (MancerBank.trap-timer (EngineState.mancers state)) mslot 4.2f))
+                (ignore (PlayerSystem.damage-player! state raw-hp true kx ky kz)))))
+          (if is-law?
+            (let [ms-safe (Int.clamp 0 3 mslot)]
+              (do
+                (MancerSystem.apply-mancer-law! state world ecs ps ms-safe mmat pol-sign &pvec 2.45 0.0 1.05 0.032 fc)
+                (ParticleSystem.emit! ps hx hy hz 0.0f 3.0f 0.0f 1.2f 10 PARTICLE-TYPE-MAGIC 0.34f 0.10f)))
+            (let [jpt (Materials.jet-ptype mmat)
+                  rm (Float.round mmat)]
+              (do
+                (ParticleSystem.emit! ps hx (+ hy 0.15f) hz (* dx -3.5f) 3.6f (* dz -3.5f) 1.25f 10 jpt 0.34f 0.20f)
+                (if (Materials.explosive? mmat)
+                  (EngineState.enqueue-explosion! state hx hy hz 2.55f 0.68f -1)
+                  (if (Materials.solid? mmat)
+                    (if (Materials.granular? mmat)
+                      (EngineState.push-voxel-action! state hx (+ hy 0.25f) hz 1.55f (- 0.0f mmat) 0.92f 0.0f)
+                      (when (and (/= rm 10) (= rm 6))
+                        (EngineState.push-voxel-action! state hx (+ hy 0.18f) hz 1.65f 18.0f 0.65f 0.0f)))
+                    (EngineState.push-voxel-action! state hx (+ hy 0.20f) hz (if (Materials.liquid? mmat) 1.95f 2.65f) mmat 0.76f 0.0f))))))))))
+
   (defn drain-hits! [state]
     (let [cnt (gpu-readback-pop-proj-hit-count)]
       (when (> cnt 0)
@@ -95,6 +156,8 @@
                         dy (if (> spd 0.01f) (* vy inv-s) 1.0f)
                         dz (if (> spd 0.01f) (* vz inv-s) 0.0f)
                         faction @(Array.unsafe-nth p-fac slot)
+                        live-fac (gpu-proj-hit-faction k)
+                        halo-parry? (and (>= target 65528) (<= target 65531))
                         wid @(Array.unsafe-nth p-wid slot)
                         bmat @(Array.unsafe-nth p-bmat slot)
                         biw @(Array.unsafe-nth p-biw slot)
@@ -134,12 +197,34 @@
                       (WandBelt.set-pending-fx4! wb fx4-cur)
                       (WandBelt.set-pending-tfx4! wb tfx4)
 
-                      ;; Enemy projectile (`faction == 1`) hitting Player capsule (`0xFFFE` = `65534`)
-                      (when (and (= faction 1) (= target 65534))
-                        (ignore (PlayerSystem.damage-player! state (* bdmg 14.0f) true
-                                  (Double.from-float (* dx 8.5f))
+                      ;; Solar-Mirror-reflected Player projectile (`faction == 0 && live-fac == 1`) hitting Player!
+                      (when (and (= faction 0) (and (= live-fac 1) (= target 65534)))
+                        (ignore (PlayerSystem.damage-player! state (* bdmg 12.5f) true
+                                  (Double.from-float (* dx 9.0f))
                                   (Double.from-float (+ (* dy 4.5f) 3.5f))
-                                  (Double.from-float (* dz 8.5f)))))
+                                  (Double.from-float (* dz 9.0f)))))
+
+                      (if halo-parry?
+                        ;; Ecomancer Telekinetic Halo Shield-Parry intercepted this GPU projectile!
+                        (let [mslot (- target 65528)
+                              oslot (MancerSystem.find-ready-halo-orb state mslot)
+                              ipos (Vector3.init (Double.from-float hx) (Double.from-float hy) (Double.from-float hz))
+                              ivel (Vector3.init (Double.from-float vx) (Double.from-float vy) (Double.from-float vz))]
+                          (do
+                            (ParticleSystem.emit-sparks! ps hx hy hz 0.0f 1.0f 0.0f 20)
+                            (ParticleSystem.emit! ps hx hy hz 0.0f 3.4f 0.0f 1.35f 14 PARTICLE-TYPE-MAGIC 0.35f 0.10f)
+                            (Array.aset! (MancerBank.flash (EngineState.mancers state)) mslot -1.0f)
+                            (when (>= oslot 0)
+                              (MancerSystem.trigger-orb-impact! state oslot &ipos &ivel))
+                            (Array.aset! p-alive slot false)))
+
+                      (if (= faction 1)
+                        ;; Enemy Mancer / Lawmancer Projectile (`orig-fac == 1`, unparried `live-fac == 1` OR Return-to-Sender `live-fac == 0`!)
+                        (when (= evt 1)
+                          (do
+                            (ProjectileSystem.resolve-enemy-proj-impact! state world ps ecs
+                              hx hy hz dx dy dz wid bmat bim brad bdmg bblast target (= live-fac 0) fc)
+                            (Array.aset! p-alive slot false)))
 
                       (if (= evt 1)
                         ;; === 1. FINAL IMPACT (or Armed Caltrop Mine Proximity Trip!) ===
@@ -286,7 +371,7 @@
                                           brad bdmg bblast (if (and (< bspl 0) (> exp 0)) (- bspl 10) bspl) 0 blgt bhom bsty fxp))
                                       (ProjectileSystem.apply-coalesced-pellet-hit! state world ps ecs
                                         hx hy hz dx dy dz wid bmat biw bim brad bdmg bblast fxp)))
-                                  (Array.aset! p-alive slot false))))))))))))
+                                  (Array.aset! p-alive slot false))))))))))))))
             (WandBelt.set-pending-fx3! wb 0)
             (WandBelt.set-pending-tfx3! wb 0)
             (WandBelt.set-pending-fx4! wb 0)
