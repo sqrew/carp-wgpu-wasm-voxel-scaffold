@@ -62,13 +62,19 @@
   ;; Pulverize a shredded Boulder, Wall Quarry chunk, or Mancer Orb into supersonic shrapnel along Ophanim's +/-45 deg X-planes!
   (defn ophanim-shred-burst! [state ps x y z hx-a hz-a v1x v1y v1z v2x v2y v2z mat-id cnt spd-base sh-dmg sh-bls sh-fx fc]
     (let [drv (WandSystem.delivery-phase mat-id)
-          grav (if (< mat-id 255.5f) 3.4f 1.1f)
+          grav (if (or (<= mat-id 0.5f) (Materials.solid? mat-id)) 3.4f 1.1f)
           phi0 (* (Float.from-int (Int.mod fc 32)) 0.1963495f)
-          step (/ 6.2831853f (Float.from-int (WandSystem.clamp-int 1 20 cnt)))]
+          step (/ 6.2831853f (Float.from-int (WandSystem.clamp-int 1 20 cnt)))
+          sh-mhint (if (Materials.solid? mat-id)
+                     VoxelMeshes.ROCK-SHARD-A
+                     VoxelMeshes.CRYSTAL-SPIKE)]
       (do
         (ParticleSystem.emit-sparks! ps x y z 0.0f 1.0f 0.0f 26)
-        (when (< mat-id 255.5f)
-          (ParticleSystem.emit-debris! ps x y z 0.0f 1.0f 0.0f 14))
+        (when (or (<= mat-id 0.5f) (Materials.solid? mat-id))
+          (let [smat (if (> mat-id 0.5f) (Float.round mat-id) 1)]
+            (do
+              (ParticleSystem.emit-debris! ps x y z 0.0f 1.0f 0.0f 12)
+              (ParticleSystem.emit-boulder-shards! ps x y z 0.0f 6.5f 0.0f 2.65f 4 smat 1.45f))))
         (EngineState.push-wake-capsule! state x (- y 0.35f) z x (+ y 0.45f) z
           4.25f 4.80f 0.0f 2.2f 0.0f 3.65f)
         (for [si 0 cnt]
@@ -79,10 +85,11 @@
                 vx-d (if plane-b? (+ (* hx-a ca) (* v2x sa)) (+ (* hx-a ca) (* v1x sa)))
                 vy-d (if plane-b? (* v2y sa) (* v1y sa))
                 vz-d (if plane-b? (+ (* hz-a ca) (* v2z sa)) (+ (* hz-a ca) (* v1z sa)))]
-            (WandSystem.spawn-bolt-fx! state
+            (ProjectileSystem.spawn-wand-bullet! state
               (+ x (* vx-d 0.38f)) (+ y (* vy-d 0.38f)) (+ z (* vz-d 0.38f))
               (* vx-d spd-base) (* vy-d spd-base) (* vz-d spd-base)
-              drv mat-id -1 0.0f 0.24f grav 0.86f 3 2 0 2 0 sh-dmg sh-bls 0.0f sh-fx))))))
+              drv mat-id -1 0.0f 0.24f grav 0.86f 3 2 0 2 0 sh-dmg sh-bls 0.0f
+              sh-fx 0 0 0.0f 0 0 0 sh-mhint))))))
 
 
   ;; Step Ophanim's Mancer Halo-Orb Ripper, Slime-Peeler, Creature Blender, & Dual-Boulder Cuisinart!
@@ -259,7 +266,7 @@
           (let [sent1 (ECS.Entity.init (Handle.init shred1-idx shred1-gen))
                 svec1 (Vector3.init (Double.from-float shred1-x) (Double.from-float shred1-y) (Double.from-float shred1-z))
                 near-m1 (CritterSystem.sample-solid-mat-near world &svec1)
-                bmat1 (if (and (>= near-m1 1.0f) (< near-m1 250.0f)) near-m1 1.0f)]
+                bmat1 (if (Materials.solid? near-m1) near-m1 1.0f)]
             (do
               (GameWorld.destroy-entity! ecs &sent1)
               (WandSystem.ophanim-shred-burst! state ps shred1-x shred1-y shred1-z hx-a hz-a v1x v1y v1z v2x v2y v2z
@@ -268,7 +275,7 @@
           (let [sent2 (ECS.Entity.init (Handle.init shred2-idx shred2-gen))
                 svec2 (Vector3.init (Double.from-float shred2-x) (Double.from-float shred2-y) (Double.from-float shred2-z))
                 near-m2 (CritterSystem.sample-solid-mat-near world &svec2)
-                bmat2 (if (and (>= near-m2 1.0f) (< near-m2 250.0f)) near-m2 1.0f)]
+                bmat2 (if (Materials.solid? near-m2) near-m2 1.0f)]
             (do
               (GameWorld.destroy-entity! ecs &sent2)
               (WandSystem.ophanim-shred-burst! state ps shred2-x shred2-y shred2-z hx-a hz-a v1x v1y v1z v2x v2y v2z
@@ -291,7 +298,7 @@
           noz (Float.clamp 0.72f 1.85f (+ (* brad 0.26f) 0.48f))
           reach (* (+ 5.8f (* brad 1.35f)) scale)
           jrad (Float.clamp 1.15f 2.65f (* (+ 1.05f (* brad 0.28f)) scale))
-          ptype (if (= (Float.round fluid-mat) 261) 105.0f (Materials.jet-ptype fluid-mat))
+          ptype (if (= (Float.round fluid-mat) 22) 122.0f (Materials.jet-ptype fluid-mat))
           pcnt (WandSystem.clamp-int 12 44 (Float.round (* 20.0f scale)))
           nx (+ px (* jx noz))
           ny (+ py (* jy noz))
@@ -300,7 +307,7 @@
           sy (- py (* jy noz))
           sz (- pz (* jz noz))]
       (do
-        (when (and (> fluid-mat 255.5f) (< fluid-mat 511.5f))
+        (when (Materials.liquid? fluid-mat)
           (do
             (WandSystem.inject-gpu-reagent! state nx ny nz jrad fluid-mat 0.92f)
             (WandSystem.inject-gpu-reagent! state sx sy sz jrad fluid-mat 0.92f)))
@@ -606,7 +613,7 @@
                               hd (Double.sqrt (+ (+ (* hdx hdx) (* hdy hdy)) (* hdz hdz)))]
                           (if (< hd (+ r-eat 0.24))
                             (do
-                              (WandSystem.emit-bh-marinara-jets! state ps px py pz brad 261.0f 1.05f az-idx)
+                              (WandSystem.emit-bh-marinara-jets! state ps px py pz brad 22.0f 1.05f az-idx)
                               (EnemySystem.kill-hopper! state hk &hpos jx jy jz)
                               (set! eaten (+ eaten 2)))
                             (when (and (< hd (* r-eat 3.8)) (= (Int.mod (+ fc hk) 7) 0))
@@ -635,7 +642,7 @@
                           (if (< md (+ r-eat 0.30))
                             (do
                               (WandSystem.emit-bh-marinara-jets! state ps px py pz brad
-                                (if is-law? 0.0f 261.0f) 1.45f az-idx)
+                                (if is-law? 0.0f 22.0f) 1.45f az-idx)
                               (MancerSystem.kill-mancer! state mk &mpos jx jy jz)
                               (set! eaten (+ eaten 4)))
                             (when (and (not is-law?) (and (< md (* r-eat 3.8)) (= (Int.mod (+ fc mk) 7) 0)))
@@ -660,7 +667,7 @@
                               adz (- dpz @(Vector3.z &apos))
                               ad (Double.sqrt (+ (+ (* adx adx) (* ady ady)) (* adz adz)))
                               amat @(Array.unsafe-nth c-mat ak)
-                              s-liq (if (and (> amat 256.5f) (< amat 511.5f)) amat 257.0f)]
+                              s-liq (if (Materials.liquid? amat) amat 18.0f)]
                           (when (< ad (+ r-eat 0.22))
                             (do
                               (WandSystem.emit-bh-marinara-jets! state ps px py pz brad s-liq 0.88f az-idx)
@@ -714,7 +721,7 @@
           stag (if (and (not is-bh?) (and (<= bmat 0.5f) (= raw-tag 0))) 2 raw-tag)
           crad (Float.clamp 2.85f 6.80f (* peak-rad (if s-hvy? 0.92f 0.76f)))
           near-m (CritterSystem.sample-solid-mat-near world &pvec)
-          cmat (if (and (>= near-m 1.0f) (< near-m 250.0f)) near-m 1.0f)
+          cmat (if (and (Materials.solid? near-m) (and (/= (Float.round near-m) 16) (/= (Float.round near-m) 31))) near-m 1.0f)
           ospd0 (* 44.5f (WandSystem.mod-spd-mul acc 0))
           phi0 (* (Float.from-int (Int.mod (+ fc (* bi 11)) 32)) 0.1963495f)
           player-id @(EngineState.player-ent-id state)]
@@ -750,21 +757,23 @@
                 (- pop-x (* jx 12.0f)) (- pop-y (* jy 12.0f)) (- pop-z (* jz 12.0f))
                 (+ pop-x (* jx 12.0f)) (+ pop-y (* jy 12.0f)) (+ pop-z (* jz 12.0f))
                 6.25f 0.0f (* jx 42.0f) (* jy 42.0f) (* jz 42.0f) 3.75f)
-              (WandSystem.spawn-bolt-fx! state
+              (ProjectileSystem.spawn-wand-bullet! state
                 (+ pop-x (* jx 0.85f)) (+ pop-y (* jy 0.85f)) (+ pop-z (* jz 0.85f))
                 (* jx 112.0f) (* jy 112.0f) (* jz 112.0f)
-                wid bmat biw bim 0.56f 0.0f 0.85f 1 6 0 3 1 (* bdmg 2.45f) (* bblast 1.65f) 0.0f shell-fx)
-              (WandSystem.spawn-bolt-fx! state
+                wid bmat biw bim 0.56f 0.0f 0.85f 1 6 0 3 1 (* bdmg 2.45f) (* bblast 1.65f) 0.0f
+                shell-fx 0 0 0.0f 0 0 0 VoxelMeshes.HEX-SABOT)
+              (ProjectileSystem.spawn-wand-bullet! state
                 (- pop-x (* jx 0.85f)) (- pop-y (* jy 0.85f)) (- pop-z (* jz 0.85f))
                 (* jx -112.0f) (* jy -112.0f) (* jz -112.0f)
-                wid bmat biw bim 0.56f 0.0f 0.85f 1 6 0 3 1 (* bdmg 2.45f) (* bblast 1.65f) 0.0f shell-fx))))
-        (if (> bmat 255.0f)
+                wid bmat biw bim 0.56f 0.0f 0.85f 1 6 0 3 1 (* bdmg 2.45f) (* bblast 1.65f) 0.0f
+                shell-fx 0 0 0.0f 0 0 0 VoxelMeshes.HEX-SABOT))))
+        (if (Materials.fluid? bmat)
           (WandSystem.inject-gpu-reagent! state pop-x pop-y pop-z (Float.clamp 2.6f 5.2f (* base-rad 2.8f)) bmat 0.92f)
           (if (and (> bmat 0.5f) (or (Materials.granular? bmat) (WandSystem.reactive-solid? bmat)))
             (WandSystem.inject-gpu-reagent! state pop-x pop-y pop-z (Float.clamp 2.2f 4.4f (* base-rad 2.3f)) (- 0.0f bmat) 0.96f)
             (when (not is-bh?)
-              (WandSystem.inject-gpu-reagent! state pop-x pop-y pop-z (Float.clamp 2.8f 5.4f (* base-rad 3.0f)) 515.0f 0.88f))))
-        (when (and has-dual? (> bim 255.0f))
+              (WandSystem.inject-gpu-reagent! state pop-x pop-y pop-z (Float.clamp 2.8f 5.4f (* base-rad 3.0f)) 28.0f 0.88f))))
+        (when (and has-dual? (Materials.fluid? bim))
           (WandSystem.inject-gpu-reagent! state pop-x (+ pop-y 0.45f) pop-z (Float.clamp 2.5f 5.0f (* base-rad 2.6f)) bim 0.88f))
 
         ;; 3. Cataclysmic RigidBody Blast Fling (`(/= eid player-id)` protects Boomerang Sun-Gods!)
@@ -827,8 +836,8 @@
                         wd (Physics.sample-sdf-trilinear world &wvec)]
                     (when (and (<= wd 0.65f) (> wd -900.0f))
                       (let [wm-raw (CritterSystem.sample-solid-mat-near world &wvec)]
-                        (when (and (/= wm-raw 255.0f) (/= (Float.abs wm-raw) 18.0f))
-                          (let [wm (if (and (>= wm-raw 1.0f) (< wm-raw 250.0f)) wm-raw 1.0f)
+                        (when (and (/= (Float.abs wm-raw) 31.0f) (/= (Float.abs wm-raw) 16.0f))
+                          (let [wm (if (Materials.solid? wm-raw) wm-raw 1.0f)
                                 wnrm (Physics.estimate-sdf-normal world &wvec)
                                 wnx (Double.to-float @(Vector3.x &wnrm))
                                 wny (Double.to-float @(Vector3.y &wnrm))
@@ -837,22 +846,20 @@
                                 bx (+ wx (* wnx 0.78f))
                                 by (+ wy (* wny 0.78f))
                                 bz (+ wz (* wnz 0.78f))
-                                bpos (Vector3.init (Double.from-float bx) (Double.from-float by) (Double.from-float bz))
-                                bvel (Vector3.init (Double.from-float (+ (* bdx 28.5f) (* wnx 8.5f)))
-                                                   (Double.from-float (+ (* by-d 16.0f) 13.5f))
-                                                   (Double.from-float (+ (* bdz 28.5f) (* wnz 8.5f))))]
+                                evx (+ (* bdx 25.5f) (* wnx 8.5f))
+                                evy (+ (* by-d 15.0f) 11.5f)
+                                evz (+ (* bdz 25.5f) (* wnz 8.5f))]
                             (do
                               (set! hit-w? true)
                               (EngineState.push-voxel-action! state wx wy wz sr-e wm -1.0f 2.0f)
-                              (when (< @(EngineState.fsi-count state) 42)
-                                (ignore (EditingSystem.spawn-boulder! state bpos bvel (Double.from-float (* 0.44f m-sc)) wm 12000l)))))))))))
-              (when (and (not hit-w?) (and (= (Int.mod bi-e 2) 0) (< @(EngineState.fsi-count state) 42)))
-                (let [bpos (Vector3.init (Double.from-float (+ pop-x (* bdx 0.95f)))
-                                         (Double.from-float (+ pop-y 0.65f))
-                                         (Double.from-float (+ pop-z (* bdz 0.95f))))
-                      bvel (Vector3.init (Double.from-float (* bdx 29.5f)) 13.5 (Double.from-float (* bdz 29.5f)))
-                      ej-mat (if (and (> bmat 0.5f) (< bmat 250.0f)) bmat cmat)]
-                  (ignore (EditingSystem.spawn-boulder! state bpos bvel (Double.from-float (* 0.44f m-sc)) ej-mat 12000l)))))))
+                              (ParticleSystem.emit-boulder-shards! ps bx by bz evx evy evz 3.45f 3 (Float.round wm) 0.34f)
+                              (ParticleSystem.emit-shrapnel! ps bx by bz (* evx 1.15f) (* evy 1.12f) (* evz 1.15f) 2.45f 6 (Float.round wm) 0.48f)))))))))
+              (when (and (not hit-w?) (= (Int.mod bi-e 2) 0))
+                (let [ej-mat (if (Materials.solid? bmat) bmat cmat)]
+                  (ParticleSystem.emit-boulder-shards! ps
+                    (+ pop-x (* bdx 0.95f)) (+ pop-y 0.65f) (+ pop-z (* bdz 0.95f))
+                    (* bdx 26.5f) 12.5f (* bdz 26.5f)
+                    3.40f 3 (Float.round ej-mat) 0.32f))))))
 
         (when (> blk 0)
           (WandSystem.blink-with-polarity! state world ps ecs pop-x (+ pop-y 0.45f) pop-z nx ny nz inv))
@@ -866,18 +873,18 @@
                 dz (* (WandSystem.fsin theta) rn)
                 swap-t? (and has-dual? (= (Int.mod ni 2) 1))
                 odrv (if swap-t? biw (if (and (<= bmat 0.5f) (not is-bh?)) 2 wid))
-                obmat (if swap-t? bim (if (and (<= bmat 0.5f) (not is-bh?)) 515.0f bmat))
+                obmat (if swap-t? bim (if (and (<= bmat 0.5f) (not is-bh?)) 28.0f bmat))
                 oinf (if swap-t? wid biw)
                 oimat (if swap-t? bmat bim)
                 orad (Float.clamp 0.22f 0.52f (* base-rad 0.26f))
                 ospd (* ospd0 (- 1.08f (* 0.0025f (Float.from-int ni))))
                 olgt (if (= (Int.mod ni 4) 0) 2 1)
                 otk (if (or (= tkind 1) (= tkind 4)) tkind 0)]
-            (WandSystem.spawn-bolt-trig! state
+            (ProjectileSystem.spawn-wand-bullet! state
               (+ pop-x (* dx 0.65f)) (+ pop-y (* dy 0.65f)) (+ pop-z (* dz 0.65f))
               (* dx ospd) (* dy ospd) (* dz ospd)
               odrv obmat oinf oimat orad 1.4f 1.15f (+ 2 bbnc) (+ 1 bprc) 0 olgt 5
-              (* bdmg 0.85f) (* bblast 0.82f) bhom shell-fx otk 0.0f (if (> otk 0) tpack 0) (if (> otk 0) tfx 0)))))))
+              (* bdmg 0.85f) (* bblast 0.82f) bhom shell-fx 0 otk 0.0f (if (> otk 0) tpack 0) (if (> otk 0) tfx 0) 0 -1))))))
 
 
   ;; `105 = ◆ Starburst` Seismic Detonation + Radial Patooey + 8-Orb Heavy Point-Nova:
@@ -994,7 +1001,7 @@
         ;; 3. THE RADIAL PATOOEY: 12-Way 360-Degree Arcing Reagent Gob Fountain (or Convergent Ring-Spit with `Invert`!)
         (let [near-vec (Vector3.init (Double.from-float px) (Double.from-float (- py 0.55f)) (Double.from-float pz))
               near-m (CritterSystem.sample-solid-mat-near world &near-vec)
-              boulder-mat (if (and (>= near-m 1.0f) (< near-m 250.0f)) near-m 1.0f)]
+              boulder-mat (if (Materials.solid? near-m) near-m 1.0f)]
           (for [pi 0 12]
             (let [paz (+ phi0 (* (Float.from-int pi) 0.5235988f))
                   pdx (WandSystem.fcos paz)
@@ -1025,24 +1032,24 @@
                 ;; Immediate radial reagent ring-spit at `1.65m` on every 3rd spoke (`4` compass geysers)!
                 (when (= (Int.mod pi 3) 0)
                   (do
-                    (if (> pbmat 255.5f)
+                    (if (Materials.fluid? pbmat)
                       (WandSystem.inject-gpu-reagent! state gx pop-y gz (* 1.55f m-sc) pbmat 0.68f)
                       (when (and (> pbmat 0.5f) (or (Materials.granular? pbmat) (WandSystem.reactive-solid? pbmat)))
                         (WandSystem.inject-gpu-reagent! state gx pop-y gz (* 1.30f m-sc) (- 0.0f pbmat) 0.92f)))
                     (when (and (< d0 1.45f) (> d0 -900.0f))
-                      (let [bpos (Vector3.init (Double.from-float (+ pop-x (* pdx (if (> inv 0) 2.25f 0.65f))))
-                                               (Double.from-float (+ pop-y (if (> inv 0) 0.95f 0.35f)))
-                                               (Double.from-float (+ pop-z (* pdz (if (> inv 0) 2.25f 0.65f)))))
-                            bvel (if (> inv 0)
-                                   (Vector3.init (Double.from-float (* (- 0.0f pdx) 18.5f)) 2.5 (Double.from-float (* (- 0.0f pdz) 18.5f)))
-                                   (Vector3.init (Double.from-float (* pdx 18.5f)) 7.2 (Double.from-float (* pdz 18.5f))))]
-                        (ignore (EditingSystem.spawn-boulder! state bpos bvel (Double.from-float (* 0.38f m-sc)) boulder-mat 12000l))))))
+                      (let [bsx (+ pop-x (* pdx (if (> inv 0) 2.25f 0.65f)))
+                            bsy (+ pop-y (if (> inv 0) 0.95f 0.35f))
+                            bsz (+ pop-z (* pdz (if (> inv 0) 2.25f 0.65f)))
+                            bvx (if (> inv 0) (* (- 0.0f pdx) 18.5f) (* pdx 18.5f))
+                            bvy (if (> inv 0) 2.5f 7.2f)
+                            bvz (if (> inv 0) (* (- 0.0f pdz) 18.5f) (* pdz 18.5f))]
+                        (ParticleSystem.emit-boulder-shards! ps bsx bsy bsz bvx bvy bvz 2.85f 3 (Float.round boulder-mat) 0.32f)))))
                 ;; Arcing Patooey Gob (`12` gravity-lobbed alchemical loogies — or convergent crossfire gobs with `Invert`!)
-                (WandSystem.spawn-bolt-trig! state pox poy poz
+                (ProjectileSystem.spawn-wand-bullet! state pox poy poz
                   pvx pvy pvz
                   pdrv pbmat pinf pimat prad (if (> inv 0) 4.5f 15.2f) (if (> inv 0) 0.38f 0.62f) (if (> bbnc 0) 1 0) 0 0 1 0
                   (* bdmg 0.52f) (* bblast 0.72f) 0.0f
-                  pat-fx 0 0.0f 0 0)))))
+                  pat-fx 0 0 0.0f 0 0 0 VoxelMeshes.ICOSA)))))
 
         ;; 4. THE 8 HEAVY STAR-ORBS: 3D Square-Antiprism Point-Nova (or `🔄 Invert` Convergent 8-Orb Guillotine!)
         (for [oi 0 8]
@@ -1081,10 +1088,10 @@
                 ospd (* (* ospd0 ostag) (if (> inv 0) -1.0f 1.0f))
                 eff-olife (if (and (> inv 0) (and (= hvr 0) (= bmg 0))) (* olife 0.52f) olife)
                 olgt (if (= (Int.mod oi 2) 0) 2 1)]
-            (WandSystem.spawn-bolt-trig! state ox oy oz
+            (ProjectileSystem.spawn-wand-bullet! state ox oy oz
               (* dx ospd) (* dy ospd) (* dz ospd)
               odrv obmat oinf oimat brad ograv eff-olife bbnc bprc 0 olgt 5 bdmg bblast bhom
-              fxp tkind ottimer tpack tfx))))))
+              fxp 0 tkind ottimer tpack tfx 0 -1))))))
 
 
   ;; [103] Bolt Gyre Power Core (`bsty == 3`): Dual-Reagent 360-degree radial sub-bolt sprinkler (or `🔄 Invert` Convergent Crossfire Ring!).
@@ -1132,12 +1139,12 @@
                          exp inv imp pls srg hlx sin-m
                          (if (and (> inv 0) (= raw-stk 3)) 3 (if (>= eff-stk 2) 1 0)))]
             (do
-              (if (> bmat 255.0f)
+              (if (Materials.fluid? bmat)
                 (WandSystem.inject-gpu-reagent! state (- px ox) py (- pz oz) (* brad 4.2f) bmat 0.52f)
                 (when (and (> bmat 0.5f) (or (Materials.granular? bmat) (WandSystem.reactive-solid? bmat)))
                   (WandSystem.inject-gpu-reagent! state (- px ox) py (- pz oz) (* brad 3.2f) (- 0.0f bmat) 0.85f)))
               (when has-dual?
-                (if (> bim 255.0f)
+                (if (Materials.fluid? bim)
                   (WandSystem.inject-gpu-reagent! state (+ px ox) py (+ pz oz) (* brad 4.2f) bim 0.52f)
                   (when (or (Materials.granular? bim) (WandSystem.reactive-solid? bim))
                     (WandSystem.inject-gpu-reagent! state (+ px ox) py (+ pz oz) (* brad 3.2f) (- 0.0f bim) 0.85f))))
@@ -1157,15 +1164,17 @@
                                            (Double.from-float (+ pz (* gsa 3.2f))))
                           rd (Physics.sample-sdf-trilinear world &rv)
                           rr (if (and (<= rd 0.22f) (> rd -900.0f)) 1.05f 3.2f)]
-                      (WandSystem.spawn-bolt-fx! state (+ px (* gca rr)) (+ py 0.55f) (+ pz (* gsa rr))
+                      (ProjectileSystem.spawn-wand-bullet! state (+ px (* gca rr)) (+ py 0.55f) (+ pz (* gsa rr))
                         (- 0.0f gvx) -2.4f (- 0.0f gvz) sw sm -1 0.0f
                         sub-r sgrav 0.36f
                         (if (> bounces 0) 2 1) (if (> pierce 0) 1 0)
-                        0 blgt 0 (* base-dmg 0.48f) (* bblast 0.65f) bhom sub-fx))
-                    (WandSystem.spawn-bolt-fx! state px py pz gvx 1.8f gvz sw sm -1 0.0f
+                        0 blgt 0 (* base-dmg 0.48f) (* bblast 0.65f) bhom
+                        sub-fx 0 0 0.0f 0 0 0 -1))
+                    (ProjectileSystem.spawn-wand-bullet! state px py pz gvx 1.8f gvz sw sm -1 0.0f
                       sub-r sgrav 0.55f
                       (if (> bounces 0) 2 1) (if (> pierce 0) 1 0)
-                      0 blgt 0 (* base-dmg 0.48f) (* bblast 0.65f) bhom sub-fx)))))))
+                      0 blgt 0 (* base-dmg 0.48f) (* bblast 0.65f) bhom
+                      sub-fx 0 0 0.0f 0 0 0 -1)))))))
         (let [gpol (if (> inv 0) (- 0.0f inv-m) 1.0f)]
           (EngineState.push-wake-capsule! state px0 py0 pz0 px py pz
             4.35f (* -3.45f gpol) (* vx 0.25f) (* 1.65f gpol) (* vz 0.25f) (* -2.35f gpol))))
@@ -1303,10 +1312,10 @@
                   (ParticleSystem.emit! ps ox-s oy-s oz-s
                     (* ovx 0.12f) (+ (* ovy 0.12f) 1.2f) (* ovz 0.12f)
                     0.95f 6 PARTICLE-TYPE-MAGIC 0.26f 0.10f)
-                  (WandSystem.spawn-bolt-trig! state ox-s oy-s oz-s
+                  (ProjectileSystem.spawn-wand-bullet! state ox-s oy-s oz-s
                     ovx ovy ovz
                     odrv obmat oinf oimat orad ograv olife obnc bprc 0 olgt 5 odmg obls ohom
-                    orb-fx m-tk orb-tt tpack tfx)))))
+                    orb-fx 0 m-tk orb-tt tpack tfx 0 -1)))))
 
           ;; 1. Dual-Layer Wide 3D GPU `vel_texture` Field (negative `wrad` activates GPU Rankine Swirl!)
           ;;    With `🔄 Invert`: crushing `-11.5` microburst downdraft + radial floor pancake splat!
@@ -1365,12 +1374,12 @@
           (when (and (> storm-str 0.62f) (or (> trl 0) (= (Int.mod (+ fc bi) 2) 0)))
             (let [rrad (Float.clamp 1.15f 2.95f (* (+ 1.45f (* 0.35f (Float.from-int trl))) m-sc))]
               (do
-                (if (> bmat 255.5f)
+                (if (Materials.fluid? bmat)
                   (WandSystem.inject-gpu-reagent! state sx1 sy1 sz1 rrad bmat 0.54f)
                   (when (and (> bmat 0.5f) (or (Materials.granular? bmat) (WandSystem.reactive-solid? bmat)))
                     (WandSystem.inject-gpu-reagent! state sx1 sy1 sz1 (* rrad 0.85f) (- 0.0f bmat) 0.88f)))
                 (when has-dual?
-                  (if (> bim 255.5f)
+                  (if (Materials.fluid? bim)
                     (WandSystem.inject-gpu-reagent! state sx2 sy1 sz2 rrad bim 0.52f)
                     (when (or (Materials.granular? bim) (WandSystem.reactive-solid? bim))
                       (WandSystem.inject-gpu-reagent! state sx2 sy1 sz2 (* rrad 0.85f) (- 0.0f bim) 0.88f)))))))
@@ -1398,35 +1407,30 @@
                       rsdf (if use-ceil? csdf fsdf)]
                   (when (and (<= rsdf 0.65f) (> rsdf -900.0f))
                     (let [near-m (CritterSystem.sample-solid-mat-near world &rvec)
-                          cmat (if (and (>= near-m 1.0f) (< near-m 250.0f)) near-m 1.0f)
+                          cmat (if (and (Materials.solid? near-m) (and (/= (Float.round near-m) 16) (/= (Float.round near-m) 31))) near-m 1.0f)
                           crad (* 0.88f m-sc)
-                          bspawn (Vector3.init (Double.from-float rxp)
-                                               (Double.from-float (if use-ceil? (- ryp 0.85f) (+ ryp 1.85f)))
-                                               (Double.from-float rzp))
-                          bvel (Vector3.init (Double.from-float (* (- 0.0f rsa) 12.5f))
-                                             (* -26.0 (Double.from-float inv-m))
-                                             (Double.from-float (* rca 12.5f)))]
+                          bsy (if use-ceil? (- ryp 0.85f) (+ ryp 1.85f))]
                       (do
                         (EngineState.push-voxel-action! state rxp ryp rzp crad cmat -1.0f 0.0f)
                         (MancerSystem.edit-bender-sdf! world &rvec (Double.from-float crad) cmat true)
                         (ParticleSystem.emit-dust! ps rxp ryp rzp 12)
-                        (ignore (EditingSystem.spawn-boulder! state bspawn bvel (Double.from-float (* 0.46f m-sc)) cmat 11000l))))))
+                        (ParticleSystem.emit-boulder-shards! ps rxp bsy rzp
+                          (* (- 0.0f rsa) 12.5f) (* -24.0f inv-m) (* rca 12.5f)
+                          2.95f 4 (Float.round cmat) 0.36f)))))
                 (let [ryp (+ (- py (* 1.55f m-sc)) y-off)
                       rvec (Vector3.init (Double.from-float rxp) (Double.from-float ryp) (Double.from-float rzp))
                       rsdf (Physics.sample-sdf-trilinear world &rvec)]
                   (when (and (<= rsdf 0.52f) (> rsdf -900.0f))
                     (let [near-m (CritterSystem.sample-solid-mat-near world &rvec)
-                          cmat (if (and (>= near-m 1.0f) (< near-m 250.0f)) near-m 1.0f)
-                          crad (* 0.86f m-sc)
-                          bspawn (Vector3.init (Double.from-float rxp) (Double.from-float (+ ryp 0.85f)) (Double.from-float rzp))
-                          bvel (Vector3.init (Double.from-float (* (* rsa 21.5f) imp-wmul))
-                                             6.4
-                                             (Double.from-float (* (* (- 0.0f rca) 21.5f) imp-wmul)))]
+                          cmat (if (and (Materials.solid? near-m) (and (/= (Float.round near-m) 16) (/= (Float.round near-m) 31))) near-m 1.0f)
+                          crad (* 0.86f m-sc)]
                       (do
                         (EngineState.push-voxel-action! state rxp ryp rzp crad cmat -1.0f 0.0f)
                         (MancerSystem.edit-bender-sdf! world &rvec (Double.from-float crad) cmat true)
                         (ParticleSystem.emit-dust! ps rxp (+ ryp 0.35f) rzp 10)
-                        (ignore (EditingSystem.spawn-boulder! state bspawn bvel (Double.from-float (* 0.44f m-sc)) cmat 9500l)))))))))
+                        (ParticleSystem.emit-boulder-shards! ps rxp (+ ryp 0.85f) rzp
+                          (* (* rsa 21.5f) imp-wmul) 7.2f (* (* (- 0.0f rca) 21.5f) imp-wmul)
+                          2.85f 4 (Float.round cmat) 0.38f))))))))
 
           ;; 4. Wide Hurricane Eye-Wall Shred & Elemental Reaction Pulse
           (when (and (> storm-str 0.62f) (= (Int.mod (+ fc bi) 8) 0))
@@ -1612,8 +1616,8 @@
       (do
       (let [wi (Int.mod (WandSystem.clamp-int 0 999 bspl) 10)
             wave-hvy? (>= bspl 110)
-            w-sol? (and (> bmat 0.5f) (< bmat 255.5f))
-            w-liq? (and (> bmat 0.5f) (< bmat 511.5f))
+            w-sol? (Materials.solid? bmat)
+            w-liq? (Materials.liquid? bmat)
             has-dual? (and (>= biw 0) (> bim 0.5f))
             imp-w (if (> imp 0) (+ 1.0f (* 1.85f imp-m)) 1.0f)
             wpol-c (if (> inv 0) (- 0.0f inv-m) 1.0f)
@@ -1717,15 +1721,11 @@
                       (WandSystem.inject-gpu-reagent! state px (+ py 0.32f) pz
                         (Float.clamp 1.05f 2.25f (* brad 3.2f)) (- 0.0f bmat) 0.86f)
                       (when (and (= (Int.mod wi 2) 1) (= (Int.mod (+ fc (* wi 3)) 9) 0))
-                        (let [bpos (Vector3.init (Double.from-float px)
-                                                 (Double.from-float (+ py 0.42f))
-                                                 (Double.from-float pz))
-                              bvel (Vector3.init (Double.from-float (* vx 0.44f))
-                                                 8.4
-                                                 (Double.from-float (* vz 0.44f)))
-                              b-r (* (if wave-hvy? 0.46f 0.35f) (Float.clamp 0.85f 1.45f (/ brad 0.42f)))]
-                          (ignore (EditingSystem.spawn-boulder! state bpos bvel (Double.from-float b-r) bmat 7500l)))))
-                    (when (and has-dual? (> bim 255.0f))
+                        (ParticleSystem.emit-boulder-shards! ps
+                          px (+ py 0.42f) pz
+                          (* vx 0.46f) 8.4f (* vz 0.46f)
+                          2.45f (if wave-hvy? 4 2) (Float.round bmat) 0.36f)))
+                    (when (and has-dual? (Materials.fluid? bim))
                       (WandSystem.inject-gpu-reagent! state px (+ py 0.35f) pz
                         (Float.clamp 1.05f 2.15f (* brad 3.0f)) bim 0.62f)))))
               (if w-liq?
@@ -1734,7 +1734,7 @@
                   (WandSystem.inject-gpu-reagent! state px (+ py 0.24f) pz
                     (Float.clamp 1.25f 2.65f (* brad 3.6f)) bmat 0.78f)
                   (when has-dual?
-                    (if (> bim 255.0f)
+                    (if (Materials.fluid? bim)
                       (WandSystem.inject-gpu-reagent! state px (+ py 0.32f) pz
                         (Float.clamp 1.15f 2.40f (* brad 3.3f)) bim 0.66f)
                       (when (or (Materials.granular? bim) (WandSystem.reactive-solid? bim))
@@ -1744,10 +1744,10 @@
                     1.15f 4 trail-ptype 0.32f 0.14f))
                 ;; GAS / DRY -> PYROCLASTIC / ARCANE PLUME: expanding volumetric cone + roaring gust!
                 (do
-                  (when (> bmat 511.5f)
+                  (when (Materials.gas? bmat)
                     (WandSystem.inject-gpu-reagent! state px py pz
                       (Float.clamp 1.50f 3.10f (* brad 3.9f)) bmat 0.82f))
-                  (when (and has-dual? (> bim 255.0f))
+                  (when (and has-dual? (Materials.fluid? bim))
                     (WandSystem.inject-gpu-reagent! state px py pz
                       (Float.clamp 1.35f 2.85f (* brad 3.6f)) bim 0.70f))
                   (ParticleSystem.emit! ps px py pz (* vx 0.25f) (+ (* vy 0.25f) 1.8f) (* vz 0.25f)
@@ -1859,15 +1859,15 @@
           (when (= (Int.mod (+ fc bi) 3) 0)
             (let [m2 (if has-dual? bim bmat)]
               (do
-                (if (> bmat 255.0f)
+                (if (Materials.fluid? bmat)
                   (WandSystem.inject-gpu-reagent! state p1x p1y p1z (* 1.85f m-sc) bmat 0.76f)
                   (when (and (> bmat 0.5f) (or (Materials.granular? bmat) (WandSystem.reactive-solid? bmat)))
                     (WandSystem.inject-gpu-reagent! state p1x p1y p1z (* 1.45f m-sc) (- 0.0f bmat) 0.92f)))
-                (if (> m2 255.0f)
+                (if (Materials.fluid? m2)
                   (WandSystem.inject-gpu-reagent! state p2x p2y p2z (* 1.85f m-sc) m2 0.76f)
                   (when (and (> m2 0.5f) (or (Materials.granular? m2) (WandSystem.reactive-solid? m2)))
                     (WandSystem.inject-gpu-reagent! state p2x p2y p2z (* 1.45f m-sc) (- 0.0f m2) 0.92f)))
-                (when (and has-dual? (> bmat 255.0f))
+                (when (and has-dual? (Materials.fluid? bmat))
                   (WandSystem.inject-gpu-reagent! state px py pz (* 1.65f m-sc) bmat 0.65f)))))
 
           ;; 3. Relentless Ricocheting X-Plane Razor-Tooth Barrage (every 4 frames = 30 razor bolts/sec!)
@@ -1879,32 +1879,36 @@
                   sub-prc (+ 2 pierce)]
               (if (> inv 0)
                 (do
-                  (WandSystem.spawn-bolt-fx! state p1x p1y p1z
+                  (ProjectileSystem.spawn-wand-bullet! state p1x p1y p1z
                     (* (+ (* t1x 0.82f) (* (/ d1x ring-r) 0.58f)) 56.0f)
                     (* (+ (* t1y 0.82f) (* (/ d1y ring-r) 0.58f)) 56.0f)
                     (* (+ (* t1z 0.82f) (* (/ d1z ring-r) 0.58f)) 56.0f)
                     wid bmat -1 0.0f sub-r 1.2f 0.68f sub-bnc sub-prc
-                    0 2 0 (* base-dmg 0.76f) (* bblast 0.80f) bhom sh-fx)
-                  (WandSystem.spawn-bolt-fx! state p2x p2y p2z
+                    0 2 0 (* base-dmg 0.76f) (* bblast 0.80f) bhom
+                    sh-fx 0 0 0.0f 0 0 0 VoxelMeshes.SAW-RING)
+                  (ProjectileSystem.spawn-wand-bullet! state p2x p2y p2z
                     (* (+ (* t2x 0.82f) (* (/ d2x ring-r) 0.58f)) 56.0f)
                     (* (+ (* t2y 0.82f) (* (/ d2y ring-r) 0.58f)) 56.0f)
                     (* (+ (* t2z 0.82f) (* (/ d2z ring-r) 0.58f)) 56.0f)
                     w2 m2 -1 0.0f sub-r 1.2f 0.68f sub-bnc sub-prc
-                    0 2 0 (* base-dmg 0.76f) (* bblast 0.80f) bhom sh-fx))
+                    0 2 0 (* base-dmg 0.76f) (* bblast 0.80f) bhom
+                    sh-fx 0 0 0.0f 0 0 0 VoxelMeshes.SAW-RING))
                 (do
                   ;; Cross-cutting razor teeth slicing through the X-eye and ricocheting across the room!
-                  (WandSystem.spawn-bolt-fx! state p1x p1y p1z
+                  (ProjectileSystem.spawn-wand-bullet! state p1x p1y p1z
                     (* (+ (* (- 0.0f (/ d1x ring-r)) 0.78f) (* t1x 0.62f)) 48.0f)
                     (* (+ (* (- 0.0f (/ d1y ring-r)) 0.78f) (* t1y 0.62f)) 48.0f)
                     (* (+ (* (- 0.0f (/ d1z ring-r)) 0.78f) (* t1z 0.62f)) 48.0f)
                     wid bmat -1 0.0f sub-r 0.6f 0.58f sub-bnc sub-prc
-                    0 2 0 (* base-dmg 0.72f) (* bblast 0.76f) bhom sh-fx)
-                  (WandSystem.spawn-bolt-fx! state p2x p2y p2z
+                    0 2 0 (* base-dmg 0.72f) (* bblast 0.76f) bhom
+                    sh-fx 0 0 0.0f 0 0 0 VoxelMeshes.SAW-RING)
+                  (ProjectileSystem.spawn-wand-bullet! state p2x p2y p2z
                     (* (+ (* (- 0.0f (/ d2x ring-r)) 0.78f) (* t2x 0.62f)) 48.0f)
                     (* (+ (* (- 0.0f (/ d2y ring-r)) 0.78f) (* t2y 0.62f)) 48.0f)
                     (* (+ (* (- 0.0f (/ d2z ring-r)) 0.78f) (* t2z 0.62f)) 48.0f)
                     w2 m2 -1 0.0f sub-r 0.6f 0.58f sub-bnc sub-prc
-                    0 2 0 (* base-dmg 0.72f) (* bblast 0.76f) bhom sh-fx)))))
+                    0 2 0 (* base-dmg 0.72f) (* bblast 0.76f) bhom
+                    sh-fx 0 0 0.0f 0 0 0 VoxelMeshes.SAW-RING)))))
 
           ;; 4. Ferocious 20-Hz Meat-Grinder Core (`every 3 frames` across `4.45m * m-sc`!) + `⚡ Blink` Eye-Snatch!
           (when (= (Int.mod (+ fc bi) 3) 0)
@@ -1936,7 +1940,7 @@
                   qd (Physics.sample-sdf-trilinear world &qv)]
               (when (and (<= qd (if o-hvy? 1.25f 0.88f)) (> qd -900.0f))
                 (let [qmat-raw (CritterSystem.sample-solid-mat-near world &qv)
-                      qmat (if (and (>= qmat-raw 1.0f) (< qmat-raw 250.0f)) qmat-raw 1.0f)
+                      qmat (if (and (Materials.solid? qmat-raw) (and (/= (Float.round qmat-raw) 16) (/= (Float.round qmat-raw) 31))) qmat-raw 1.0f)
                       crad (* (if o-hvy? 1.48f 0.92f) m-sc)]
                   (do
                     (EngineState.push-voxel-action! state qx qy qz crad qmat -1.0f 0.0f)
@@ -1946,9 +1950,10 @@
                     (WandSystem.ophanim-shred-burst! state ps qx qy qz hx-a hz-a v1x v1y v1z v2x v2y v2z
                       qmat (if o-hvy? 10 6) 68.0f (* base-dmg 0.82f) (* bblast 0.85f) sh-fx fc)
                     (when o-hvy?
-                      (let [bspawn (Vector3.init (Double.from-float px) (Double.from-float (+ py 0.35f)) (Double.from-float pz))
-                            bvel (Vector3.init (Double.from-float (* qtx 14.0f)) 4.5 (Double.from-float (* qtz 14.0f)))]
-                        (ignore (EditingSystem.spawn-boulder! state bspawn bvel (Double.from-float (* 0.42f m-sc)) qmat 6500l)))))))))
+                      (ParticleSystem.emit-boulder-shards! ps
+                        px (+ py 0.35f) pz
+                        (* qtx 14.0f) 4.8f (* qtz 14.0f)
+                        2.65f 3 (Float.round qmat) 0.38f)))))))
 
           ;; 6. Mancer Halo-Orb Ripper & Shredder + Dual-Boulder Cuisinart!
           (WandSystem.step-ophanim-cuisinart! state world ps ecs px py pz m-sc inv inv-m imp-w
@@ -2072,8 +2077,8 @@
                       ;; Event Horizon rock annihilation: devours any cave rock/pillar crossing the horizon!
                       (when (and (<= d-core eat-core-r) (> d-core -900.0f))
                         (let [cm-raw (CritterSystem.sample-solid-mat-near world &cvec-bh)]
-                          (when (and (/= cm-raw 255.0f) (/= (Float.abs cm-raw) 18.0f))
-                            (let [cm-ok (if (and (>= cm-raw 1.0f) (< cm-raw 250.0f)) cm-raw 1.0f)]
+                          (when (and (/= (Float.abs cm-raw) 31.0f) (/= (Float.abs cm-raw) 16.0f))
+                            (let [cm-ok (if (Materials.solid? cm-raw) cm-raw 1.0f)]
                               (do
                                 (EngineState.push-voxel-action! state px py pz eat-core-r cm-ok -1.0f 2.0f)
                                 (MancerSystem.carve-blast-sdf-ex! world &cvec-bh (Double.from-float (* eat-core-r 0.92f)) (= (Int.mod (+ fc bi) 12) 0)))))))
@@ -2103,8 +2108,8 @@
                                   wd (Physics.sample-sdf-trilinear world &wvec)]
                               (when (and (<= wd 0.62f) (> wd -900.0f))
                                 (let [wm-raw (CritterSystem.sample-solid-mat-near world &wvec)]
-                                  (when (and (/= wm-raw 255.0f) (/= (Float.abs wm-raw) 18.0f))
-                                    (let [wm (if (and (>= wm-raw 1.0f) (< wm-raw 250.0f)) wm-raw 1.0f)
+                                  (when (and (/= (Float.abs wm-raw) 31.0f) (/= (Float.abs wm-raw) 16.0f))
+                                    (let [wm (if (Materials.solid? wm-raw) wm-raw 1.0f)
                                           wnrm (Physics.estimate-sdf-normal world &wvec)
                                           wnx (Double.to-float @(Vector3.x &wnrm))
                                           wny (Double.to-float @(Vector3.y &wnrm))
@@ -2113,7 +2118,6 @@
                                           bx (+ wx (* wnx 0.72f))
                                           by (+ wy (* wny 0.72f))
                                           bz (+ wz (* wnz 0.72f))
-                                          bpos (Vector3.init (Double.from-float bx) (Double.from-float by) (Double.from-float bz))
                                           ;; Rip slab off wall & hurl tangentially + inward onto the tilted `15.5-deg` Kerr Accretion Ring!
                                           ktx (- (* kny rz-d) (* knz ry-d))
                                           kty (- (* knz rx-d) (* knx rz-d))
@@ -2122,18 +2126,20 @@
                                           tv-x (- (* ktx 24.0f) (+ (* rx-d 13.5f) (* knx (* kh 4.4f))))
                                           tv-y (- (* kty 24.0f) (+ (* ry-d 13.5f) (* kny (* kh 4.4f))))
                                           tv-z (- (* ktz 24.0f) (+ (* rz-d 13.5f) (* knz (* kh 4.4f))))
-                                          bvel (Vector3.init (Double.from-float tv-x) (Double.from-float tv-y) (Double.from-float tv-z))
-                                          ptype-c (Float.from-int (+ 400 (WandSystem.clamp-int 1 31 (Float.to-int (+ wm 0.5f)))))]
+                                          wmat-i (WandSystem.clamp-int 1 31 (Float.to-int (+ wm 0.5f)))]
                                       (do
                                         (set! spalled? true)
                                         (EngineState.push-voxel-action! state wx wy wz spall-r wm -1.0f 2.0f)
-                                        (if (= (Float.to-int (+ wm 0.5f)) 5)
+                                        (if (= wmat-i 10)
                                           (ignore (World.edit-sdf! world &wvec (Double.from-float (* spall-r 0.90f)) 0.0f true))
                                           (MancerSystem.carve-blast-sdf-ex! world &wvec (Double.from-float (* spall-r 0.90f)) false))
-                                        (when (< @(EngineState.fsi-count state) 34)
-                                          (ignore (EditingSystem.spawn-boulder! state bpos bvel (Double.from-float (Float.clamp 0.30f 0.48f (* brad 0.13f))) wm 8500l)))
-                                        (ParticleSystem.emit! ps bx by bz tv-x tv-y tv-z 2.15f 10 ptype-c 0.32f 0.25f)
-                                        (ParticleSystem.emit-sparks! ps bx by bz wnx wny wnz 6)))))))))))))
+                                        (ParticleSystem.emit-boulder-shards! ps bx by bz tv-x tv-y tv-z 3.25f 3 wmat-i 0.24f)
+                                        (ParticleSystem.emit-shrapnel! ps bx by bz tv-x tv-y tv-z 2.35f 7 wmat-i 0.34f)
+                                        (ParticleSystem.emit-sparks! ps bx by bz wnx wny wnz 6)
+                                        (when (= (Int.mod (+ fc ray-k) 8) 0)
+                                          (do
+                                            (Array.aset! b-brad0 bi (Float.clamp 0.50f 3.45f (+ @(Array.unsafe-nth b-brad0 bi) 0.08f)))
+                                            (Array.aset! b-dmg bi (+ @(Array.unsafe-nth b-dmg bi) 0.12f))))))))))))))))
                 (when (= (Int.mod (+ fc bi) 6) 0)
                   (let [m2 (if has-dual? bim bmat)
                         ang-r (* (Float.from-int fc) 0.41f)
@@ -2144,10 +2150,10 @@
                         dy-r (* (* brad 1.55f) (* (- 0.0f kny) rhd))
                         dz-r (* (* brad 1.55f) (- rsz (* knz rhd)))]
                     (do
-                      ;; Only feed non-gaseous liquid reagents (< 512) into the tilted outer accretion ring—never spew opaque Steam/Smoke clouds!
-                      (when (and (> bmat 255.0f) (< bmat 511.5f))
+                      ;; Only feed non-gaseous liquid reagents (18..25) into the tilted outer accretion ring—never spew opaque Steam/Smoke clouds!
+                      (when (Materials.liquid? bmat)
                         (WandSystem.inject-gpu-reagent! state (+ px dx-r) (+ py dy-r) (+ pz dz-r) (Float.clamp 0.95f 1.75f (* brad 0.42f)) bmat 0.52f))
-                      (when (and has-dual? (and (> m2 255.0f) (< m2 511.5f)))
+                      (when (and has-dual? (Materials.liquid? m2))
                         (WandSystem.inject-gpu-reagent! state (- px dx-r) (- py dy-r) (- pz dz-r)
                           (Float.clamp 0.95f 1.75f (* brad 0.42f)) m2 0.52f))))))
               ;; ACTIVE ROILING SOLAR STAR (`bsty == 10`): Radial Radiation-Pressure Wall Shatter + Outward Boulder Cannonade + Prominence Flares!
@@ -2186,8 +2192,8 @@
                                       wd (Physics.sample-sdf-trilinear world &wvec)]
                                   (when (and (<= wd 0.62f) (> wd -900.0f))
                                     (let [wm-raw (CritterSystem.sample-solid-mat-near world &wvec)]
-                                      (when (and (/= wm-raw 255.0f) (/= (Float.abs wm-raw) 18.0f))
-                                        (let [wm (if (and (>= wm-raw 1.0f) (< wm-raw 250.0f)) wm-raw 1.0f)
+                                      (when (and (/= (Float.abs wm-raw) 31.0f) (/= (Float.abs wm-raw) 16.0f))
+                                        (let [wm (if (Materials.solid? wm-raw) wm-raw 1.0f)
                                               wnrm (Physics.estimate-sdf-normal world &wvec)
                                               wnx (Double.to-float @(Vector3.x &wnrm))
                                               wny (Double.to-float @(Vector3.y &wnrm))
@@ -2196,22 +2202,19 @@
                                               bx (+ wx (* wnx 0.75f))
                                               by (+ wy (* wny 0.75f))
                                               bz (+ wz (* wnz 0.75f))
-                                              bpos (Vector3.init (Double.from-float bx) (Double.from-float by) (Double.from-float bz))
                                               ;; Blast ripped chunk RADIALLY OUTWARD away from the star + surface normal kick + upward arc!
                                               out-x (+ (* rx-d 24.5f) (* wnx 9.5f))
                                               out-y (+ (* ry-d 15.0f) (+ (* wny 6.5f) 8.5f))
                                               out-z (+ (* rz-d 24.5f) (* wnz 9.5f))
-                                              bvel (Vector3.init (Double.from-float out-x) (Double.from-float out-y) (Double.from-float out-z))
-                                              ptype-c (Float.from-int (+ 400 (WandSystem.clamp-int 1 31 (Float.to-int (+ wm 0.5f)))))]
+                                              wmat-i (WandSystem.clamp-int 1 31 (Float.to-int (+ wm 0.5f)))]
                                           (do
                                             (set! cracked? true)
                                             (EngineState.push-voxel-action! state wx wy wz shat-r wm -1.0f 2.0f)
-                                            (if (= (Float.to-int (+ wm 0.5f)) 5)
+                                            (if (= wmat-i 10)
                                               (ignore (World.edit-sdf! world &wvec (Double.from-float (* shat-r 0.90f)) 0.0f true))
                                               (MancerSystem.carve-blast-sdf-ex! world &wvec (Double.from-float (* shat-r 0.90f)) false))
-                                            (when (< @(EngineState.fsi-count state) 34)
-                                              (ignore (EditingSystem.spawn-boulder! state bpos bvel (Double.from-float (Float.clamp 0.30f 0.48f (* brad 0.13f))) wm 9500l)))
-                                            (ParticleSystem.emit! ps bx by bz out-x out-y out-z 2.65f 10 ptype-c 0.34f 0.26f)
+                                            (ParticleSystem.emit-boulder-shards! ps bx by bz out-x out-y out-z 3.10f 3 wmat-i 0.28f)
+                                            (ParticleSystem.emit-shrapnel! ps bx by bz out-x out-y out-z 2.45f 7 wmat-i 0.36f)
                                             (ParticleSystem.emit-sparks! ps bx by bz rx-d 0.45f rz-d 7))))))))))))))
 
                   ;; 2. 20-Hz Searing Photosphere Burn + Core Pocket Melt (pushes radially OUTWARD with +9.5f force!)
@@ -2226,8 +2229,8 @@
                       (do
                         (when (and (<= ds-core melt-r) (> ds-core -900.0f))
                           (let [sm-raw (CritterSystem.sample-solid-mat-near world &cvec-s)]
-                            (when (and (/= sm-raw 255.0f) (/= (Float.abs sm-raw) 18.0f))
-                              (let [sm-ok (if (and (>= sm-raw 1.0f) (< sm-raw 250.0f)) sm-raw 1.0f)]
+                            (when (and (/= (Float.abs sm-raw) 31.0f) (/= (Float.abs sm-raw) 16.0f))
+                              (let [sm-ok (if (Materials.solid? sm-raw) sm-raw 1.0f)]
                                 (do
                                   (EngineState.push-voxel-action! state px py pz melt-r sm-ok -1.0f 2.0f)
                                   (MancerSystem.carve-blast-sdf-ex! world &cvec-s (Double.from-float (* melt-r 0.92f)) (= (Int.mod (+ fc bi) 12) 0)))))))
@@ -2247,24 +2250,25 @@
                           fmat (if use-2? m2 bmat)
                           fspd (+ 20.5f (* grow-u 9.5f))]
                       (do
-                        (if (and (> bmat 255.0f) (or (< bmat 511.5f) (= (Float.to-int (+ bmat 0.5f)) 515)))
+                        (if (or (Materials.liquid? bmat) (= (Float.to-int (+ bmat 0.5f)) 28))
                           (WandSystem.inject-gpu-reagent! state limb-x limb-y limb-z
                             (Float.clamp 1.25f 2.55f (* brad 0.58f)) bmat 0.72f)
-                          (if (and (> bmat 0.5f) (and (< bmat 255.0f) (or (Materials.granular? bmat) (WandSystem.reactive-solid? bmat))))
+                          (if (and (Materials.solid? bmat) (or (Materials.granular? bmat) (WandSystem.reactive-solid? bmat)))
                             (WandSystem.inject-gpu-reagent! state limb-x limb-y limb-z
                               (Float.clamp 1.15f 2.25f (* brad 0.52f)) (- 0.0f bmat) 0.88f)
-                            ;; Dry Sun sheds live GPU Fire plasma (`515.0f`) igniting brush/gas/oil on contact without opaque Steam!
+                            ;; Dry Sun sheds live GPU Fire plasma (`28.0f`) igniting brush/gas/oil on contact without opaque Steam!
                             (WandSystem.inject-gpu-reagent! state limb-x limb-y limb-z
-                              (Float.clamp 1.20f 2.45f (* brad 0.56f)) 515.0f 0.68f)))
-                        (when (and has-dual? (and (> m2 255.0f) (< m2 511.5f)))
+                              (Float.clamp 1.20f 2.45f (* brad 0.56f)) 28.0f 0.68f)))
+                        (when (and has-dual? (Materials.liquid? m2))
                           (WandSystem.inject-gpu-reagent! state (- (* 2.0f px) limb-x) py (- (* 2.0f pz) limb-z)
                             (Float.clamp 1.20f 2.45f (* brad 0.56f)) m2 0.68f))
                         ;; Arcing Solar Prominence Flare Bolt leaping off the sun's limb!
-                        (WandSystem.spawn-bolt-fx! state limb-x limb-y limb-z
+                        (ProjectileSystem.spawn-wand-bullet! state limb-x limb-y limb-z
                           (* sdx fspd) (+ (* sdy fspd) 9.5f) (* sdz fspd)
                           fdrv fmat -1 0.0f (Float.clamp 0.18f 0.46f (* brad 0.14f))
                           18.5f 0.56f (if (> bounces 0) 2 1) (if (> pierce 0) 2 1)
-                          0 2 0 (* base-dmg 0.58f) (* bblast 0.68f) bhom flr-fx))))))))
+                          0 2 0 (* base-dmg 0.58f) (* bblast 0.68f) bhom
+                          flr-fx 0 0 0.0f 0 0 0 -1))))))))
 
           ;; Shared Stellar / Black-Hole Gravity Well + Boulder & Mancer-Orb Feeding!
           (when (and (> blk 0) (and (< frame-blinks 2) (= (Int.mod (+ fc bi) 6) 0)))
@@ -2448,9 +2452,9 @@
                                           new-spl (+ (+ (Int.mod dom-spl 256) (* az-dom 256)) (* 54 2048))
                                           mati @(Array.unsafe-nth b-mat i)
                                           matj @(Array.unsafe-nth b-mat j)
-                                          j-liq (if (and (> mati 255.5f) (< mati 511.5f))
+                                          j-liq (if (Materials.liquid? mati)
                                                   mati
-                                                  (if (and (> matj 255.5f) (< matj 511.5f)) matj 0.0f))
+                                                  (if (Materials.liquid? matj) matj 0.0f))
                                           i4 (* i 4)
                                           j4 (* j 4)]
                                       (do
@@ -2566,7 +2570,7 @@
                                           new-life (Float.clamp 3.00f 9.50f (+ @(Array.unsafe-nth b-life bhi) 2.85f))
                                           st-wid @(Array.unsafe-nth b-wand sti)
                                           st-mat @(Array.unsafe-nth b-mat sti)
-                                          jet-mat (if (and (> st-mat 255.5f) (< st-mat 511.5f)) st-mat 0.0f)
+                                          jet-mat (if (Materials.liquid? st-mat) st-mat 0.0f)
                                           new-spl (+ (+ (Int.mod spl-bh 256) (* az-bh 256)) (* 54 2048))
                                           i4 (* i 4)
                                           bh4 (* bhi 4)]
@@ -2599,7 +2603,7 @@
                                         (when (< @(Array.unsafe-nth b-inf-wand i) 0)
                                           (do
                                             (Array.aset! b-inf-wand i (if (> st-mat 0.5f) st-wid 2))
-                                            (Array.aset! b-inf-mat i (if (> st-mat 0.5f) st-mat 515.0f))))
+                                            (Array.aset! b-inf-mat i (if (> st-mat 0.5f) st-mat 28.0f))))
                                         (Array.aset! b-pos i3 bhx)
                                         (Array.aset! b-pos (+ i3 1) bhy)
                                         (Array.aset! b-pos (+ i3 2) bhz)
@@ -2613,8 +2617,8 @@
                                         (Array.aset! b-life i new-life)
                                         (Array.aset! b-split i new-spl)
                                         (WandSystem.emit-bh-marinara-jets! state ps bhx bhy bhz new-rad jet-mat 2.05f az-bh)
-                                        (WandSystem.inject-gpu-reagent! state bhx (+ bhy 1.5f) bhz 2.2f 515.0f 0.85f)
-                                        (WandSystem.inject-gpu-reagent! state bhx (- bhy 1.5f) bhz 2.2f 515.0f 0.85f)
+                                        (WandSystem.inject-gpu-reagent! state bhx (+ bhy 1.5f) bhz 2.2f 28.0f 0.85f)
+                                        (WandSystem.inject-gpu-reagent! state bhx (- bhy 1.5f) bhz 2.2f 28.0f 0.85f)
                                         (EngineState.enqueue-explosion! state bhx bhy bhz (Float.clamp 2.8f 5.8f (* new-rad 1.25f)) 1.45f -1)
                                         (ParticleSystem.emit! ps bhx bhy bhz 0.0f 4.0f 0.0f 4.6f 44 PARTICLE-TYPE-MAGIC 0.62f 0.32f)
                                         (ParticleSystem.emit-sparks! ps bhx bhy bhz 0.0f 1.0f 0.0f 48)

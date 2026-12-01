@@ -60,10 +60,7 @@ fn get_solid(p: vec3<i32>) -> vec4<f32> {
 
 // Basic utility to parse material tags
 fn get_tags(id: f32) -> u32 {
-    if (id < 0.5) { return 0u; }
-    let mat_id = clamp(u32(round(id)), 0u, 255u);
-    let idx = (256u + mat_id) * 8u;
-    return registry_data[idx + 7u];
+    return get_mat_tags(id, 0u);
 }
 
 fn get_world_pos(ip: vec3<i32>, _cam_pos: vec3<f32>) -> vec3<f32> {
@@ -256,17 +253,17 @@ fn main(
     // Wave64-Coherent Crust & Deep Buried Rock Stagger Exit (7/8 of 4x4x4 bricks skip all Z-strided GDDR5 reads when <= -1.75m inside inert rock!)
     let tick_f = u32(select(floor(u.time * 60.0), u.pad2, u.pad2 > 0.5));
     if (((wg_id.x + tick_f) & 7u) != 0u && sol.y <= 0.0 && sol.x > 0.5 && raw_sol.g <= -1.75 && abs(raw_sol.b) < 0.01 && raw_vel.w < 4.0 && self_f.w >= 10.0) {
-        let sid_f = clamp(u32(round(sol.x)), 0u, 255u);
-        let tags_f = registry_data[sid_f * 8u + 7u];
-        if ((tags_f & TAG_LUMINESCENT) == 0u && sid_f != 5u && sid_f != 7u && sid_f != 12u && sid_f != 16u) {
+        let sid_f = clamp_mat_u(sol.x);
+        let tags_f = get_mat_tags(sol.x, 0u);
+        if ((tags_f & (TAG_LUMINESCENT | TAG_CONDUCTIVE | TAG_EXPLOSIVE)) == 0u && sid_f != MAT_OBSIDIAN) {
             return;
         }
     }
 
     let raw_liq = textureLoad(liquid_texture, ip, 0);
     let raw_gas = textureLoad(gas_texture, ip, 0);
-    let liq_id_u = clamp(u32(round(abs(raw_liq.r))), 0u, 255u);
-    let gas_id_u = clamp(u32(round(abs(raw_gas.r))), 0u, 255u);
+    let liq_id_u = clamp_mat_u(raw_liq.r);
+    let gas_id_u = clamp_mat_u(raw_gas.r);
 
     // 6-neighbor stencil offsets
     let dirs6 = array<vec3<i32>, 6>(
@@ -388,7 +385,7 @@ fn main(
                         let nl_below = textureLoad(liquid_texture, nip, 0);
                         if (nl_below.g > 0.01) {
                             let nlid = round(abs(nl_below.r));
-                            if (nlid == 2.0 || nlid == 7.0) {
+                            if (nlid == f32(MAT_LAVA)) {
                                 updraft_T = max(updraft_T, 0.95);
                             }
                         }
@@ -403,24 +400,22 @@ fn main(
                     }
                 } else if (n_sol_tex.r > 0.5) {
                     // Solid neighbor boundary condition (read from immutable solid_texture!)
-                    let ns_id = u32(round(abs(n_sol_tex.r)));
-                    if (ns_id == 8u) {
+                    let ns_id = clamp_mat_u(n_sol_tex.r);
+                    if (ns_id == MAT_ICE) {
                         sum_T += 0.06;
                         t_cnt += 1.0;
-                    } else if (n_sol_tex.b >= 2.5) {
-                        let ns_stain = u32(round(n_sol_tex.b)) - 2u;
-                        if (ns_stain == 5u) { rec_acc.x = max(rec_acc.x, 0.42); }
-                        if (ns_stain == 6u) { rec_acc.y = max(rec_acc.y, 0.48); }
+                    } else if (n_sol_tex.b >= 17.5) {
+                        let ns_stain = u32(round(n_sol_tex.b));
+                        if (ns_stain == MAT_BLOOD) { rec_acc.x = max(rec_acc.x, 0.42); }
+                        if (ns_stain == MAT_AMBROSIA) { rec_acc.y = max(rec_acc.y, 0.48); }
                     } else if (n_sol_tex.b > 0.02 && n_sol_tex.b < 1.5) {
                         sum_T += clamp(0.20 + n_sol_tex.b, 0.20, 1.0);
                         t_cnt += 1.0;
                     } else if (n_sol_tex.b < -0.05) {
                         max_V = max(max_V, clamp(-n_sol_tex.b * 0.88, 0.0, 1.0));
-                        if (ns_id == 5u) { sum_M += clamp(-n_sol_tex.b * 0.80, 0.0, 1.0); }
-                    }
-                    if (ns_id == 15u) {
-                        sum_tau += 0.35;
-                        sum_G += 0.35;
+                        if (ns_id == MAT_GOLD || ns_id == MAT_STEEL) {
+                            sum_M += clamp(-n_sol_tex.b * select(0.80, 1.0, ns_id == MAT_STEEL), 0.0, 1.0);
+                        }
                     }
                 }
             }
@@ -451,37 +446,33 @@ fn main(
             var next_rec = (rec_acc / max(rec_w, 0.01)) * 0.95;
 
             // Local Material & Fluid Field Injections (even thin Lava/Fire films > 0.01!)
-            if (liq_id_u > 0u && raw_liq.g > 0.01) {
-                if (liq_id_u == 2u) { next_T = max(next_T, 0.96); } // Lava
-                if (liq_id_u == 7u) { next_T = max(next_T, 0.90); } // Liquid Fire
-                if (liq_id_u == 15u) { next_T = min(next_T, 0.02); } // Liquid Nitrogen cryo-chilling
-                if (liq_id_u == 5u) { next_rec.x = max(next_rec.x, 0.95); } // Blood -> Prey/Blood Receptor (R)
-                if (liq_id_u == 6u) { next_rec.y = max(next_rec.y, 0.98); } // Ambrosia -> Siren Receptor (G)
+            if (is_liquid_id(liq_id_u) && raw_liq.g > 0.01) {
+                if (liq_id_u == MAT_LAVA) { next_T = max(next_T, 0.96); }
+                if (liq_id_u == MAT_CRYO) { next_T = min(next_T, 0.02); }
+                if (liq_id_u == MAT_BLOOD) { next_rec.x = max(next_rec.x, 0.95); } // Blood -> Prey/Blood Receptor (R)
+                if (liq_id_u == MAT_AMBROSIA) { next_rec.y = max(next_rec.y, 0.98); } // Ambrosia -> Siren Receptor (G)
                 if (raw_liq.b > 0.05) {
                     next_V = max(next_V, raw_liq.b * 0.90);
                     next_M = max(next_M, raw_liq.b * 0.60);
                 }
             }
-            if (gas_id_u > 0u && raw_gas.g > 0.02) {
-                if (gas_id_u == 1u) { // Steam
+            if (is_gas_id(gas_id_u) && raw_gas.g > 0.02) {
+                if (gas_id_u == MAT_STEAM) {
                     next_T = max(next_T, 0.45);
                     next_P = max(next_P, clamp(raw_gas.g * 0.28, 0.0, 0.55));
                 }
-                if (gas_id_u == 3u) { // Fire
-                    let is_hc_pool = liq_id_u == 4u || (liq_id_u >= 9u && liq_id_u <= 11u) || liq_id_u == 14u;
+                if (gas_id_u == MAT_FIRE) {
+                    let is_hc_pool = liq_id_u == MAT_OIL;
                     next_T = max(next_T, select(0.92, 0.98, is_hc_pool));
                     next_P = max(next_P, select(0.22, 0.52, is_hc_pool));
                     next_rec.z = max(next_rec.z, 0.65);
                 }
-                if (gas_id_u == 4u) { // Smoke
+                if (gas_id_u == MAT_SMOKE) {
                     next_T = max(next_T, 0.48);
                     next_P = max(next_P, 0.14);
                 }
-                if (gas_id_u == 8u || gas_id_u == 2u || gas_id_u == 11u || gas_id_u == 12u) {
+                if (gas_id_u == MAT_MIASMA) {
                     next_rec.w = max(next_rec.w, clamp(raw_gas.g * 1.15, 0.0, 1.0));
-                }
-                if (gas_id_u == 7u) {
-                    next_rec.z = max(next_rec.z, 0.55);
                 }
             }
 
@@ -539,15 +530,15 @@ fn main(
                     }
                     if (mmat < 768.5) {
                         if (dm < 3.2) {
-                            if (mmat == 258.0 || mmat == 263.0 || mmat == 515.0) {
+                            if (mmat == f32(MAT_LAVA) || mmat == f32(MAT_FIRE)) {
                                 next_T = max(next_T, 0.42 + 0.52 * clamp(1.0 - dm / 2.8, 0.0, 1.0));
                             }
-                            if (mmat == 9.0 || mmat == 14.0 || mmat == 15.0 || mmat == 16.0) {
+                            if (mmat == f32(MAT_GLASS) || mmat == f32(MAT_CRYSTAL) || mmat == f32(MAT_OBSIDIAN)) {
                                 let core = -0.045 * exp(-(dm * dm) / 0.85);
                                 let ring = 0.032 * exp(-((dm - 1.55) * (dm - 1.55)) / 0.30);
                                 cloak_dn += core + ring;
                             }
-                            if (mmat == 16.0 && dm < 2.6) {
+                            if (mmat == f32(MAT_OBSIDIAN) && dm < 2.6) {
                                 emit_darklight = true;
                             }
                         }
@@ -637,19 +628,19 @@ fn main(
             }
         }
     } else {
-        let is_anchor_mat = (sol.x == 255.0) || (abs(sol.x) == 18.0);
+        let is_anchor_mat = (abs(sol.x) == f32(MAT_BEDROCK)) || (abs(sol.x) == f32(MAT_SEAL));
         if (is_anchor_mat && raw_sol.g <= -1.45 && raw_vel.w < 4.2) {
             let rest_anchor = vec4<f32>(0.0, 0.0, 0.0, 96.0);
             if (any(abs(rest_anchor - self_f) > vec4<f32>(0.01))) {
                 field_out[idx] = rest_anchor;
             }
         } else {
-            let my_sol_id_pre = clamp(u32(round(abs(sol.x))), 0u, 255u);
+            let my_sol_id_pre = clamp_mat_u(sol.x);
+            let pre_tags = get_mat_tags(sol.x, 0u);
             let is_anchor_loc = is_anchor_mat || lp.y <= 8 || lp.x <= 8 || lp.x >= 151 || lp.z <= 8 || lp.z >= 151;
             let guess_w = select(self_f.w, 96.0, is_anchor_loc);
             let deep_inert_rock = (raw_sol.g <= -1.65) && (abs(raw_sol.b) < 0.01) &&
-                                  (my_sol_id_pre != 5u) && (my_sol_id_pre != 7u) && (my_sol_id_pre != 12u) &&
-                                  (my_sol_id_pre != 14u) && (my_sol_id_pre != 15u);
+                                  ((pre_tags & (TAG_CONDUCTIVE | TAG_SHOCKING | TAG_EXPLOSIVE)) == 0u);
 
             var max_neighbor_w = 0.0;
             var max_adj_T: f32 = 0.20;
@@ -663,7 +654,7 @@ fn main(
             var adj_stain_liq: f32 = 0.0;
             var has_air_face: bool = false;
             if (raw_vel.w >= 4.2) { law_flare = max(law_flare, 1.35); }
-            if (liq_id_u > 0u && liq_id_u != 2u && raw_liq.g > 0.03) {
+            if (is_liquid_id(liq_id_u) && liq_id_u != MAT_LAVA && raw_liq.g > 0.03) {
                 adj_stain_liq = f32(liq_id_u);
             }
 
@@ -706,8 +697,7 @@ fn main(
                     if (guess_w > 0.0 && n_sol.x > 0.0 && n_field.w > 0.0) {
                         let decay_s = select(1.0, 0.0, nd.y == 1);
                         if (abs(n_field.w - (guess_w - decay_s)) < 0.1) {
-                            let n_mat_id = clamp(u32(round(n_sol.x)), 0u, 255u);
-                            let n_mass = bitcast<f32>(registry_data[n_mat_id * 8u + 5u]);
+                            let n_mass = get_mat_density(n_sol.x);
                             if (nd.y == 1) {
                                 compressive += n_field.x * 0.88 + n_mass;
                             } else if (nd.y == -1) {
@@ -719,7 +709,7 @@ fn main(
                     }
                     if (!deep_inert_rock) {
                         let n_sol_id = round(abs(n_sol.x));
-                        if (n_sol_id == 8.0) {
+                        if (n_sol_id == f32(MAT_ICE)) {
                             max_adj_T = max(max_adj_T, 0.06);
                             min_adj_T = min(min_adj_T, 0.06);
                             has_adj_T = true;
@@ -733,7 +723,9 @@ fn main(
                                 min_adj_T = min(min_adj_T, st);
                                 has_adj_T = true;
                             } else if (n_sol_tex.b < -0.02) {
-                                let v_hop = select(-n_sol_tex.b * 0.90, max(0.0, -n_sol_tex.b - 0.015), my_sol_id_pre == 5u && n_sol_id == 5.0);
+                                let both_metal = ((pre_tags & TAG_CONDUCTIVE) != 0u) && ((get_mat_tags(n_sol.x, 0u) & TAG_CONDUCTIVE) != 0u);
+                                let cond_loss = select(0.035, 0.015, my_sol_id_pre == MAT_GOLD);
+                                let v_hop = select(-n_sol_tex.b * 0.90, max(0.0, -n_sol_tex.b - cond_loss), both_metal);
                                 max_adj_V = max(max_adj_V, v_hop);
                             }
                         }
@@ -754,24 +746,24 @@ fn main(
                     let nl = textureLoad(liquid_texture, nip, 0);
                     if (nl.g > 0.04) {
                         let nl_id = round(abs(nl.r));
-                        if (nl_id == 2.0 || nl_id == 7.0) {
+                        if (nl_id == f32(MAT_LAVA)) {
                             max_adj_T = max(max_adj_T, 0.96);
                             min_adj_T = min(min_adj_T, 0.96);
                             has_adj_T = true;
                         } else {
-                            if (nl_id == 15.0) { min_adj_T = min(min_adj_T, 0.02); has_adj_T = true; }
-                            else if (nl_id == 1.0) { min_adj_T = min(min_adj_T, 0.16); has_adj_T = true; }
-                            if (nl_id >= 1.0 && nl_id <= 15.0) {
-                                if (adj_stain_liq < 0.5 || nl_id != 1.0) {
+                            if (nl_id == f32(MAT_CRYO)) { min_adj_T = min(min_adj_T, 0.02); has_adj_T = true; }
+                            else if (nl_id == f32(MAT_WATER)) { min_adj_T = min(min_adj_T, 0.16); has_adj_T = true; }
+                            if (is_liquid_id(clamp_mat_u(nl_id))) {
+                                if (adj_stain_liq < 0.5 || nl_id != f32(MAT_WATER)) {
                                     adj_stain_liq = nl_id;
                                 }
                             }
                         }
-                        if (nl_id == 3.0) { touches_acid_liq = true; }
+                        if (nl_id == f32(MAT_ACID)) { touches_acid_liq = true; }
                         if (nl.b > 0.05) { max_adj_V = max(max_adj_V, nl.b); }
                     }
                     let ng = textureLoad(gas_texture, nip, 0);
-                    if (ng.g > 0.05 && round(abs(ng.r)) == 7.0) {
+                    if (ng.g > 0.05 && round(abs(ng.r)) == f32(MAT_MIASMA)) {
                         touches_miasma = true;
                     }
                 }
@@ -795,8 +787,7 @@ fn main(
                         if (n_field.w > 0.0) {
                             let decay_s = select(1.0, 0.0, nd.y == 1);
                             if (abs(n_field.w - (my_w - decay_s)) < 0.1) {
-                                let n_mat_id = clamp(u32(round(n_sol.x)), 0u, 255u);
-                                let n_mass = bitcast<f32>(registry_data[n_mat_id * 8u + 5u]);
+                                let n_mass = get_mat_density(n_sol.x);
                                 if (nd.y == 1) {
                                     compressive += n_field.x * 0.88 + n_mass;
                                 } else if (nd.y == -1) {
@@ -816,10 +807,9 @@ fn main(
                 broken = true;
             }
 
-            let my_mat_id = clamp(u32(round(sol.x)), 0u, 255u);
-            let my_reg_idx = my_mat_id * 8u;
-            let toughness = bitcast<f32>(registry_data[my_reg_idx + 6u]);
-            let my_tags = registry_data[my_reg_idx + 7u];
+            let my_mat_id = clamp_mat_u(sol.x);
+            let toughness = get_mat_toughness(sol.x);
+            let my_tags = get_mat_tags(sol.x, 0u);
             let is_brittle = (my_tags & TAG_BRITTLE) != 0u;
             if (is_brittle) {
                 shear += max(0.0, max_shock_p - 2.05) * 320.0 + max(0.0, max_adj_P - 0.78) * 650.0;
@@ -887,17 +877,17 @@ fn main(
             }
 
             var next_sol_id = sol.x;
-            var next_sol_z: f32 = select(raw_sol.b * 0.88, raw_sol.b, raw_sol.b >= 2.5);
+            var next_sol_z: f32 = select(raw_sol.b * 0.88, raw_sol.b, raw_sol.b >= 17.5);
             if ((my_tags & TAG_STAINABLE) != 0u) {
-                if (adj_stain_liq > 0.5) {
-                    next_sol_z = 2.0 + adj_stain_liq;
-                } else if (next_sol_z >= 2.5) {
-                    if ((round(next_sol_z) == 3.0 && max_adj_T > 0.44) || max_adj_T > 0.62) {
+                if (adj_stain_liq >= 17.5) {
+                    next_sol_z = adj_stain_liq;
+                } else if (next_sol_z >= 17.5) {
+                    if ((round(next_sol_z) == f32(MAT_WATER) && max_adj_T > 0.44) || max_adj_T > 0.62) {
                         next_sol_z = 0.0;
                     }
                 }
             }
-            if (my_mat_id == 5u) {
+            if ((my_tags & TAG_CONDUCTIVE) != 0u) {
                 if (touches_acid_liq) {
                     next_sol_z = -0.92;
                     air_voltage = 0.92;
@@ -905,9 +895,9 @@ fn main(
                     next_sol_z = -clamp(max_adj_V, 0.0, 1.0);
                     air_voltage = -next_sol_z;
                 } else if (max_adj_T > 0.28) {
-                    next_sol_z = clamp((max_adj_T - 0.20) * 0.92, 0.0, 0.80);
+                    next_sol_z = clamp((max_adj_T - 0.20) * get_mat_conductivity(sol.x), 0.0, 0.80);
                 }
-            } else if (my_mat_id == 14u || my_mat_id == 15u) {
+            } else if ((my_tags & TAG_SHOCKING) != 0u) {
                 let piezo_v = select(0.0, clamp((solid_stress - 0.55) * 1.85, 0.0, 1.0), solid_stress > 0.58);
                 let seebeck_dT = max(0.0, max_adj_T - select(0.20, min_adj_T, has_adj_T));
                 let teg_v = select(0.0, clamp((seebeck_dT - 0.34) * 1.72, 0.0, 1.0), has_adj_T && seebeck_dT > 0.36);
@@ -918,25 +908,25 @@ fn main(
                 }
             }
 
-            if (my_mat_id == 16u && touches_miasma) {
+            if (my_mat_id == MAT_OBSIDIAN && touches_miasma) {
                 emit_darklight = true;
             }
 
-            if ((my_mat_id == 7u || my_mat_id == 12u) && max_adj_T > 0.72) {
+            if ((my_tags & TAG_EXPLOSIVE) != 0u && max_adj_T > 0.72) {
                 broken = true;
                 next_sol_z = 0.80;
             }
-            if (my_mat_id == 6u && max_adj_V > 0.65) {
-                next_sol_id = 9.0;
+            if (my_mat_id == MAT_SAND && (max_adj_V > 0.65 || max_adj_T >= 0.78)) {
+                next_sol_id = f32(MAT_GLASS);
                 broken = false;
             }
-            if (my_mat_id == 4u && solid_stress > 0.72 && max_adj_T > 0.70) {
-                next_sol_id = 14.0;
+            if (my_mat_id == MAT_COAL && solid_stress > 0.72 && max_adj_T > 0.70) {
+                next_sol_id = f32(MAT_CRYSTAL);
                 broken = false;
             }
 
             if (broken) {
-                if (my_mat_id == 30u) {
+                if (my_mat_id == MAT_FOLIAGE) {
                     // Unanchored foliage canopy clears directly to air (flora_compute handles falling/fading leaf strands!)
                     write_sol_from_field(idx, vec4<f32>(0.0, 1.45, 0.0, 0.0));
                 } else {
@@ -965,7 +955,7 @@ fn main(
 
     // Fast Exit inside Buried Non-Luminescent Rock (<= -0.95m -> ~2.6M voxels skip all 6x light_buffer reads & emitter loops!)
     if (raw_sol.g <= -0.95 && sol_id_abs > 0.5 && air_voltage <= 0.12 && law_flare <= 0.05 && !emit_darklight && (b_emit_flags & 32u) == 0u) {
-        let s_tags_d = registry_data[clamp(u32(sol_id_abs), 0u, 255u) * 8u + 7u];
+        let s_tags_d = get_mat_tags(sol_id_abs, 0u);
         if ((s_tags_d & TAG_LUMINESCENT) == 0u) {
             let next_stress_d = mix(prev_entry.a, solid_stress, 0.20);
             let out_ld = vec4<f32>(0.0, 0.0, 0.0, next_stress_d);
@@ -1088,11 +1078,11 @@ fn main(
 
     // 3. Smoke / Murky-Fluid Optical Extinction on Propagated Light
     var media_trans: f32 = 1.0;
-    if (gas_id_u > 0u && raw_gas.g > 0.06) {
-        let g_sig = select(0.10, 0.28, gas_id_u == 1u || gas_id_u == 4u);
+    if (is_gas_id(gas_id_u) && raw_gas.g > 0.06) {
+        let g_sig = select(0.10, 0.28, gas_id_u == MAT_STEAM || gas_id_u == MAT_SMOKE);
         media_trans = media_trans * clamp(1.0 - raw_gas.g * g_sig, 0.62, 1.0);
     }
-    if ((liq_id_u == 2u || liq_id_u == 6u || liq_id_u == 12u) && raw_liq.g > 0.08) {
+    if ((liq_id_u == MAT_LAVA || liq_id_u == MAT_AMBROSIA || liq_id_u == MAT_MERCURY) && raw_liq.g > 0.08) {
         media_trans = media_trans * clamp(1.0 - raw_liq.g * 0.22, 0.72, 1.0);
     }
     next_pos_light = next_pos_light * media_trans;
@@ -1100,7 +1090,7 @@ fn main(
     // 4. Registry-driven TAG_LUMINESCENT emission + 1-Bounce Cave Albedo Color Bleeding + Sunlit Cave-Mouth Bounce
     var is_lum_solid = false;
     if (raw_sol.g <= 0.0 && raw_sol.g > -1.6 && sol_id_abs > 0.5) {
-        let s_base = clamp(u32(sol_id_abs), 0u, 255u) * 8u;
+        let s_base = clamp_mat_u(sol_id_abs) * 16u;
         let s_tags = registry_data[s_base + 7u];
         let s_col = vec3<f32>(
             bitcast<f32>(registry_data[s_base + 1u]),
@@ -1132,8 +1122,8 @@ fn main(
         }
     }
 
-    if (liq_id_u > 0u && raw_liq.g > 0.05) {
-        let l_base = (256u + liq_id_u) * 8u;
+    if (is_liquid_id(liq_id_u) && raw_liq.g > 0.05) {
+        let l_base = liq_id_u * 16u;
         let l_tags = registry_data[l_base + 7u];
         if ((l_tags & TAG_LUMINESCENT) != 0u) {
             let l_col = vec3<f32>(
@@ -1151,8 +1141,8 @@ fn main(
         }
     }
 
-    if (gas_id_u > 0u && raw_gas.g > 0.05) {
-        let g_base = (512u + gas_id_u) * 8u;
+    if (is_gas_id(gas_id_u) && raw_gas.g > 0.05) {
+        let g_base = gas_id_u * 16u;
         let g_tags = registry_data[g_base + 7u];
         if ((g_tags & TAG_LUMINESCENT) != 0u) {
             let g_col = vec3<f32>(
@@ -1170,7 +1160,7 @@ fn main(
         }
     }
 
-    let elec_glow = max(air_voltage, select(0.0, raw_liq.b, liq_id_u > 0u && raw_liq.g > 0.05));
+    let elec_glow = max(air_voltage, select(0.0, raw_liq.b, is_liquid_id(liq_id_u) && raw_liq.g > 0.05));
     if (elec_glow > 0.12) {
         is_lum_solid = true;
         let arc_flicker = 0.82 + 0.28 * sin(u.time * 37.0 + f32(idx % 97u));
@@ -1188,8 +1178,8 @@ fn main(
     }
 
     if ((b_emit_flags & 8u) != 0u && u.match_info.y > 0.02 && u.flask_action.z > 0.5) {
-        let f_mat = clamp(u32(round(u.flask_action.z)), 0u, 1023u);
-        let f_base = f_mat * 8u;
+        let f_mat = clamp_mat_u(u.flask_action.z);
+        let f_base = f_mat * 16u;
         let f_tags = registry_data[f_base + 7u];
         if ((f_tags & TAG_LUMINESCENT) != 0u) {
             let hand_world = u.cam_pos.xyz + normalize(u.cam_right.xyz) * 0.4 + normalize(u.cam_dir.xyz) * 0.75;

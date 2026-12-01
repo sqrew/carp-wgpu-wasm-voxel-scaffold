@@ -80,7 +80,7 @@ fn get_world_pos(ip: vec3<i32>, _cam_pos: vec3<f32>) -> vec3<f32> {
 
 fn get_solid(base_ip: vec3<i32>, delta: vec3<i32>, win_min: vec3<i32>) -> vec4<f32> {
     if (!step_in_window(base_ip, delta, win_min)) {
-        return vec4<f32>(255.0, -1.0, 0.0, 10.0);
+        return vec4<f32>(f32(MAT_BEDROCK), -1.0, 0.0, 10.0);
     }
     let wrapped = (base_ip + delta + vec3<i32>(160)) % 160;
     let s_idx = u32(wrapped.x) + u32(wrapped.y) * 160u + u32(wrapped.z) * 25600u;
@@ -183,7 +183,7 @@ fn grain_desired_step(s_ip: vec3<i32>, win_min: vec3<i32>, tick: f32, active_tg:
     }
     let s_idx = u32(s_ip.x) + u32(s_ip.y) * 160u + u32(s_ip.z) * 25600u;
     let s = input_buffer[s_idx];
-    if (s.y > 0.0 || abs(s.x) < 0.5 || abs(s.x) == 255.0 || abs(s.x) == 18.0) {
+    if (s.y > 0.0 || abs(s.x) < 0.5 || abs(s.x) == f32(MAT_BEDROCK) || abs(s.x) == f32(MAT_SEAL)) {
         return vec3<i32>(0);
     }
     let is_falling = s.x < -0.5;
@@ -302,7 +302,7 @@ fn is_coh_grav_cell(c_ip: vec3<i32>, win_min: vec3<i32>, active_tg: bool) -> boo
     }
     let c_idx = u32(c_ip.x) + u32(c_ip.y) * 160u + u32(c_ip.z) * 25600u;
     let cs = input_buffer[c_idx];
-    if (cs.y > 0.0 || cs.x > -0.5 || abs(cs.x) == 255.0 || abs(cs.x) == 18.0) {
+    if (cs.y > 0.0 || cs.x > -0.5 || abs(cs.x) == f32(MAT_BEDROCK) || abs(cs.x) == f32(MAT_SEAL)) {
         return false;
     }
     if ((get_mat_tags(abs(cs.x), 0u) & TAG_GRANULAR) != 0u) {
@@ -356,7 +356,7 @@ fn coh_column_state(s_ip: vec3<i32>, win_min: vec3<i32>, active_tg: bool) -> i32
             cur = nxt;
             continue;
         }
-        if (ns.x > 0.5 || abs(ns.x) == 255.0 || abs(ns.x) == 18.0) {
+        if (ns.x > 0.5 || abs(ns.x) == f32(MAT_BEDROCK) || abs(ns.x) == f32(MAT_SEAL)) {
             return 2;
         }
         return 3;
@@ -435,7 +435,8 @@ fn main(
     if (lane < vox_cnt_s) {
         let vp = u.vox_pos[lane];
         let va = u.vox_act[lane];
-        if (vp.w > 0.05 && abs(va.x) > 0.5 && abs(va.x) < 254.5 && abs(va.y) > 0.001 &&
+        let va_u = clamp_mat_u(va.x);
+        if (vp.w > 0.05 && va_u >= 1u && va_u <= 17u && abs(va.y) > 0.001 &&
             distance(brick_center, vp.xyz) <= (vp.w * 1.45 + 11.2)) {
             if (lane < 32u) {
                 atomicOr(&wg_sol_vox_lo, 1u << lane);
@@ -475,7 +476,7 @@ fn main(
     if (next_sleep >= 10.0 && !brush_sol) {
         let open_sky_fast = (self_vol > 12.5) && (abs(self_sol.x) < 0.1);
         let sid_r = round(self_sol.x);
-        let ss_reactive = (sid_r == 4.0) || (sid_r == 5.0) || (sid_r == 8.0) || (sid_r == 10.0) || (sid_r == 13.0) || (sid_r == 18.0) || (sid_r == 21.0) || (sid_r == 23.0) || (sid_r == 24.0) || (sid_r >= 26.0 && sid_r <= 28.0);
+        let ss_reactive = (sid_r == f32(MAT_GOLD)) || (sid_r == f32(MAT_SEAL));
         let deep_rock_fast = (self_sol.x > 0.5) && (self_vol < -1.45) && !ss_reactive && !is_bh_within_u(wp_s, u.bh_pos, 24.5, 10.5);
         if (open_sky_fast || deep_rock_fast) {
             let vox_hit_fast = brick_has_vox && any_sol_vox_near(wp_s, b_vox_lo, b_vox_hi);
@@ -630,9 +631,8 @@ fn main(
 
 
     // --- 2.5 Reaction Matrix Lookup (Toughness-Scaled Kinetics, Locked in Sync with Liquid/Gas Passes!) ---
-    if (next_vol <= 0.0 && abs(next_id) > 0.5 && abs(next_id) != 255.0) {
-        let s_id_u = clamp(u32(round(abs(next_id))), 0u, 255u);
-        let s_tough = bitcast<f32>(registry_data[s_id_u * 8u + 6u]);
+    if (next_vol <= 0.0 && abs(next_id) > 0.5 && abs(next_id) != f32(MAT_BEDROCK)) {
+        let s_tough = get_mat_toughness(next_id);
         let rx_prob = clamp(1.25 / max(s_tough, 0.8), 0.12, 1.0);
         let rx_hash_s = fract(sin(dot(vec3<f32>(ip), vec3<f32>(12.9898, 78.233, 37.719)) + floor(u.time * 60.0) * 1.17) * 43758.5453);
         let neighbors = array<vec3<i32>, 6>(
@@ -652,7 +652,7 @@ fn main(
                 if (rx.x != abs(next_id)) {
                     next_sleep = 0.0;
                     if (rx_hash_s < rx_prob) {
-                        if (rx.x > 0.5 && rx.x < 256.0) { next_id = rx.x; } else { next_id = 0.0; next_vol = 2.2; }
+                        if (is_solid_id(clamp_mat_u(rx.x))) { next_id = rx.x; } else { next_id = 0.0; next_vol = 2.2; }
                     }
                     break;
                 }
@@ -661,13 +661,13 @@ fn main(
             // 2. Check liquid
             let n_liq = textureLoad(liquid_texture, nip, 0);
             if (n_liq.x > 0.5 && n_liq.y > 0.05) {
-                let rx = get_reaction(abs(next_id), 0u, n_liq.x, 256u);
+                let rx = get_reaction(abs(next_id), 0u, n_liq.x, 0u);
                 if (rx.x != abs(next_id)) {
                     next_sleep = 0.0;
-                    if (round(next_age) == 3.0 && rx.x == 515.0) {
+                    if (round(next_age) == f32(MAT_WATER) && round(rx.x) == f32(MAT_FIRE)) {
                         next_age = 0.0;
                     } else if (rx_hash_s < rx_prob) {
-                        if (rx.x > 0.5 && rx.x < 256.0) { next_id = rx.x; } else { next_id = 0.0; next_vol = 2.2; }
+                        if (is_solid_id(clamp_mat_u(rx.x))) { next_id = rx.x; } else { next_id = 0.0; next_vol = 2.2; }
                     }
                     break;
                 }
@@ -676,17 +676,17 @@ fn main(
             // 3. Check gas
             let n_gas = textureLoad(gas_texture, nip, 0);
             if (n_gas.x > 0.5 && n_gas.y > 0.05) {
-                if (round(next_age) == 6.0 && n_gas.x == 3.0) {
-                    // Oil stain on non-flammable stone burns off as it feeds the flame!
+                if (round(next_age) == f32(MAT_OIL) && round(n_gas.x) == f32(MAT_FIRE)) {
+                    // Oil stain on non-flammable stone/steel burns off as it feeds the flame!
                     next_age = 0.0;
                 }
-                let rx = get_reaction(abs(next_id), 0u, n_gas.x, 512u);
+                let rx = get_reaction(abs(next_id), 0u, n_gas.x, 0u);
                 if (rx.x != abs(next_id)) {
                     next_sleep = 0.0;
-                    if (round(next_age) == 3.0 && rx.x == 515.0) {
+                    if (round(next_age) == f32(MAT_WATER) && round(rx.x) == f32(MAT_FIRE)) {
                         next_age = 0.0;
                     } else if (rx_hash_s < rx_prob) {
-                        if (rx.x > 0.5 && rx.x < 256.0) { next_id = rx.x; } else { next_id = 0.0; next_vol = 2.2; }
+                        if (is_solid_id(clamp_mat_u(rx.x))) { next_id = rx.x; } else { next_id = 0.0; next_vol = 2.2; }
                     }
                     break;
                 }
@@ -694,12 +694,13 @@ fn main(
         }
     }
 
-    // 3. Carve and Build natively on the GPU (Proper SDF Math; True Bedrock 255.0 & Abyssal Seal 18.0 are indestructible)
+    // 3. Carve and Build natively on the GPU (Proper SDF Math; Bedrock 31.0 & Abyssal Seal 16.0 are indestructible)
     if (u.hit_pos.w > 0.5) {
         let world_pos = get_world_pos(ip, u.cam_pos.xyz);
         let dist = distance(world_pos, u.hit_pos.xyz);
+        let indestructible_self = (abs(next_id) == f32(MAT_BEDROCK)) || (abs(next_id) == f32(MAT_SEAL));
         
-        if (u.solid_params.x > 998.0 && next_id != 255.0 && abs(next_id) != 18.0) { // Carving (Intersection)
+        if (u.solid_params.x > 998.0 && !indestructible_self) { // Carving (Intersection)
             if (dist <= u.brush_radius + 8.0) {
                 let carve_val = u.brush_radius - dist;
                 if (carve_val > next_vol) {
@@ -709,7 +710,7 @@ fn main(
                     }
                 }
             }
-        } else if (u.solid_params.x > 0.0 && next_id != 255.0 && abs(next_id) != 18.0) { // Spawning Rigid (Union)
+        } else if (u.solid_params.x > 0.0 && !indestructible_self) { // Spawning Rigid (Union)
             if (dist <= u.brush_radius + 8.0) {
                 let build_val = dist - u.brush_radius;
                 if (build_val < next_vol) {
@@ -719,7 +720,7 @@ fn main(
                     }
                 }
             }
-        } else if (u.solid_params.x < 0.0 && next_id != 255.0 && abs(next_id) != 18.0) { // Spawning CA (Discrete)
+        } else if (u.solid_params.x < 0.0 && !indestructible_self) { // Spawning CA (Discrete)
             if (dist <= u.brush_radius) {
                 next_vol = -0.5;
                 next_id = u.solid_params.x;
@@ -746,17 +747,18 @@ fn main(
             }
             let vp = u.vox_pos[vi];
             let va = u.vox_act[vi];
-            if (vp.w > 0.05 && abs(va.x) > 0.5 && abs(va.x) < 254.5 && abs(va.y) > 0.001) {
+            let va_u = clamp_mat_u(va.x);
+            if (vp.w > 0.05 && va_u >= 1u && va_u <= 17u && abs(va.y) > 0.001) {
                 let fdist = distance(world_pos, vp.xyz);
                 let sr = vp.w;
-                let is_gold_melt = abs(abs(va.x) - 5.0) < 0.2;
+                let is_gold_melt = va_u == MAT_GOLD;
                 if (va.y < 0.0) {
-                    if (next_id != 255.0 && (abs(next_id) != 18.0 || is_gold_melt) && fdist <= sr * 1.45 + 8.0) {
+                    if (abs(next_id) != f32(MAT_BEDROCK) && (abs(next_id) != f32(MAT_SEAL) || is_gold_melt) && fdist <= sr * 1.45 + 8.0) {
                         var carve_val = sr - fdist;
                         if (va.z > 1.5 && !is_gold_melt) {
-                            let s_id_c = clamp(u32(round(abs(select(1.0, next_id, abs(next_id) > 0.5)))), 1u, 254u);
-                            let s_tough_c = bitcast<f32>(registry_data[s_id_c * 8u + 6u]);
-                            let s_tags_c = registry_data[s_id_c * 8u + 7u];
+                            let s_id_c = clamp(u32(round(abs(select(1.0, next_id, abs(next_id) > 0.5)))), 1u, 30u);
+                            let s_tough_c = get_mat_toughness(f32(s_id_c));
+                            let s_tags_c = get_mat_tags(f32(s_id_c), 0u);
                             let tough_mul = clamp(1.30 / sqrt(max(s_tough_c, 0.75)), 0.38, 1.38);
                             let cleav_c = select(0.50, cleav_frac, cleav_frac > 0.005);
                             let cleav_mul = 1.32 - 0.58 * cleav_c;
@@ -766,8 +768,8 @@ fn main(
                             let det = textureLoad(detail_texture, det_ip, 0);
                             let dp = world_pos - vp.xyz;
                             let is_brit_c = (s_tags_c & TAG_BRITTLE) != 0u;
-                            let is_sed_c = (s_id_c == 1u || s_id_c == 4u || s_id_c == 6u || s_id_c == 21u || s_id_c == 24u);
-                            let is_wood_c = (s_id_c == 3u || s_id_c == 28u || s_id_c == 30u);
+                            let is_sed_c = (s_id_c == MAT_STONE || s_id_c == MAT_COAL || s_id_c == MAT_SAND);
+                            let is_wood_c = (s_id_c == MAT_WOOD || s_id_c == MAT_SLIME || s_id_c == MAT_FOLIAGE);
 
                             var eff_dist = fdist;
                             if (is_sed_c) {
@@ -793,7 +795,7 @@ fn main(
                         }
                     }
                 } else if (va.x > 0.0) {
-                    if (next_id != 255.0 && abs(next_id) != 18.0 && fdist <= sr + 8.0) {
+                    if (abs(next_id) != f32(MAT_BEDROCK) && abs(next_id) != f32(MAT_SEAL) && fdist <= sr + 8.0) {
                         var build_val = fdist - sr;
                         if (va.z > 1.5) {
                             // Fractured SDF Chunk Weld: evaluate rotated polyhedral facet + crag SDF and smin-mix into the voxel surface plane!
@@ -821,8 +823,8 @@ fn main(
                         }
                     }
                 } else {
-                    if (abs(next_id) == 18.0 && is_gold_melt && fdist <= sr + 8.0) {
-                        // Pouring 24k Gold (-5.0) onto Abyssal Seal (18.0) smoothly melts the Seal's SDF!
+                    if (abs(next_id) == f32(MAT_SEAL) && is_gold_melt && fdist <= sr + 8.0) {
+                        // Pouring 24k Gold (-10.0) onto Abyssal Seal (16.0) smoothly melts the Seal's SDF!
                         let carve_val = sr - fdist;
                         if (carve_val > next_vol) {
                             next_vol = carve_val;
@@ -840,14 +842,14 @@ fn main(
     }
 
 
-    if (next_vol <= 0.0 && next_id != 255.0 && abs(next_id) != 18.0 && get_vel_sol(ip, zero_d, win_min).w >= 4.3) {
+    if (next_vol <= 0.0 && abs(next_id) != f32(MAT_BEDROCK) && abs(next_id) != f32(MAT_SEAL) && get_vel_sol(ip, zero_d, win_min).w >= 4.3) {
         next_id = 0.0;
         next_vol = 2.2;
         next_age = 0.0;
         next_sleep = 0.0;
     }
 
-    if (next_vol <= 0.0 && abs(next_id) > 0.5 && next_id != 255.0 && abs(next_id) != 18.0 && abs(u.bh_pos[0].w) > 0.02) {
+    if (next_vol <= 0.0 && abs(next_id) > 0.5 && abs(next_id) != f32(MAT_BEDROCK) && abs(next_id) != f32(MAT_SEAL) && abs(u.bh_pos[0].w) > 0.02) {
         let wp_bh = get_world_pos(ip, u.cam_pos.xyz) + vec3<f32>(0.5);
         for (var bks: u32 = 0u; bks < 4u; bks = bks + 1u) {
             let bps = u.bh_pos[bks];

@@ -1,8 +1,9 @@
 ;; =============================================================================
-;; shaders/sim/common.carp — Material Tag Bitflags, Reaction Lookup & 4x4x4 Helpers
+;; shaders/sim/common.carp — Material Tag Bitflags, 32x32 Reaction Lookup & Helpers
 ;; =============================================================================
 
-(def wgsl-sim-tags-and-reactions "
+(def wgsl-sim-tags-and-reactions
+  (String.append wgsl-mat-id-constants "
 const TAG_FLAMMABLE: u32 = 1u;
 const TAG_IGNITER: u32 = 2u;
 const TAG_EXPLOSIVE: u32 = 4u;
@@ -36,28 +37,78 @@ const TAG_ORGANIC: u32 = 536870912u;
 const TAG_MAGNETIC: u32 = 1073741824u;
 const TAG_STAINABLE: u32 = 2147483648u;
 
-
-fn get_mat_tags(id: f32, cat: u32) -> u32 {
-    if (id < 0.5) { return 0u; }
-    let mat_id = clamp(u32(round(id)), 0u, 255u);
-    let idx = (cat + mat_id) * 8u;
-    return registry_data[idx + 7u];
+fn clamp_mat_u(id: f32) -> u32 {
+    if (abs(id) < 0.5) { return 0u; }
+    return clamp(u32(round(abs(id))), 0u, 31u);
 }
 
-fn get_reaction(id_A: f32, cat_A: u32, id_B: f32, cat_B: u32) -> vec2<f32> {
-    if (id_A < 0.5 || id_B < 0.5) { return vec2<f32>(0.0, 0.0); }
-    let a = cat_A + clamp(u32(round(id_A)), 0u, 255u);
-    let b = cat_B + clamp(u32(round(id_B)), 0u, 255u);
-    if (a == b) { return vec2<f32>(f32(a), f32(b)); }
-    
-    let offset = 8192u;
-    let idx = offset + (a * 1024u + b) * 2u;
-    
-    let res_a = bitcast<f32>(registry_data[idx]);
-    let res_b = bitcast<f32>(registry_data[idx + 1u]);
-    return vec2<f32>(res_a, res_b);
+fn get_mat_tags(id: f32, _unused_cat: u32) -> u32 {
+    let mat_id = clamp_mat_u(id);
+    if (mat_id == 0u) { return 0u; }
+    return registry_data[mat_id * 16u + 7u];
 }
-")
+
+fn get_mat_density(id: f32) -> f32 {
+    let mat_id = clamp_mat_u(id);
+    if (mat_id == 0u) { return 0.0; }
+    return bitcast<f32>(registry_data[mat_id * 16u + 5u]);
+}
+
+fn get_mat_toughness(id: f32) -> f32 {
+    let mat_id = clamp_mat_u(id);
+    if (mat_id == 0u) { return 0.0; }
+    return bitcast<f32>(registry_data[mat_id * 16u + 6u]);
+}
+
+fn get_mat_viscosity(id: f32) -> f32 {
+    let mat_id = clamp_mat_u(id);
+    if (mat_id == 0u) { return 0.0; }
+    return bitcast<f32>(registry_data[mat_id * 16u + 8u]);
+}
+
+fn get_mat_conductivity(id: f32) -> f32 {
+    let mat_id = clamp_mat_u(id);
+    if (mat_id == 0u) { return 0.0; }
+    return bitcast<f32>(registry_data[mat_id * 16u + 9u]);
+}
+
+fn get_mat_thermo(mat_id: u32) -> vec4<f32> {
+    let b = mat_id * 16u;
+    return vec4<f32>(
+        bitcast<f32>(registry_data[b + 10u]),
+        bitcast<f32>(registry_data[b + 11u]),
+        bitcast<f32>(registry_data[b + 12u]),
+        f32(registry_data[b + 13u])
+    );
+}
+
+fn get_mat_transitions(mat_id: u32) -> u32 {
+    return registry_data[mat_id * 16u + 13u];
+}
+
+fn get_mat_ior_decay(mat_id: u32) -> f32 {
+    return bitcast<f32>(registry_data[mat_id * 16u + 15u]);
+}
+
+// Unified 32x32 Reaction Matrix Lookup:
+// Returns vec4<f32>(res_a, res_b, rate_0_to_1, exo_signed)
+fn get_reaction_full(id_A: f32, id_B: f32) -> vec4<f32> {
+    let a = clamp_mat_u(id_A);
+    let b = clamp_mat_u(id_B);
+    if (a == 0u || b == 0u) { return vec4<f32>(0.0, 0.0, 0.0, 0.0); }
+    if (a == b) { return vec4<f32>(f32(a), f32(b), 0.0, 0.0); }
+    let packed = registry_data[512u + a * 32u + b];
+    let ra = f32(packed & 0x3Fu);
+    let rb = f32((packed >> 6u) & 0x3Fu);
+    let rt = f32((packed >> 12u) & 0x3Fu) / 63.0;
+    let ex = (f32((packed >> 18u) & 0x3Fu) - 32.0) / 31.0;
+    return vec4<f32>(ra, rb, rt, ex);
+}
+
+fn get_reaction(id_A: f32, _cat_A: u32, id_B: f32, _cat_B: u32) -> vec2<f32> {
+    return get_reaction_full(id_A, id_B).xy;
+}
+"))
 
 (def wgsl-sim-window-helpers "
 fn is_slot_unstreamed_u(ip: vec3<i32>, sp: vec4<f32>, wm: vec4<f32>) -> bool {
@@ -104,5 +155,5 @@ fn brick4_ip(wg_x: u32, lane: u32) -> vec3<i32> {
 ")
 
 (def wgsl-tag-constants
-  (let [s0 (String.append wgsl-sim-tags-and-reactions wgsl-uniforms-struct)]
+  (let [s0 (String.append &wgsl-sim-tags-and-reactions wgsl-uniforms-struct)]
     (String.append &s0 wgsl-sim-window-helpers)))

@@ -237,6 +237,7 @@ static float gpu_proj_hit_vz(int k) { return latest_proj_hits.f[4 + k * 8 + 6]; 
 static int   gpu_proj_hit_slot(int k)    { return (int)(latest_proj_hits.u[4 + k * 8 + 3] & 0x1FFFu); }
 static int   gpu_proj_hit_evt(int k)     { return (int)((latest_proj_hits.u[4 + k * 8 + 3] >> 13u) & 0x7u); }
 static int   gpu_proj_hit_wall(int k)    { return (int)((latest_proj_hits.u[4 + k * 8 + 3] >> 16u) & 0x1u); }
-static int   gpu_proj_hit_gen(int k)     { return (int)((latest_proj_hits.u[4 + k * 8 + 3] >> 17u) & 0x7FFFu); }
+static int   gpu_proj_hit_gen(int k)     { return (int)((latest_proj_hits.u[4 + k * 8 + 3] >> 17u) & 0x3FFFu); }
+static int   gpu_proj_hit_faction(int k) { return (int)((latest_proj_hits.u[4 + k * 8 + 3] >> 31u) & 0x1u); }
 static int   gpu_proj_hit_target(int k)  { return (int)(latest_proj_hits.u[4 + k * 8 + 7] & 0xFFFFu); }
 static int   gpu_proj_hit_dist_dm(int k) { return (int)((latest_proj_hits.u[4 + k * 8 + 7] >> 16u) & 0xFFFFu); }

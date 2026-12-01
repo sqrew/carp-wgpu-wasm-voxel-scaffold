@@ -298,7 +298,7 @@
   ;; -------------------------------------------------------------------------
   ;; Create the particle + GPU projectile + 3D shrapnel + tethered flora system
   ;; -------------------------------------------------------------------------
-  (defn create [ctx format solid-tex vel-tex light-tex liquid-tex gas-tex ent-buf curl-tex rk]
+  (defn create [ctx format solid-tex vel-tex light-tex liquid-tex gas-tex ent-buf curl-tex mat-buf rk]
     (let [;; 1. Unmapped GPU-zeroed storage buffers (avoids temporary multi-MB CPU allocations)
           particle-buf-ptr (particle-create-zeroed-storage-buf ctx (* PARTICLE-MAX 32))
           bolt-buf-ptr (particle-create-zeroed-storage-buf ctx (* BOLT-RENDER-MAX 48))
@@ -386,12 +386,13 @@
           bolt-pipe (particle-create-billboard-pipeline ctx (String.cstr bolt-render-wgsl) (String.cstr format))
           flora-render-pipe (particle-create-flora-pipeline ctx (String.cstr flora-render-wgsl) (String.cstr format))
 
-          ;; 7a. Create billboard render bind group: 0=uniforms, 1=particles, 2=particle_active_ids
+          ;; 7a. Create billboard render bind group: 0=uniforms, 1=particles, 2=particle_active_ids, 3=materials
           b-ren (builder-new)
           _ren (do
               (builder-add-buffer b-ren (particle-get-u-buffer vp-ptr))
               (builder-add-buffer b-ren (particle-get-v-buffer particle-buf-ptr))
-              (builder-add-buffer b-ren (particle-get-v-buffer particle-active-ids-ptr)))
+              (builder-add-buffer b-ren (particle-get-v-buffer particle-active-ids-ptr))
+              (builder-add-buffer b-ren (particle-get-v-buffer mat-buf)))
           render-bg (builder-build-render ctx render-pipe b-ren)
           _free-ren (builder-free b-ren)
 
@@ -530,9 +531,15 @@
 
   ;; 3D Solid Tumbling Shrapnel (`ptype = 600 + mat_id` -> `carp-wgpu-raster` Opaque 3D Mesh!)
   (defn emit-shrapnel! [ps x y z vx vy vz life count mat-id spread]
-    (let [m-clamped (Int.clamp 1 525 mat-id)
+    (let [m-clamped (Int.clamp 1 31 mat-id)
           pt (+ 600.0f (Float.from-int m-clamped))]
       (ParticleSystem.emit! ps x y z vx vy vz life count pt spread 0.36f)))
+
+  ;; Chunky 3D Solid Tumbling Boulder Slabs (`ptype = 1200 + mat_id` -> `0.28..0.52m` `carp-wgpu-raster` Slabs!)
+  (defn emit-boulder-shards! [ps x y z vx vy vz life count mat-id spread]
+    (let [m-clamped (Int.clamp 1 31 mat-id)
+          pt (+ 1200.0f (Float.from-int m-clamped))]
+      (ParticleSystem.emit! ps x y z vx vy vz life count pt spread 0.32f)))
 
   ;; 0: Sparks - fiery fast embers that ricochet off walls and ground
   (defn emit-sparks! [ps x y z nx ny nz count]
@@ -584,7 +591,7 @@
       (do
         (ParticleSystem.emit! ps x (+ y 0.15f) z 0.0f v-up 0.0f 1.25f n-spk PARTICLE-TYPE-SPARKS (* 3.4f sc) 0.62f)
         (ParticleSystem.emit-shrapnel! ps x (+ y 0.22f) z 0.0f (* 7.2f sc) 0.0f 2.85f n-shr 1 (* 2.3f sc))
-        (ParticleSystem.emit-shrapnel! ps x (+ y 0.24f) z 0.0f (* 8.4f sc) 0.0f 2.20f n-slg 258 (* 2.6f sc))
+        (ParticleSystem.emit-shrapnel! ps x (+ y 0.24f) z 0.0f (* 8.4f sc) 0.0f 2.20f n-slg 20 (* 2.6f sc))
         (ParticleSystem.emit! ps x (+ y 0.10f) z 0.0f (* 2.8f sc) 0.0f 2.60f n-dst PARTICLE-TYPE-DUST (* 2.6f sc) 0.0f)
         (ParticleSystem.emit! ps x (+ y 0.35f) z 0.0f (* 3.2f sc) 0.0f 3.60f n-smk PARTICLE-TYPE-SMOKE (* 1.6f sc) 0.0f))))
 

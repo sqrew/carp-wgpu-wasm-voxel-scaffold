@@ -1,429 +1,356 @@
+;; =============================================================================
+;; materials.carp — Compact 32-Slot Universe (`0..31`) & 64B Physical Descriptor
+;;   - Unified `0..31` ID space across CPU, Solid/Liquid/Gas 3D textures,
+;;     VoxelQueue, RigBelt, Mancers, Particles, and RasterKit (zero +256/+512!)
+;;   - 64-byte (`16` words = `4 x vec4`) `Material` struct + `32 x 32` `u32`
+;;     reaction matrix = `6,144` bytes (`6 KB` GPU L1-resident, down from `8.4 MB`)
+;; =============================================================================
+
 (load "../carp-collections/bitflags.carp")
 (use BitFlags)
 
-
-
-
-
-
-
-
-
-
 (relative-include "bitcast.h")
 (register int-to-float-bits (Fn [Int] Float) "int_to_float_bits")
+(register pack-u6x4-bits (Fn [Int Int Int Int] Float) "pack_u6x4_bits")
 
 (defmodule Materials
 
-  ;; Define the Material Tags (which translate to u32 in WGSL)
+  ;; Material Tag Bitflags (`u32` at word `+7` of `Material`)
   (eval (bitflags [
-    FLAMMABLE        ;; 1: Catches fire and burns away
-    IGNITER          ;; 2: Produces fire / applies heat (Lava, Sparks)
-    EXPLOSIVE        ;; 4: Triggers explosion radius when heated
-    MELTABLE         ;; 8: Turns to liquid when heated
-    FREEZABLE        ;; 16: Turns to solid when cooled
-    EVAPORABLE       ;; 32: Turns to gas when heated
-    CORRODIBLE       ;; 64: Eaten away by acid
-    ACIDIC           ;; 128: Eats CORRODIBLE materials
-    SOLUBLE          ;; 256: Dissolves when touching water
-    CONDUCTIVE       ;; 512: Transfers electrical current
-    SHOCKING         ;; 1024: Generates electrical current
-    GRANULAR         ;; 2048: Falls like sand
-    LIGHT_FLUID      ;; 4096: Floats on top of other fluids
-    HEAVY_GAS        ;; 8192: Sinks to the floor instead of rising
-    BRITTLE          ;; 16384: Shatters from physical impact
-    TOXIC            ;; 32768: Damages player over time
-    HEALING          ;; 65536: Heals player over time
-    RADIOACTIVE      ;; 131072: Glows and mutates/damages in radius
-    SLIPPERY         ;; 262144: Removes player friction
-    STICKY           ;; 524288: Slows player movement
-    BREATHABLE       ;; 1048576: Entities don't drown in this
-    LUMINESCENT      ;; 2097152: Emits block light
-    TRANSPARENT      ;; 4194304: Light passes through it
-    EXTINGUISHER     ;; 8388608: Instantly kills fire and sparks
-    INDESTRUCTIBLE   ;; 16777216: Ignores all destruction/physics
-    ANTI_GRAVITY     ;; 33554432: Falls UP instead of down
-    BOUNCY           ;; 67108864: Elastic physical collisions
-    ABSORBENT        ;; 134217728: Soaks up nearby liquids
-    DISSIPATES       ;; 268435456: Random chance to vanish (smoke/steam)
-    ORGANIC          ;; 536870912: Can grow or rot
-    MAGNETIC         ;; 1073741824: Attracted to electricity/magnets
+    FLAMMABLE        ;; 1: Catches fire and burns
+    IGNITER          ;; 2: Produces fire / applies heat (Lava, Fire)
+    EXPLOSIVE        ;; 4: Detonates shockwave radius when ignited
+    MELTABLE         ;; 8: Melts to `melt_id` above `melt_temp`
+    FREEZABLE        ;; 16: Freezes/condenses to `freeze_id` when cooled
+    EVAPORABLE       ;; 32: Boils to `boil_id` above `boil_temp`
+    CORRODIBLE       ;; 64: Dissolved by `ACIDIC` materials
+    ACIDIC           ;; 128: Dissolves `CORRODIBLE` materials
+    SOLUBLE          ;; 256: Dissolves into `Water`
+    CONDUCTIVE       ;; 512: Conducts electrical voltage `V` & heat
+    SHOCKING         ;; 1024: Piezo / electrogenic discharge
+    GRANULAR         ;; 2048: Discrete `45`-deg repose CA grains
+    LIGHT_FLUID      ;; 4096: Floats above `Water`
+    HEAVY_GAS        ;; 8192: Sinks & pools in low basins (`Miasma`)
+    BRITTLE          ;; 16384: Conchoidal/crystalline shatter
+    TOXIC            ;; 32768: Contact / inhalation hazard
+    HEALING          ;; 65536: Restores HP & blesses on contact (`Ambrosia`)
+    RADIOACTIVE      ;; 131072: Reserved energetic hazard tag
+    SLIPPERY         ;; 262144: Low surface friction (`Ice`, `Oil`, `Mercury`)
+    STICKY           ;; 524288: High surface drag (`Slime`)
+    BREATHABLE       ;; 1048576: Breathable medium
+    LUMINESCENT      ;; 2097152: Emits 3D GI & self-illumination
+    TRANSPARENT      ;; 4194304: Transmits light (`Ice`, `Glass`, `Crystal`)
+    EXTINGUISHER     ;; 8388608: Quenches fire, embers & matches
+    INDESTRUCTIBLE   ;; 16777216: Resists carving & blasts (`Seal`, `Bedrock`)
+    ANTI_GRAVITY     ;; 33554432: Rises against gravity
+    BOUNCY           ;; 67108864: Elastic rebound (`Slime`)
+    ABSORBENT        ;; 134217728: Soaks liquids
+    DISSIPATES       ;; 268435456: Natural gas decay (`Steam`, `Smoke`, `Fire`, `Miasma`)
+    ORGANIC          ;; 536870912: Botanical / biological matter
+    MAGNETIC         ;; 1073741824: Ferromagnetic (`Steel`)
   ]))
-  (def STAINABLE (- -2147483647 1)) ;; 0x80000000: Takes on properties of liquids
+  (def STAINABLE (- -2147483647 1)) ;; 0x80000000: Accepts surface liquid stains
 
-  ;; The Material struct. We use individual floats so it matches perfectly
-  ;; with a WGSL struct when uploaded to a WGPUStorageBuffer.
-  ;; WGSL requires 16-byte alignment, so this struct is carefully sized:
-  ;; id(4) + r(4) + g(4) + b(4) + a(4) + density(4) + toughness(4) + tags(4) = 32 bytes!
+  ;; 64-byte (`16 x 4B`) GPU-aligned Material Descriptor (`96 * 64B = 6,144B` total buffer)
   (deftype Material [
     id Float
     r Float
     g Float
     b Float
-    a Float            ;; Can be used for emission strength
-    density Float      ;; Physics weight / liquid settling
-    toughness Float    ;; Explosion resistance
-    tags Int           ;; The BitFlags integer representation
+    a Float
+    density Float
+    toughness Float
+    tags Int
+    viscosity Float
+    conductivity Float
+    melt-temp Float
+    boil-temp Float
+    ignition-temp Float
+    transitions Float
+    roughness Float
+    ior-decay Float
   ])
 
-  (def registry (Array.replicate 1024 &(Material.init 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0)))
+  (def REGISTRY-SLOTS 32)
+  (def registry
+    (Array.replicate 32
+      &(Material.init 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0
+                      0.0f 0.0f 2.0f 2.0f 2.0f 0.0f 0.8f 0.0f)))
 
-      ;; Material IDs
-  (def MAT_AIR 0)
-  (def MAT_STONE 1)
-  (def MAT_SOIL 2)
-  (def MAT_WOOD 3)
-  (def MAT_COAL 4)
-  (def MAT_GOLD 5)
-  (def MAT_SAND 6)
-  (def MAT_GUNPOWDER 7)
-  (def MAT_ICE 8)
-  (def MAT_GLASS 9)
-  (def MAT_SLIME_BLOCK 10)
-  (def MAT_SPONGE 11)
-  (def MAT_C4_EXPLOSIVE 12)
-  (def MAT_SPORE_POD 13)
-  (def MAT_CRYSTAL 14)
-  (def MAT_AMETHYST 15)
-  (def MAT_OBSIDIAN 16)
-  (def MAT_RAD_ORE 17)
-  (def MAT_SEAL 18)
-  (def MAT_BITUMEN 19)
-  (def MAT_SODIUM 20)
-  (def MAT_SALT 21)
-  (def MAT_SOAP 22)
-  (def MAT_SULFUR 23)
-  (def MAT_CARBIDE 24)
-  (def MAT_PHOSPHORUS 25)
-  (def MAT_MOSS 26)
-  (def MAT_VINE 27)
-  (def MAT_FUNGUS 28)
-  (def MAT_GLOW_BULB 29)
-  (def MAT_LEAF 30)
-  (def MAT_BRIAR 31)
-  (def MAT_BEDROCK 255)
-  (def MAT_WATER 257)
-  (def MAT_LAVA 258)
-  (def MAT_ACID 259)
-  (def MAT_OIL 260)
-  (def MAT_BLOOD 261)
-  (def MAT_AMBROSIA 262)
-  (def MAT_VOLATILE_GEL 263)
-  (def MAT_TOXIC_SLUDGE 264)
-  (def MAT_DIESEL 265)
-  (def MAT_KEROSENE 266)
-  (def MAT_NAPHTHA 267)
-  (def MAT_MERCURY 268)
-  (def MAT_LYE 269)
-  (def MAT_NITROGLYCERIN 270)
-  (def MAT_CRYO_FLUID 271)
-  (def MAT_STEAM 513)
-  (def MAT_TOXIC_GAS 514)
-  (def MAT_FIRE 515)
-  (def MAT_SMOKE 516)
-  (def MAT_ACID_VAPOR 517)
-  (def MAT_METHANE 518)
-  (def MAT_NAPALM_VAPOR 519)
-  (def MAT_SPORE_CLOUD 520)
-  (def MAT_HYDROGEN 521)
-  (def MAT_BUTANE 522)
-  (def MAT_CHLORINE 523)
-  (def MAT_RADON 524)
-  (def MAT_ACETYLENE 525)
+  ;; ===========================================================================
+  ;; Unified `0..31` Material IDs
+  ;;   0       : Air
+  ;;   1 .. 16 : Solids (`17` spare solid)
+  ;;   18 .. 25: Liquids (`8` distinct liquids)
+  ;;   26 .. 30: Gases (`5` distinct gases)
+  ;;   31      : Bedrock
+  ;; ===========================================================================
+  (def MAT_AIR       0)
 
-  (defn def-mat! [id name r g b a density toughness tags]
-    (do
-      (Array.aset! &registry id (Material.init (Float.from-int id) r g b a density toughness tags))
-      (js-register-material
-        id
-        (String.cstr name)
-        r g b
-        (if (/= 0 (bit-and tags LUMINESCENT)) 1 0)
-        (if (/= 0 (bit-and tags BRITTLE)) 1 0))))
+  ;; Solids (`1..16` + `31`)
+  (def MAT_STONE     1)
+  (def MAT_SOIL      2)
+  (def MAT_WOOD      3)
+  (def MAT_COAL      4)
+  (def MAT_STEEL     5)
+  (def MAT_ICE       6)
+  (def MAT_GLASS     7)
+  (def MAT_CRYSTAL   8)
+  (def MAT_OBSIDIAN  9)
+  (def MAT_GOLD      10)
+  (def MAT_SAND      11)
+  (def MAT_GUNPOWDER 12)
+  (def MAT_SLIME     13)
+  (def MAT_SPORE_POD 14)
+  (def MAT_FOLIAGE   15)
+  (def MAT_SEAL      16)
+
+  ;; Liquids (`18..25`)
+  (def MAT_WATER     18)
+  (def MAT_OIL       19)
+  (def MAT_LAVA      20)
+  (def MAT_ACID      21)
+  (def MAT_BLOOD     22)
+  (def MAT_AMBROSIA  23)
+  (def MAT_CRYO      24)
+  (def MAT_MERCURY   25)
+
+  ;; Gases (`26..30`)
+  (def MAT_STEAM     26)
+  (def MAT_SMOKE     27)
+  (def MAT_FIRE      28)
+  (def MAT_FIREDAMP  29)
+  (def MAT_MIASMA    30)
+
+  ;; Indestructible World Boundary (`31`)
+  (def MAT_BEDROCK   31)
+
+  (defn def-mat! [id name r g b a density toughness tags
+                  viscosity conductivity melt-t boil-t ign-t
+                  melt-id boil-id freeze-id burn-id
+                  roughness ior-decay]
+    (when (and (>= id 0) (< id 32))
+      (let [trans-f (pack-u6x4-bits melt-id boil-id freeze-id burn-id)]
+        (do
+          (Array.aset! &registry id
+            (Material.init (Float.from-int id) r g b a density toughness tags
+                           viscosity conductivity melt-t boil-t ign-t trans-f
+                           roughness ior-decay))
+          (when (and (> id 0) (< id 31))
+            (js-register-material
+              id
+              (String.cstr name)
+              r g b
+              (if (/= 0 (bit-and tags LUMINESCENT)) 1 0)
+              (if (/= 0 (bit-and tags BRITTLE)) 1 0)))))))
 
   (defn init-registry! []
     (do
       (js-clear-materials)
-      (def-mat! MAT_STONE "Stone" 0.55f 0.55f 0.55f 1.0f 10.0f 5.0f (bit-or CORRODIBLE STAINABLE))
-      (def-mat! MAT_SOIL "Soil" 0.2f 0.6f 0.25f 1.0f 5.0f 1.0f (bit-or ORGANIC (bit-or FLAMMABLE (bit-or CORRODIBLE STAINABLE))))
-      (def-mat! MAT_WOOD "Wood" 0.5f 0.3f 0.15f 1.0f 2.0f 2.0f (bit-or FLAMMABLE (bit-or CORRODIBLE (bit-or ORGANIC STAINABLE))))
-      (def-mat! MAT_COAL "Coal" 0.1f 0.1f 0.1f 1.0f 8.0f 4.0f (bit-or FLAMMABLE (bit-or BRITTLE CORRODIBLE)))
-      (def-mat! MAT_GOLD "Gold" 0.95f 0.75f 0.15f 1.0f 15.0f 8.0f (bit-or CONDUCTIVE MELTABLE))
-      (def-mat! MAT_SAND "Sand" 0.85f 0.8f 0.6f 1.0f 4.0f 1.0f (bit-or GRANULAR (bit-or CORRODIBLE STAINABLE)))
-      (def-mat! MAT_GUNPOWDER "Gunpowder" 0.25f 0.25f 0.3f 1.0f 3.0f 1.0f (bit-or GRANULAR EXPLOSIVE))
-      (def-mat! MAT_ICE "Ice" 0.6f 0.8f 0.95f 1.0f 2.0f 2.0f (bit-or FREEZABLE (bit-or MELTABLE (bit-or SLIPPERY (bit-or BRITTLE TRANSPARENT)))))
-      (def-mat! MAT_GLASS "Glass" 0.9f 0.9f 0.95f 1.0f 2.0f 1.5f (bit-or BRITTLE (bit-or TRANSPARENT CORRODIBLE)))
-      (def-mat! MAT_SLIME_BLOCK "Slime" 0.3f 0.9f 0.4f 1.0f 1.5f 1.0f (bit-or STICKY BOUNCY))
-      (def-mat! MAT_SPONGE "Sponge" 0.9f 0.9f 0.2f 1.0f 1.0f 0.5f (bit-or ABSORBENT (bit-or FLAMMABLE STAINABLE)))
-      (def-mat! MAT_C4_EXPLOSIVE "C4" 0.9f 0.9f 0.9f 1.0f 5.0f 2.0f (bit-or STICKY EXPLOSIVE))
-      (def-mat! MAT_SPORE_POD "Spore Pod" 0.35f 0.95f 0.32f 1.6f 1.5f 0.8f (bit-or LUMINESCENT (bit-or ORGANIC (bit-or FLAMMABLE (bit-or TOXIC BRITTLE)))))
-      (def-mat! MAT_CRYSTAL "Crystal" 0.12f 0.88f 1.0f 2.3f 4.0f 2.5f (bit-or LUMINESCENT (bit-or BRITTLE TRANSPARENT)))
-      (def-mat! MAT_AMETHYST "Amethyst" 0.72f 0.25f 1.0f 2.1f 4.5f 3.0f (bit-or LUMINESCENT (bit-or BRITTLE TRANSPARENT)))
-      (def-mat! MAT_OBSIDIAN "Obsidian" 0.14f 0.11f 0.22f 1.0f 14.0f 12.0f BRITTLE)
-      (def-mat! MAT_RAD_ORE "Rad-Ore" 0.58f 1.0f 0.18f 2.2f 16.0f 6.0f (bit-or RADIOACTIVE LUMINESCENT))
-      (def-mat! MAT_SEAL "Abyssal Seal" 0.14f 0.08f 0.26f 1.35f 999.0f 1.4f (bit-or INDESTRUCTIBLE LUMINESCENT))
-      (def-mat! MAT_BITUMEN "Bitumen" 0.08f 0.07f 0.09f 1.0f 3.5f 6.0f (bit-or FLAMMABLE (bit-or STICKY STAINABLE)))
-      (def-mat! MAT_SODIUM "Sodium" 0.86f 0.89f 0.95f 1.0f 1.8f 0.6f (bit-or GRANULAR (bit-or EXPLOSIVE (bit-or FLAMMABLE CONDUCTIVE))))
-      (def-mat! MAT_SALT "Salt" 0.95f 0.94f 0.98f 1.0f 3.2f 1.0f (bit-or GRANULAR (bit-or SOLUBLE EXTINGUISHER)))
-      (def-mat! MAT_SOAP "Soap" 0.96f 0.78f 0.86f 1.0f 1.4f 0.8f (bit-or SLIPPERY (bit-or BOUNCY EXTINGUISHER)))
-      (def-mat! MAT_SULFUR "Sulfur" 0.95f 0.88f 0.12f 1.0f 2.8f 0.9f (bit-or GRANULAR (bit-or FLAMMABLE CORRODIBLE)))
-      (def-mat! MAT_CARBIDE "Carbide" 0.38f 0.42f 0.48f 1.0f 4.2f 2.2f (bit-or GRANULAR BRITTLE))
-      (def-mat! MAT_PHOSPHORUS "Phosphorus" 0.96f 0.98f 0.70f 1.55f 2.4f 0.5f (bit-or LUMINESCENT (bit-or FLAMMABLE TOXIC)))
-      (def-mat! MAT_MOSS "Moss" 0.16f 0.68f 0.28f 1.0f 1.2f 0.7f (bit-or ORGANIC (bit-or FLAMMABLE (bit-or CORRODIBLE STAINABLE))))
-      (def-mat! MAT_VINE "Vine" 0.22f 0.52f 0.18f 1.0f 0.25f 2.5f (bit-or ORGANIC (bit-or FLAMMABLE (bit-or CORRODIBLE STAINABLE))))
-      (def-mat! MAT_FUNGUS "Fungus" 0.64f 0.22f 0.56f 1.0f 1.1f 1.4f (bit-or BOUNCY (bit-or ORGANIC (bit-or FLAMMABLE (bit-or CORRODIBLE STAINABLE)))))
-      (def-mat! MAT_GLOW_BULB "Glow-Bulb" 1.0f 0.56f 0.24f 2.15f 0.45f 0.6f (bit-or LUMINESCENT (bit-or ORGANIC (bit-or FLAMMABLE BRITTLE))))
-      (def-mat! MAT_LEAF "Foliage" 0.28f 0.76f 0.22f 1.0f 0.35f 0.6f (bit-or ORGANIC (bit-or FLAMMABLE (bit-or CORRODIBLE STAINABLE))))
-      (def-mat! MAT_BRIAR "Thorn-Briar" 0.52f 0.14f 0.16f 1.0f 1.6f 1.8f (bit-or ORGANIC (bit-or FLAMMABLE (bit-or CORRODIBLE STAINABLE))))
-      (def-mat! MAT_BEDROCK "Bedrock" 0.05f 0.05f 0.05f 1.0f 999.0f 999.0f INDESTRUCTIBLE)
-      (def-mat! MAT_WATER "Water" 0.1f 0.45f 0.85f 1.0f 2.0f 1.0f (bit-or EXTINGUISHER (bit-or CONDUCTIVE EVAPORABLE)))
-      (def-mat! MAT_LAVA "Lava" 1.0f 0.4f 0.1f 2.5f 5.0f 1.0f (bit-or IGNITER LUMINESCENT))
-      (def-mat! MAT_ACID "Acid" 0.18f 0.95f 0.28f 1.45f 3.0f 1.0f (bit-or ACIDIC (bit-or CONDUCTIVE LUMINESCENT)))
-      (def-mat! MAT_OIL "Oil" 0.15f 0.15f 0.12f 1.0f 1.5f 2.0f (bit-or FLAMMABLE (bit-or LIGHT_FLUID SLIPPERY)))
-      (def-mat! MAT_BLOOD "Blood" 0.7f 0.05f 0.05f 1.0f 2.2f 1.0f (bit-or SOLUBLE (bit-or CONDUCTIVE ORGANIC)))
-      (def-mat! MAT_AMBROSIA "Ambrosia" 0.95f 0.82f 0.2f 1.8f 1.0f 1.0f (bit-or LUMINESCENT (bit-or HEALING LIGHT_FLUID)))
-      (def-mat! MAT_VOLATILE_GEL "Volatile Gel" 0.92f 0.15f 0.68f 1.35f 2.5f 1.0f (bit-or LUMINESCENT (bit-or STICKY (bit-or BOUNCY EXPLOSIVE))))
-      (def-mat! MAT_TOXIC_SLUDGE "Toxic Sludge" 0.3f 0.8f 0.1f 1.0f 4.0f 1.0f (bit-or TOXIC STICKY))
-      (def-mat! MAT_DIESEL "Diesel" 0.44f 0.25f 0.09f 1.0f 1.75f 3.2f (bit-or FLAMMABLE (bit-or LIGHT_FLUID SLIPPERY)))
-      (def-mat! MAT_KEROSENE "Kerosene" 0.88f 0.62f 0.14f 1.0f 1.30f 0.95f (bit-or FLAMMABLE (bit-or LIGHT_FLUID SLIPPERY)))
-      (def-mat! MAT_NAPHTHA "Naphtha" 0.96f 0.86f 0.42f 1.15f 1.08f 0.35f (bit-or FLAMMABLE (bit-or LIGHT_FLUID (bit-or EVAPORABLE SLIPPERY))))
-      (def-mat! MAT_MERCURY "Mercury" 0.82f 0.86f 0.92f 1.25f 13.5f 8.0f (bit-or CONDUCTIVE (bit-or SLIPPERY TOXIC)))
-      (def-mat! MAT_LYE "Lye" 0.76f 0.68f 0.96f 1.25f 2.35f 1.5f (bit-or CONDUCTIVE (bit-or TOXIC SLIPPERY)))
-      (def-mat! MAT_NITROGLYCERIN "Nitroglycerin" 0.98f 0.92f 0.60f 1.30f 3.20f 0.15f (bit-or EXPLOSIVE (bit-or FLAMMABLE (bit-or LUMINESCENT SLIPPERY))))
-      (def-mat! MAT_CRYO_FLUID "Liquid Nitrogen" 0.45f 0.92f 1.0f 1.65f 1.15f 1.0f (bit-or FREEZABLE (bit-or EXTINGUISHER (bit-or LUMINESCENT (bit-or LIGHT_FLUID EVAPORABLE)))))
-      (def-mat! MAT_STEAM "Steam" 0.7f 0.7f 0.75f 1.0f 0.8f 1.0f DISSIPATES)
-      (def-mat! MAT_TOXIC_GAS "Toxic Gas" 0.4f 0.9f 0.1f 1.0f 1.2f 1.0f (bit-or TOXIC (bit-or HEAVY_GAS DISSIPATES)))
-      (def-mat! MAT_FIRE "Fire" 1.0f 0.75f 0.25f 2.0f 2.0f 1.0f (bit-or IGNITER (bit-or LUMINESCENT DISSIPATES)))
-      (def-mat! MAT_SMOKE "Smoke" 0.15f 0.15f 0.15f 1.0f 1.8f 1.0f DISSIPATES)
-      (def-mat! MAT_ACID_VAPOR "Acid Vapor" 0.2f 0.8f 0.1f 1.0f 1.3f 1.0f (bit-or ACIDIC (bit-or HEAVY_GAS DISSIPATES)))
-      (def-mat! MAT_METHANE "Methane" 0.8f 0.7f 0.6f 1.0f 0.5f 1.0f (bit-or EXPLOSIVE FLAMMABLE))
-      (def-mat! MAT_NAPALM_VAPOR "Napalm Vapor" 1.0f 0.3f 0.0f 1.0f 3.0f 1.0f (bit-or IGNITER (bit-or HEAVY_GAS DISSIPATES)))
-      (def-mat! MAT_SPORE_CLOUD "Spore Cloud" 0.5f 0.8f 0.3f 1.0f 1.0f 1.0f (bit-or TOXIC (bit-or FLAMMABLE (bit-or ORGANIC DISSIPATES))))
-      (def-mat! MAT_HYDROGEN "Hydrogen" 0.74f 0.90f 1.0f 1.0f 0.20f 0.3f (bit-or EXPLOSIVE FLAMMABLE))
-      (def-mat! MAT_BUTANE "Butane" 0.92f 0.72f 0.38f 1.0f 1.95f 0.45f (bit-or EXPLOSIVE (bit-or FLAMMABLE HEAVY_GAS)))
-      (def-mat! MAT_CHLORINE "Chlorine" 0.68f 0.95f 0.22f 1.0f 2.60f 1.0f (bit-or TOXIC (bit-or ACIDIC HEAVY_GAS)))
-      (def-mat! MAT_RADON "Radon" 0.42f 1.0f 0.55f 1.55f 5.00f 1.0f (bit-or RADIOACTIVE (bit-or TOXIC (bit-or LUMINESCENT (bit-or HEAVY_GAS DISSIPATES)))))
-      (def-mat! MAT_ACETYLENE "Acetylene" 0.98f 0.94f 0.78f 1.25f 0.90f 0.25f (bit-or EXPLOSIVE (bit-or FLAMMABLE LUMINESCENT)))
-      (js-finalize-materials)
-    )
-  )
+
+      ;; --- Solids (1..16 + 31) ---
+      (def-mat! MAT_STONE     "Stone"        0.55f 0.55f 0.56f 1.00f 10.0f  5.0f (bit-or CORRODIBLE (bit-or MELTABLE STAINABLE))
+                0.0f 0.12f 0.90f 2.0f 2.0f  MAT_LAVA 0 0 0  0.78f 0.0f)
+      (def-mat! MAT_SOIL      "Soil"         0.24f 0.60f 0.26f 1.00f  5.0f  1.0f (bit-or ORGANIC (bit-or FLAMMABLE (bit-or CORRODIBLE STAINABLE)))
+                0.0f 0.18f 2.0f  2.0f 0.72f 0 0 0 MAT_SMOKE 0.88f 0.0f)
+      (def-mat! MAT_WOOD      "Wood"         0.54f 0.33f 0.16f 1.00f  1.15f 2.2f (bit-or FLAMMABLE (bit-or CORRODIBLE (bit-or ORGANIC STAINABLE)))
+                0.0f 0.08f 2.0f  2.0f 0.50f 0 0 0 MAT_COAL  0.74f 0.0f)
+      (def-mat! MAT_COAL      "Coal"         0.13f 0.13f 0.15f 1.00f  8.0f  4.0f (bit-or FLAMMABLE (bit-or BRITTLE CORRODIBLE))
+                0.0f 0.22f 2.0f  2.0f 0.56f 0 0 0 MAT_FIRE  0.66f 0.0f)
+      (def-mat! MAT_STEEL     "Steel"        0.64f 0.68f 0.75f 1.05f 12.5f 14.0f (bit-or CONDUCTIVE (bit-or MAGNETIC (bit-or MELTABLE (bit-or CORRODIBLE STAINABLE))))
+                0.0f 0.96f 0.95f 2.0f 2.0f  MAT_LAVA 0 0 0  0.20f 0.0f)
+      (def-mat! MAT_ICE       "Ice"          0.62f 0.84f 0.98f 1.00f  1.75f 2.0f (bit-or FREEZABLE (bit-or MELTABLE (bit-or SLIPPERY (bit-or BRITTLE TRANSPARENT))))
+                0.0f 0.20f 0.28f 2.0f 2.0f  MAT_WATER 0 0 0 0.08f 0.76f)
+      (def-mat! MAT_GLASS     "Glass"        0.90f 0.93f 0.98f 1.00f  2.4f  1.5f (bit-or BRITTLE (bit-or TRANSPARENT CORRODIBLE))
+                0.0f 0.04f 0.88f 2.0f 2.0f  MAT_LAVA 0 0 0  0.05f 0.67f)
+      (def-mat! MAT_CRYSTAL   "Crystal"      0.24f 0.86f 1.00f 2.25f  4.2f  3.0f (bit-or LUMINESCENT (bit-or SHOCKING (bit-or BRITTLE TRANSPARENT)))
+                0.0f 0.48f 2.0f  2.0f 2.0f  0 0 0 0         0.08f 0.64f)
+      (def-mat! MAT_OBSIDIAN  "Obsidian"     0.16f 0.12f 0.25f 1.00f 14.0f 12.0f BRITTLE
+                0.0f 0.10f 0.96f 2.0f 2.0f  MAT_LAVA 0 0 0  0.14f 0.0f)
+      (def-mat! MAT_GOLD      "Gold"         0.98f 0.78f 0.16f 1.15f 15.0f  8.0f (bit-or CONDUCTIVE MELTABLE)
+                0.0f 0.99f 0.86f 2.0f 2.0f  MAT_LAVA 0 0 0  0.16f 0.0f)
+      (def-mat! MAT_SAND      "Sand"         0.86f 0.80f 0.58f 1.00f  4.0f  1.0f (bit-or GRANULAR (bit-or MELTABLE (bit-or CORRODIBLE STAINABLE)))
+                0.0f 0.08f 0.72f 2.0f 2.0f  MAT_GLASS 0 0 0 0.84f 0.0f)
+      (def-mat! MAT_GUNPOWDER "Gunpowder"    0.28f 0.28f 0.33f 1.00f  3.0f  1.0f (bit-or GRANULAR (bit-or EXPLOSIVE FLAMMABLE))
+                0.0f 0.14f 2.0f  2.0f 0.36f 0 0 0 MAT_FIRE  0.80f 0.0f)
+      (def-mat! MAT_SLIME     "Slime"        0.32f 0.90f 0.42f 1.05f  1.4f  1.2f (bit-or STICKY (bit-or BOUNCY (bit-or ORGANIC CORRODIBLE)))
+                0.0f 0.35f 2.0f  2.0f 0.68f 0 0 0 MAT_STEAM 0.28f 0.0f)
+      (def-mat! MAT_SPORE_POD "Spore Pod"    0.58f 0.96f 0.30f 1.85f  1.2f  0.8f (bit-or LUMINESCENT (bit-or ORGANIC (bit-or FLAMMABLE (bit-or TOXIC BRITTLE))))
+                0.0f 0.24f 2.0f  2.0f 0.46f 0 0 0 MAT_MIASMA 0.46f 0.0f)
+      (def-mat! MAT_FOLIAGE   "Foliage"      0.26f 0.74f 0.24f 1.00f  0.45f 0.7f (bit-or ORGANIC (bit-or FLAMMABLE (bit-or CORRODIBLE STAINABLE)))
+                0.0f 0.15f 2.0f  2.0f 0.44f 0 0 0 MAT_FIRE  0.82f 0.0f)
+      (def-mat! MAT_SEAL      "Abyssal Seal" 0.14f 0.08f 0.26f 1.35f 999.0f 1.4f (bit-or INDESTRUCTIBLE LUMINESCENT)
+                0.0f 0.30f 2.0f  2.0f 2.0f  0 0 0 0         0.24f 0.0f)
+
+      ;; --- Liquids (18..25) ---
+      (def-mat! MAT_WATER     "Water"        0.12f 0.48f 0.88f 1.00f  2.0f  1.0f (bit-or EXTINGUISHER (bit-or CONDUCTIVE (bit-or FREEZABLE EVAPORABLE)))
+                0.10f 0.65f 2.0f 0.58f 2.0f 0 MAT_STEAM MAT_ICE 0     0.06f 0.75f)
+      (def-mat! MAT_OIL       "Oil"          0.16f 0.14f 0.11f 1.00f  1.4f  1.8f (bit-or FLAMMABLE (bit-or LIGHT_FLUID SLIPPERY))
+                0.28f 0.04f 2.0f 2.0f  0.40f 0 0 0 MAT_FIRE           0.12f 0.68f)
+      (def-mat! MAT_LAVA      "Lava"         1.00f 0.40f 0.08f 2.50f  5.0f  1.0f (bit-or IGNITER LUMINESCENT)
+                0.82f 0.42f 2.0f 2.0f  2.0f  0 0 MAT_STONE 0          0.42f 0.0f)
+      (def-mat! MAT_ACID      "Acid"         0.18f 0.96f 0.28f 1.50f  3.0f  1.0f (bit-or ACIDIC (bit-or CONDUCTIVE LUMINESCENT))
+                0.14f 0.78f 2.0f 0.66f 2.0f 0 MAT_MIASMA MAT_CRYSTAL 0 0.08f 0.74f)
+      (def-mat! MAT_BLOOD     "Blood"        0.74f 0.05f 0.06f 1.00f  2.2f  1.0f (bit-or SOLUBLE (bit-or CONDUCTIVE ORGANIC))
+                0.22f 0.60f 2.0f 0.62f 2.0f 0 MAT_STEAM MAT_ICE 0     0.14f 0.74f)
+      (def-mat! MAT_AMBROSIA  "Ambrosia"     0.96f 0.84f 0.22f 1.85f  1.05f 1.0f (bit-or LUMINESCENT (bit-or HEALING LIGHT_FLUID))
+                0.18f 0.50f 2.0f 2.0f  2.0f  0 0 0 0                  0.05f 0.70f)
+      (def-mat! MAT_CRYO      "Cryo-Fluid"   0.45f 0.92f 1.00f 1.65f  1.15f 1.0f (bit-or FREEZABLE (bit-or EXTINGUISHER (bit-or LUMINESCENT (bit-or LIGHT_FLUID EVAPORABLE))))
+                0.05f 0.15f 2.0f 0.34f 2.0f 0 MAT_STEAM 0 0           0.04f 0.82f)
+      (def-mat! MAT_MERCURY   "Mercury"      0.84f 0.88f 0.94f 1.25f 13.5f  8.0f (bit-or CONDUCTIVE (bit-or SLIPPERY TOXIC))
+                0.16f 0.98f 2.0f 0.84f 2.0f 0 MAT_MIASMA 0 0          0.03f 0.0f)
+
+      ;; --- Gases (26..30) ---
+      (def-mat! MAT_STEAM     "Steam"        0.74f 0.78f 0.84f 1.00f  0.80f 1.0f (bit-or FREEZABLE DISSIPATES)
+                0.08f 0.18f 2.0f 2.0f  2.0f  0 0 MAT_WATER 0          0.90f 0.0045f)
+      (def-mat! MAT_SMOKE     "Smoke"        0.18f 0.18f 0.20f 1.00f  1.80f 1.0f DISSIPATES
+                0.10f 0.05f 2.0f 2.0f  2.0f  0 0 0 0                  0.95f 0.0028f)
+      (def-mat! MAT_FIRE      "Fire"         1.00f 0.72f 0.22f 2.10f  2.00f 1.0f (bit-or IGNITER (bit-or LUMINESCENT DISSIPATES))
+                0.06f 0.45f 2.0f 2.0f  2.0f  0 0 0 MAT_SMOKE          0.50f 0.0280f)
+      (def-mat! MAT_FIREDAMP  "Firedamp"     0.90f 0.78f 0.56f 1.10f  0.55f 0.5f (bit-or EXPLOSIVE FLAMMABLE)
+                0.06f 0.08f 2.0f 2.0f  0.34f 0 0 0 MAT_FIRE           0.85f 0.0012f)
+      (def-mat! MAT_MIASMA    "Miasma"       0.42f 0.92f 0.18f 1.20f  1.65f 1.0f (bit-or TOXIC (bit-or ACIDIC (bit-or HEAVY_GAS DISSIPATES)))
+                0.14f 0.25f 2.0f 2.0f  2.0f  0 0 0 0                  0.88f 0.0110f)
+
+      ;; --- Boundary (31) ---
+      (def-mat! MAT_BEDROCK   "Bedrock"      0.05f 0.05f 0.06f 1.00f 999.0f 999.0f INDESTRUCTIBLE
+                0.0f 0.0f 2.0f 2.0f 2.0f  0 0 0 0  0.90f 0.0f)
+
+      (js-finalize-materials)))
+
+  (defn set-reaction-ex! [arr a b res-a res-b rate6 exo6]
+    (when (and (>= a 0) (and (< a 32) (and (>= b 0) (< b 32))))
+      (let [off-ab (+ 512 (+ (* a 32) b))
+            off-ba (+ 512 (+ (* b 32) a))]
+        (do
+          (Array.aset! arr off-ab (pack-u6x4-bits res-a res-b rate6 exo6))
+          (Array.aset! arr off-ba (pack-u6x4-bits res-b res-a rate6 exo6))))))
 
   (defn set-reaction! [arr a b res-a res-b]
-    (let [offset (+ 8192 (* (+ (* a 1024) b) 2))]
-      (do
-        (Array.aset! arr (+ offset 0) res-a)
-        (Array.aset! arr (+ offset 1) res-b)
-        (let [offset-sym (+ 8192 (* (+ (* b 1024) a) 2))]
-          (do
-            (Array.aset! arr (+ offset-sym 0) res-b)
-            (Array.aset! arr (+ offset-sym 1) res-a))))))
+    (Materials.set-reaction-ex! arr a b res-a res-b 48 32))
 
-  (defn build-reactions [arr]
+  (defn build-reactions! [arr]
     (do
-      ;; Tier 1: Systemic Tag-Pair Base Rules (strictly when a != b so multi-tag materials never self-annihilate!)
-      (for [a 0 1024]
-        (for [b 0 1024]
+      ;; 1. Base Systemic Tag-Pair Rules across `0..31 x 0..31`
+      (for [a 0 32]
+        (for [b 0 32]
           (let [mat-a (Array.unsafe-nth &registry a)
                 mat-b (Array.unsafe-nth &registry b)
                 tags-a @(Material.tags mat-a)
                 tags-b @(Material.tags mat-b)
-                offset (+ 8192 (* (+ (* a 1024) b) 2))
-                res-a (Float.from-int a)
-                res-b (Float.from-int b)]
+                res-a a
+                res-b b
+                rate6 44
+                exo6  32]
             (do
-              (when (/= a b)
+              (when (and (/= a b) (and (> a 0) (> b 0)))
                 (do
-                  ;; 1. ACIDIC + CORRODIBLE -> TOXIC GAS
-                  (if (and (/= 0 (bit-and tags-a ACIDIC)) (/= 0 (bit-and tags-b CORRODIBLE)))
-                    (do (set! res-a (Float.from-int MAT_AIR)) (set! res-b (Float.from-int MAT_TOXIC_GAS)))
-                    ())
-                  (if (and (/= 0 (bit-and tags-b ACIDIC)) (/= 0 (bit-and tags-a CORRODIBLE)))
-                    (do (set! res-b (Float.from-int MAT_AIR)) (set! res-a (Float.from-int MAT_TOXIC_GAS)))
-                    ())
-
-                  ;; 2. IGNITER + MELTABLE -> WATER (Ice) / LAVA (Gold only from Lava, conserving mass!)
-                  (if (and (/= 0 (bit-and tags-a IGNITER)) (/= 0 (bit-and tags-b MELTABLE)))
-                    (if (= b MAT_ICE)
-                      (do (set! res-a (Float.from-int MAT_STEAM)) (set! res-b (Float.from-int MAT_WATER)))
-                      (if (= a MAT_LAVA)
-                        (do (set! res-a (Float.from-int MAT_STONE)) (set! res-b (Float.from-int MAT_LAVA)))
-                        ()))
-                    ())
-                  (if (and (/= 0 (bit-and tags-b IGNITER)) (/= 0 (bit-and tags-a MELTABLE)))
-                    (if (= a MAT_ICE)
-                      (do (set! res-b (Float.from-int MAT_STEAM)) (set! res-a (Float.from-int MAT_WATER)))
-                      (if (= b MAT_LAVA)
-                        (do (set! res-b (Float.from-int MAT_STONE)) (set! res-a (Float.from-int MAT_LAVA)))
-                        ()))
-                    ())
-
-                  ;; 3. EXTINGUISHER + SOLUBLE -> WATER
-                  (if (and (/= 0 (bit-and tags-a EXTINGUISHER)) (/= 0 (bit-and tags-b SOLUBLE)))
-                    (set! res-b (Float.from-int MAT_WATER))
-                    ())
-                  (if (and (/= 0 (bit-and tags-b EXTINGUISHER)) (/= 0 (bit-and tags-a SOLUBLE)))
-                    (set! res-a (Float.from-int MAT_WATER))
-                    ())
-
-                  ;; 4. EXTINGUISHER + IGNITER -> STEAM / SMOKE / STONE
-                  (if (and (/= 0 (bit-and tags-a EXTINGUISHER)) (/= 0 (bit-and tags-b IGNITER)))
+                  ;; A. ACIDIC + CORRODIBLE -> dissolves target into Miasma (or Firedamp H2 on Steel!)
+                  (when (and (/= 0 (bit-and tags-a ACIDIC)) (/= 0 (bit-and tags-b CORRODIBLE)))
                     (do
-                      (set! res-a (Float.from-int MAT_STEAM))
-                      (if (= b MAT_FIRE) (set! res-b (Float.from-int MAT_SMOKE)) (set! res-b (Float.from-int MAT_STONE))))
-                    ())
-                  (if (and (/= 0 (bit-and tags-b EXTINGUISHER)) (/= 0 (bit-and tags-a IGNITER)))
+                      (set! res-a MAT_AIR)
+                      (set! res-b (if (= b MAT_STEEL) MAT_FIREDAMP MAT_MIASMA))
+                      (set! rate6 (if (= b MAT_STEEL) 14 42))
+                      (set! exo6 38)))
+                  (when (and (/= 0 (bit-and tags-b ACIDIC)) (/= 0 (bit-and tags-a CORRODIBLE)))
                     (do
-                      (set! res-b (Float.from-int MAT_STEAM))
-                      (if (= a MAT_FIRE) (set! res-a (Float.from-int MAT_SMOKE)) (set! res-a (Float.from-int MAT_STONE))))
-                    ())
+                      (set! res-b MAT_AIR)
+                      (set! res-a (if (= a MAT_STEEL) MAT_FIREDAMP MAT_MIASMA))
+                      (set! rate6 (if (= a MAT_STEEL) 14 42))
+                      (set! exo6 38)))
 
-                  ;; 5. IGNITER + FLAMMABLE -> FIRE
-                  (if (and (/= 0 (bit-and tags-a IGNITER)) (/= 0 (bit-and tags-b FLAMMABLE)))
-                    (set! res-b (Float.from-int MAT_FIRE))
-                    ())
-                  (if (and (/= 0 (bit-and tags-b IGNITER)) (/= 0 (bit-and tags-a FLAMMABLE)))
-                    (set! res-a (Float.from-int MAT_FIRE))
-                    ())
+                  ;; B. EXTINGUISHER + SOLUBLE -> Water
+                  (when (and (/= 0 (bit-and tags-a EXTINGUISHER)) (/= 0 (bit-and tags-b SOLUBLE)))
+                    (set! res-b MAT_WATER))
+                  (when (and (/= 0 (bit-and tags-b EXTINGUISHER)) (/= 0 (bit-and tags-a SOLUBLE)))
+                    (set! res-a MAT_WATER))
 
-                  ;; 7. IGNITER + EXPLOSIVE -> FIRE & SMOKE
-                  (if (and (/= 0 (bit-and tags-a IGNITER)) (/= 0 (bit-and tags-b EXPLOSIVE)))
-                    (do (set! res-a (Float.from-int MAT_SMOKE)) (set! res-b (Float.from-int MAT_FIRE)))
-                    ())
-                  (if (and (/= 0 (bit-and tags-b IGNITER)) (/= 0 (bit-and tags-a EXPLOSIVE)))
-                    (do (set! res-b (Float.from-int MAT_SMOKE)) (set! res-a (Float.from-int MAT_FIRE)))
-                    ())
+                  ;; C. EXTINGUISHER + IGNITER -> Steam + Smoke/Stone
+                  (when (and (/= 0 (bit-and tags-a EXTINGUISHER)) (/= 0 (bit-and tags-b IGNITER)))
+                    (do
+                      (set! res-a MAT_STEAM)
+                      (set! res-b (if (= b MAT_FIRE) MAT_SMOKE MAT_OBSIDIAN))
+                      (set! rate6 58)))
+                  (when (and (/= 0 (bit-and tags-b EXTINGUISHER)) (/= 0 (bit-and tags-a IGNITER)))
+                    (do
+                      (set! res-b MAT_STEAM)
+                      (set! res-a (if (= a MAT_FIRE) MAT_SMOKE MAT_OBSIDIAN))
+                      (set! rate6 58)))
 
-                  ;; 8. ABSORBENT + LIQUID -> DESTROY LIQUID
-                  (if (and (/= 0 (bit-and tags-a ABSORBENT)) (and (>= b 256) (< b 512)))
-                    (set! res-b (Float.from-int MAT_AIR))
-                    ())
-                  (if (and (/= 0 (bit-and tags-b ABSORBENT)) (and (>= a 256) (< a 512)))
-                    (set! res-a (Float.from-int MAT_AIR))
-                    ())
+                  ;; D. IGNITER + FLAMMABLE -> Fire
+                  (when (and (/= 0 (bit-and tags-a IGNITER)) (/= 0 (bit-and tags-b FLAMMABLE)))
+                    (do (set! res-b MAT_FIRE) (set! exo6 46)))
+                  (when (and (/= 0 (bit-and tags-b IGNITER)) (/= 0 (bit-and tags-a FLAMMABLE)))
+                    (do (set! res-a MAT_FIRE) (set! exo6 46)))
 
-                  ;; 9. LIQUID ORGANIC (Blood 261) + TOXIC GAS -> TOXIC_SLUDGE (consumes gas; never Grey-Goos solid Soil/Wood!)
-                  (if (and (= a MAT_BLOOD) (and (/= 0 (bit-and tags-b TOXIC)) (>= b 512)))
-                    (do (set! res-a (Float.from-int MAT_TOXIC_SLUDGE)) (set! res-b (Float.from-int MAT_AIR)))
-                    ())
-                  (if (and (= b MAT_BLOOD) (and (/= 0 (bit-and tags-a TOXIC)) (>= a 512)))
-                    (do (set! res-b (Float.from-int MAT_TOXIC_SLUDGE)) (set! res-a (Float.from-int MAT_AIR)))
-                    ())
+                  ;; E. IGNITER + EXPLOSIVE -> Exothermic Fire + Smoke detonation!
+                  (when (and (/= 0 (bit-and tags-a IGNITER)) (/= 0 (bit-and tags-b EXPLOSIVE)))
+                    (do (set! res-a MAT_SMOKE) (set! res-b MAT_FIRE) (set! rate6 63) (set! exo6 63)))
+                  (when (and (/= 0 (bit-and tags-b IGNITER)) (/= 0 (bit-and tags-a EXPLOSIVE)))
+                    (do (set! res-b MAT_SMOKE) (set! res-a MAT_FIRE) (set! rate6 63) (set! exo6 63)))
 
-                  ;; 10. ORGANIC (Spore Pod) + HEALING (Ambrosia) -> CULTIVATE SPORE POD
-                  (if (and (= a MAT_SPORE_POD) (/= 0 (bit-and tags-b HEALING)))
-                    (set! res-b (Float.from-int MAT_SPORE_POD))
-                    ())
-                  (if (and (= b MAT_SPORE_POD) (/= 0 (bit-and tags-a HEALING)))
-                    (set! res-a (Float.from-int MAT_SPORE_POD))
-                    ())
+                  ;; F. HEALING (Ambrosia) + TOXIC -> Neutralize into pure Water!
+                  (when (or (and (/= 0 (bit-and tags-a HEALING)) (/= 0 (bit-and tags-b TOXIC)))
+                            (and (/= 0 (bit-and tags-b HEALING)) (/= 0 (bit-and tags-a TOXIC))))
+                    (do (set! res-a MAT_WATER) (set! res-b MAT_WATER) (set! rate6 56)))))
 
-                  ;; 11. ACIDIC + EXTINGUISHER (Water) -> TOXIC GAS
-                  (if (and (/= 0 (bit-and tags-a ACIDIC)) (/= 0 (bit-and tags-b EXTINGUISHER)))
-                    (set! res-a (Float.from-int MAT_TOXIC_GAS))
-                    ())
-                  (if (and (/= 0 (bit-and tags-b ACIDIC)) (/= 0 (bit-and tags-a EXTINGUISHER)))
-                    (set! res-b (Float.from-int MAT_TOXIC_GAS))
-                    ())
+              (Array.aset! arr (+ 512 (+ (* a 32) b))
+                (pack-u6x4-bits res-a res-b rate6 exo6))))))
 
-                  ;; 12. HEALING + TOXIC -> NEUTRALIZE TO WATER
-                  (if (and (/= 0 (bit-and tags-a HEALING)) (/= 0 (bit-and tags-b TOXIC)))
-                    (do (set! res-a (Float.from-int MAT_WATER)) (set! res-b (Float.from-int MAT_WATER)))
-                    ())
-                  (if (and (/= 0 (bit-and tags-b HEALING)) (/= 0 (bit-and tags-a TOXIC)))
-                    (do (set! res-a (Float.from-int MAT_WATER)) (set! res-b (Float.from-int MAT_WATER)))
-                    ())))
+      ;; 2. Signature Alchemy Overrides (crisp, memorable, 100% legible!)
+      ;; Quenching & Vitrification
+      (set-reaction-ex! arr MAT_LAVA     MAT_WATER    MAT_OBSIDIAN  MAT_STEAM     60 44)
+      (set-reaction-ex! arr MAT_ICE      MAT_LAVA     MAT_WATER     MAT_STONE     58 36)
+      (set-reaction-ex! arr MAT_ICE      MAT_FIRE     MAT_WATER     MAT_STEAM     54 28)
+      (set-reaction-ex! arr MAT_SAND     MAT_LAVA     MAT_GLASS     MAT_LAVA      40 36)
 
-              (Array.aset! arr (+ offset 0) res-a)
-              (Array.aset! arr (+ offset 1) res-b)))))
+      ;; Abyssal Seal Dissolution: ONLY 24k Gold (10) or Golden Ambrosia (23) melts MAT_SEAL (16)!
+      (set-reaction-ex! arr MAT_SEAL     MAT_GOLD     MAT_STEAM     MAT_STEAM     62 42)
+      (set-reaction-ex! arr MAT_SEAL     MAT_AMBROSIA MAT_STEAM     MAT_STEAM     62 42)
 
-      ;; Tier 2: Explicit Signature Alchemy Table (via set-reaction!)
-      ;; 1. Quenching Lava with Water forms volcanic Obsidian (or Stone) + Steam!
-      (set-reaction! arr MAT_LAVA MAT_WATER (Float.from-int MAT_OBSIDIAN) (Float.from-int MAT_STEAM))
-      ;; 2. Kiln Vitrification: Lava vitrifies adjacent Sand into Glass without consuming the Lava!
-      (set-reaction! arr MAT_SAND MAT_LAVA (Float.from-int MAT_GLASS) (Float.from-int MAT_LAVA))
-      ;; 3. Blood + Acid synthesizes explosive Volatile Gel + Toxic Gas!
-      (set-reaction! arr MAT_BLOOD MAT_ACID (Float.from-int MAT_VOLATILE_GEL) (Float.from-int MAT_TOXIC_GAS))
-      ;; 4. Ice + Lava -> Water + Stone (thermal shock!)
-      (set-reaction! arr MAT_ICE MAT_LAVA (Float.from-int MAT_WATER) (Float.from-int MAT_STONE))
-      ;; 5. Abyssal Seal Dissolution: Only 24k Gold (5) or Golden Ambrosia (262) stoichiometrically melts MAT_SEAL (18) into Steam!
-      (set-reaction! arr MAT_SEAL MAT_GOLD (Float.from-int MAT_STEAM) (Float.from-int MAT_STEAM))
-      (set-reaction! arr MAT_SEAL MAT_AMBROSIA (Float.from-int MAT_STEAM) (Float.from-int MAT_STEAM))
-      ;; 6. Alkali Metal + Water -> Caustic Lye (NaOH) + Hydrogen Gas + Exothermic Ignition!
-      ;;    (2 Na + 2 H2O -> 2 NaOH + H2; adjacent Sodium grains spark the evolved H2 into a fireball!)
-      (set-reaction! arr MAT_SODIUM MAT_WATER (Float.from-int MAT_HYDROGEN) (Float.from-int MAT_LYE))
-      (set-reaction! arr MAT_SODIUM MAT_HYDROGEN (Float.from-int MAT_FIRE) (Float.from-int MAT_HYDROGEN))
-      ;; 7. Alkali Metal + Chlorine Gas -> Crystalline Salt (NaCl) + Exothermic Fire Flash!
-      (set-reaction! arr MAT_SODIUM MAT_CHLORINE (Float.from-int MAT_SALT) (Float.from-int MAT_FIRE))
-      ;; 8. Sodium + Acid -> Salt + Hydrogen Gas evolution!
-      (set-reaction! arr MAT_SODIUM MAT_ACID (Float.from-int MAT_SALT) (Float.from-int MAT_HYDROGEN))
-      ;; 9. Hydrogen + Chlorine -> Explosive HCl Acid Vapor + Fire!
-      (set-reaction! arr MAT_HYDROGEN MAT_CHLORINE (Float.from-int MAT_ACID_VAPOR) (Float.from-int MAT_FIRE))
-      ;; 10. Hydrogen + Fire -> Pure Steam (H2O synthesis)!
-      (set-reaction! arr MAT_HYDROGEN MAT_FIRE (Float.from-int MAT_STEAM) (Float.from-int MAT_FIRE))
-      ;; 11. Halite De-Icing & Desiccation: Salt melts Ice into Water and shrivels Slime/Spore Pods!
-      (set-reaction! arr MAT_SALT MAT_ICE (Float.from-int MAT_WATER) (Float.from-int MAT_WATER))
-      (set-reaction! arr MAT_SALT MAT_SLIME_BLOCK (Float.from-int MAT_SALT) (Float.from-int MAT_WATER))
-      (set-reaction! arr MAT_SALT MAT_SPORE_POD (Float.from-int MAT_SALT) (Float.from-int MAT_SMOKE))
-      ;; 12. Electrolysis / Acid-Brine Chlor-Alkali: Acid + Salt -> Chlorine Gas!
-      (set-reaction! arr MAT_SALT MAT_ACID (Float.from-int MAT_CHLORINE) (Float.from-int MAT_ACID))
-      ;; 13. Mercury Thermal Vaporization: Lava boils Mercury into Toxic Vapor!
-      (set-reaction! arr MAT_MERCURY MAT_LAVA (Float.from-int MAT_TOXIC_GAS) (Float.from-int MAT_LAVA))
-      ;; 14. Caustic Lye (NaOH): Saponifies Oils/Blood/Slime into Fight-Club Soap, liquefies Wood/Soil/Spores, and neutralizes Acid into Salt + Water!
-      (set-reaction! arr MAT_LYE MAT_OIL (Float.from-int MAT_SOAP) (Float.from-int MAT_SOAP))
-      (set-reaction! arr MAT_LYE MAT_DIESEL (Float.from-int MAT_SOAP) (Float.from-int MAT_SOAP))
-      (set-reaction! arr MAT_LYE MAT_BLOOD (Float.from-int MAT_SOAP) (Float.from-int MAT_WATER))
-      (set-reaction! arr MAT_LYE MAT_SLIME_BLOCK (Float.from-int MAT_SOAP) (Float.from-int MAT_SOAP))
-      (set-reaction! arr MAT_LYE MAT_SPORE_POD (Float.from-int MAT_SOAP) (Float.from-int MAT_STEAM))
-      (set-reaction! arr MAT_LYE MAT_WOOD (Float.from-int MAT_STEAM) (Float.from-int MAT_METHANE))
-      (set-reaction! arr MAT_LYE MAT_SOIL (Float.from-int MAT_STEAM) (Float.from-int MAT_STEAM))
-      (set-reaction! arr MAT_LYE MAT_ACID (Float.from-int MAT_SALT) (Float.from-int MAT_WATER))
-      (set-reaction! arr MAT_LYE MAT_ACID_VAPOR (Float.from-int MAT_SALT) (Float.from-int MAT_STEAM))
-      (set-reaction! arr MAT_LYE MAT_CHLORINE (Float.from-int MAT_SALT) (Float.from-int MAT_WATER))
-      ;; 15. Fight-Club Nitration: Washing Soap (glycerin) with Acid or Acid Vapor synthesizes heavy explosive Nitroglycerin!
-      (set-reaction! arr MAT_SOAP MAT_ACID (Float.from-int MAT_NITROGLYCERIN) (Float.from-int MAT_WATER))
-      (set-reaction! arr MAT_SOAP MAT_ACID_VAPOR (Float.from-int MAT_NITROGLYCERIN) (Float.from-int MAT_STEAM))
-      ;; 16. Brimstone Sulfur Alchemy: Burns into Acid Vapor (which condenses with Water/Steam into fresh Acid!) & combines with Coal into Gunpowder!
-      (set-reaction! arr MAT_SULFUR MAT_FIRE (Float.from-int MAT_ACID_VAPOR) (Float.from-int MAT_FIRE))
-      (set-reaction! arr MAT_SULFUR MAT_LAVA (Float.from-int MAT_ACID_VAPOR) (Float.from-int MAT_LAVA))
-      (set-reaction! arr MAT_ACID_VAPOR MAT_WATER (Float.from-int MAT_AIR) (Float.from-int MAT_ACID))
-      (set-reaction! arr MAT_ACID_VAPOR MAT_STEAM (Float.from-int MAT_AIR) (Float.from-int MAT_ACID))
-      (set-reaction! arr MAT_SULFUR MAT_COAL (Float.from-int MAT_GUNPOWDER) (Float.from-int MAT_GUNPOWDER))
-      ;; 17. Miner's Calcium Carbide (CaC2 + 2 H2O -> C2H2 + Ca(OH)2): Fizzes with Water/Ice/Steam into Acetylene Gas + Lye!
-      (set-reaction! arr MAT_CARBIDE MAT_WATER (Float.from-int MAT_ACETYLENE) (Float.from-int MAT_LYE))
-      (set-reaction! arr MAT_CARBIDE MAT_ICE (Float.from-int MAT_ACETYLENE) (Float.from-int MAT_WATER))
-      (set-reaction! arr MAT_CARBIDE MAT_STEAM (Float.from-int MAT_ACETYLENE) (Float.from-int MAT_LYE))
-      ;; 18. White Phosphorus + Chlorine -> Spontaneous PCl3 Fire + Acid Vapor!
-      (set-reaction! arr MAT_PHOSPHORUS MAT_CHLORINE (Float.from-int MAT_FIRE) (Float.from-int MAT_ACID_VAPOR))
-      ;; 19. Liquid Nitrogen (Cryo-Fluid): Flash-freezes Water -> Ice, Lava -> Obsidian, Acid -> Cyan Crystal, Blood -> Amethyst!
-      (set-reaction! arr MAT_CRYO_FLUID MAT_WATER (Float.from-int MAT_STEAM) (Float.from-int MAT_ICE))
-      (set-reaction! arr MAT_CRYO_FLUID MAT_LAVA (Float.from-int MAT_STEAM) (Float.from-int MAT_OBSIDIAN))
-      (set-reaction! arr MAT_CRYO_FLUID MAT_ACID (Float.from-int MAT_TOXIC_GAS) (Float.from-int MAT_CRYSTAL))
-      (set-reaction! arr MAT_CRYO_FLUID MAT_BLOOD (Float.from-int MAT_STEAM) (Float.from-int MAT_AMETHYST))
-      ;; 20. Subterranean Flora & Fungal Alchemy:
-      ;;   - Ambrosia blooms Moss & Vine into bioluminescent Glow-Bulb fruit!
-      ;;   - Acid-pressing Glow-Bulb extracts Golden Ambrosia; Toxic Sludge mutates Fungus into Spore Pods!
-      ;;   - Blood-fed Thorn-Briar fruits into Glow-Bulbs; Oil-soaked Briar forms Volatile Gel pitch!
-      (set-reaction! arr MAT_MOSS MAT_AMBROSIA (Float.from-int MAT_GLOW_BULB) (Float.from-int MAT_WATER))
-      (set-reaction! arr MAT_VINE MAT_AMBROSIA (Float.from-int MAT_VINE) (Float.from-int MAT_GLOW_BULB))
-      (set-reaction! arr MAT_GLOW_BULB MAT_ACID (Float.from-int MAT_AMBROSIA) (Float.from-int MAT_STEAM))
-      (set-reaction! arr MAT_FUNGUS MAT_TOXIC_SLUDGE (Float.from-int MAT_SPORE_POD) (Float.from-int MAT_SPORE_CLOUD))
-      (set-reaction! arr MAT_BRIAR MAT_BLOOD (Float.from-int MAT_GLOW_BULB) (Float.from-int MAT_BRIAR))
-      (set-reaction! arr MAT_BRIAR MAT_OIL (Float.from-int MAT_VOLATILE_GEL) (Float.from-int MAT_SMOKE))
-      (set-reaction! arr MAT_SALT MAT_MOSS (Float.from-int MAT_SALT) (Float.from-int MAT_SMOKE))
-      (set-reaction! arr MAT_SALT MAT_FUNGUS (Float.from-int MAT_SALT) (Float.from-int MAT_WATER))
-      (set-reaction! arr MAT_LYE MAT_MOSS (Float.from-int MAT_SOAP) (Float.from-int MAT_STEAM))
-      (set-reaction! arr MAT_LYE MAT_VINE (Float.from-int MAT_STEAM) (Float.from-int MAT_METHANE))
-      (set-reaction! arr MAT_LYE MAT_FUNGUS (Float.from-int MAT_SOAP) (Float.from-int MAT_STEAM))
-      (set-reaction! arr MAT_LYE MAT_LEAF (Float.from-int MAT_STEAM) (Float.from-int MAT_METHANE))
-      (set-reaction! arr MAT_LYE MAT_BRIAR (Float.from-int MAT_STEAM) (Float.from-int MAT_METHANE))
-      (set-reaction! arr MAT_CRYO_FLUID MAT_LEAF (Float.from-int MAT_STEAM) (Float.from-int MAT_ICE))
-      ()
-    ))
+      ;; Cryogenic Flash-Freezing (Cryo-Fluid 24)
+      (set-reaction-ex! arr MAT_CRYO     MAT_WATER    MAT_STEAM     MAT_ICE       60 12)
+      (set-reaction-ex! arr MAT_CRYO     MAT_LAVA     MAT_STEAM     MAT_OBSIDIAN  62 16)
+      (set-reaction-ex! arr MAT_CRYO     MAT_ACID     MAT_MIASMA    MAT_CRYSTAL   54 14)
+      (set-reaction-ex! arr MAT_CRYO     MAT_BLOOD    MAT_STEAM     MAT_CRYSTAL   50 14)
+      (set-reaction-ex! arr MAT_CRYO     MAT_SLIME    MAT_STEAM     MAT_ICE       48 16)
+      (set-reaction-ex! arr MAT_CRYO     MAT_FOLIAGE  MAT_STEAM     MAT_ICE       48 16)
 
+      ;; Subterranean Bio-Alchemy & Metallurgy
+      (set-reaction-ex! arr MAT_BLOOD    MAT_ACID     MAT_SLIME     MAT_MIASMA    46 40)
+      (set-reaction-ex! arr MAT_FOLIAGE  MAT_AMBROSIA MAT_SPORE_POD MAT_WATER     44 34)
+      (set-reaction-ex! arr MAT_SPORE_POD MAT_ACID    MAT_AMBROSIA  MAT_STEAM     48 36)
+      (set-reaction-ex! arr MAT_MERCURY  MAT_LAVA     MAT_MIASMA    MAT_LAVA      42 44)
+      (set-reaction-ex! arr MAT_MIASMA   MAT_WATER    MAT_AIR       MAT_ACID      36 32)))
 
   (defn valid-id [mat-id]
     (let [m (Float.round mat-id)]
-      (if (< m 0) 0 (if (> m 1023) 1023 m))))
+      (if (< m 0) 0 (if (> m 31) 31 m))))
+
+  ;; Phase classification: 0 = Solid (or Air), 1 = Liquid (18..25), 2 = Gas (26..30)
+  (defn phase-of [mat-id]
+    (let [m (Float.round (Float.abs mat-id))]
+      (if (and (>= m 18) (<= m 25))
+        1
+        (if (and (>= m 26) (<= m 30))
+          2
+          0))))
+
+  (defn solid? [mat-id]
+    (let [m (Float.round (Float.abs mat-id))]
+      (or (and (>= m 1) (<= m 17)) (= m 31))))
+
+  (defn liquid? [mat-id]
+    (let [m (Float.round (Float.abs mat-id))]
+      (and (>= m 18) (<= m 25))))
+
+  (defn gas? [mat-id]
+    (let [m (Float.round (Float.abs mat-id))]
+      (and (>= m 26) (<= m 30))))
+
+  (defn fluid? [mat-id]
+    (let [m (Float.round (Float.abs mat-id))]
+      (and (>= m 18) (<= m 30))))
 
   (defn tags-of [mat-id]
     @(Material.tags (Array.unsafe-nth &registry (Materials.valid-id mat-id))))
@@ -464,12 +391,12 @@
 
   (defn flora? [mat-id]
     (let [m (Materials.valid-id mat-id)]
-      (and (>= m MAT_MOSS) (<= m MAT_BRIAR))))
+      (or (= m MAT_SPORE_POD) (= m MAT_FOLIAGE))))
 
   (defn spicy-hazard? [mat-id]
     (Materials.has-tag? mat-id (bit-or (bit-or IGNITER ACIDIC) (bit-or TOXIC RADIOACTIVE))))
 
-  ;; Reactive cave elements that can imprint a Grey Slime (skips dull filler Stone 1, Soil 2, Sand 6, Obsidian 16, Seal 18, Moss 26, Leaf 30, Bedrock 255, Smoke 516)
+  ;; Reactive cave elements that can imprint a Grey Slime (skips dull filler Stone, Soil, Sand, Obsidian, Seal, Foliage, Bedrock, Smoke)
   (defn imprintable? [mat-id]
     (let [m (Materials.valid-id mat-id)
           defined? (> @(Material.id (Array.unsafe-nth &registry m)) 0.5f)]
@@ -479,24 +406,28 @@
                      (and (/= m MAT_SAND)
                           (and (/= m MAT_OBSIDIAN)
                                (and (/= m MAT_SEAL)
-                                    (and (/= m MAT_MOSS)
-                                         (and (/= m MAT_LEAF)
-                                              (and (/= m MAT_BEDROCK)
-                                                   (/= m MAT_SMOKE))))))))))))
+                                    (and (/= m MAT_FOLIAGE)
+                                         (and (/= m MAT_BEDROCK)
+                                              (/= m MAT_SMOKE)))))))))))
 
+  ;; Unified `0..31` particle ptype encoding (100+m liquid jet, 200+m gas puff, 400+m solid clod)
   (defn jet-ptype [mat-id]
-    (if (< mat-id 256.0f)
-      (+ 400.0f mat-id)
-      (if (< mat-id 512.0f)
-        (+ 100.0f (- mat-id 256.0f))
-        (+ 200.0f (- mat-id 512.0f)))))
+    (let [m (Float.from-int (Materials.valid-id mat-id))
+          ph (Materials.phase-of mat-id)]
+      (if (= ph 1)
+        (+ 100.0f m)
+        (if (= ph 2)
+          (+ 200.0f m)
+          (+ 400.0f m)))))
 
   (defn succ-ptype [mat-id]
-    (if (< mat-id 256.0f)
-      (+ 500.0f mat-id)
-      (if (< mat-id 512.0f)
-        (+ 300.0f (- mat-id 256.0f))
-        (+ 350.0f (- mat-id 512.0f)))))
+    (let [m (Float.from-int (Materials.valid-id mat-id))
+          ph (Materials.phase-of mat-id)]
+      (if (= ph 1)
+        (+ 300.0f m)
+        (if (= ph 2)
+          (+ 350.0f m)
+          (+ 500.0f m)))))
 
   (defn boulder-restitution [mat-id]
     (if (Materials.bouncy? mat-id) 0.92 0.46))
@@ -514,7 +445,6 @@
           em (if (and lum? (> a 1.0)) a 1.05)]
       (Vector3.init (* r em) (* g em) (* b em))))
 
-  ;; Registry-driven jelly tint (values > 1.05 trigger bioluminescent core & vacuole glow in shaders_render)
   (defn slime-color [mat-id state-id]
     (if (= state-id 3)
       (Vector3.init 2.80 1.15 0.24)
@@ -527,10 +457,9 @@
                 b (Double.from-float @(Material.b mat))
                 lum? (/= 0 (bit-and @(Material.tags mat) LUMINESCENT))
                 a (Double.from-float @(Material.a mat))
-                em (if (= m 5) 1.35 (if lum? (if (> a 1.35) a 1.65) 1.08))]
+                em (if (= m MAT_GOLD) 1.35 (if lum? (if (> a 1.35) a 1.65) 1.08))]
             (Vector3.init (* r em) (* g em) (* b em)))))))
 
-  ;; Registry-driven 3D Global Illumination light color * strength injected into field-sim-wgsl (0 if non-glowing)
   (defn gi-emission [mat-id state-id fill]
     (let [boost (Double.from-float (+ 0.68f (* 0.74f fill)))]
       (if (= state-id 3)
@@ -538,7 +467,7 @@
         (let [m (Materials.valid-id mat-id)
               mat (Array.unsafe-nth &registry m)
               lum? (/= 0 (bit-and @(Material.tags mat) LUMINESCENT))]
-          (if (= m 5)
+          (if (= m MAT_GOLD)
             (Vector3.init (* 1.85 boost) (* 1.40 boost) (* 0.30 boost))
             (if (not lum?)
               (Vector3.init 0.0 0.0 0.0)
@@ -549,35 +478,41 @@
                     b (Double.from-float @(Material.b mat))]
                 (Vector3.init (* r em) (* g em) (* b em)))))))))
 
+  ;; Packs 32 x 16-word Material structs (512 floats) + 32 x 32 reaction matrix (1024 floats)
+  ;; Total: 1,536 floats = 6,144 bytes (`96 * 64B`, 1,370x smaller than the old 8.42 MB array!)
   (defn pack-registry []
-    (let [arr (Array.replicate 2105344 &(Float.from-int MAT_AIR))]
+    (let [arr (Array.replicate 1536 &0.0f)]
       (do
-        (for [i 0 1024]
+        (for [i 0 32]
           (let [mat (Array.unsafe-nth &registry i)
-                offset (* i 8)]
+                off (* i 16)]
             (do
-              (Array.aset! &arr (+ offset 0) @(Material.id mat))
-              (Array.aset! &arr (+ offset 1) @(Material.r mat))
-              (Array.aset! &arr (+ offset 2) @(Material.g mat))
-              (Array.aset! &arr (+ offset 3) @(Material.b mat))
-              (Array.aset! &arr (+ offset 4) @(Material.a mat))
-              (Array.aset! &arr (+ offset 5) @(Material.density mat))
-              (Array.aset! &arr (+ offset 6) @(Material.toughness mat))
-              (Array.aset! &arr (+ offset 7) (int-to-float-bits @(Material.tags mat)))
-            )))
-        (build-reactions &arr)
+              (Array.aset! &arr (+ off 0)  @(Material.id mat))
+              (Array.aset! &arr (+ off 1)  @(Material.r mat))
+              (Array.aset! &arr (+ off 2)  @(Material.g mat))
+              (Array.aset! &arr (+ off 3)  @(Material.b mat))
+              (Array.aset! &arr (+ off 4)  @(Material.a mat))
+              (Array.aset! &arr (+ off 5)  @(Material.density mat))
+              (Array.aset! &arr (+ off 6)  @(Material.toughness mat))
+              (Array.aset! &arr (+ off 7)  (int-to-float-bits @(Material.tags mat)))
+              (Array.aset! &arr (+ off 8)  @(Material.viscosity mat))
+              (Array.aset! &arr (+ off 9)  @(Material.conductivity mat))
+              (Array.aset! &arr (+ off 10) @(Material.melt-temp mat))
+              (Array.aset! &arr (+ off 11) @(Material.boil-temp mat))
+              (Array.aset! &arr (+ off 12) @(Material.ignition-temp mat))
+              (Array.aset! &arr (+ off 13) @(Material.transitions mat))
+              (Array.aset! &arr (+ off 14) @(Material.roughness mat))
+              (Array.aset! &arr (+ off 15) @(Material.ior-decay mat)))))
+        (build-reactions! &arr)
         arr)))
 
-  ;; Calibrated specific gravity for dynamic RigidBodies:
-  ;; Wood (1.15) & Ice (1.75) float on Water (2.0); Crystal (4.0) & Amethyst (4.5) float on Lava (5.0);
-  ;; Coal (8.0) & Stone (10.0) float on Mercury (13.5); Obsidian (14.0), Gold (15.0) & Rad-Ore (16.0) sink in Mercury!
   (defn body-density [mat-id]
     (let [m (Materials.valid-id mat-id)]
-      (if (= m 3)
+      (if (= m MAT_WOOD)
         1.15
-        (if (= m 8)
+        (if (= m MAT_ICE)
           1.75
-          (if (and (>= m 1) (< m 768))
+          (if (and (>= m 1) (< m 31))
             (let [d (Double.from-float @(Material.density (Array.unsafe-nth &registry m)))]
               (if (< d 0.35) 0.35 (if (> d 20.0) 20.0 d)))
             5.0)))))

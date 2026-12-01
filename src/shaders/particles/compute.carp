@@ -417,7 +417,7 @@ fn emit_gpu_fx_burst(origin: vec3<f32>, nrm: vec3<f32>, n_sparks: u32, n_shards:
             np.life = 0.55 + hash(sd + 17u) * 0.45;
             np.max_life_type = bitcast<f32>(pack2x16float(vec2<f32>(np.life, 0.0)));
         } else {
-            let ptype_s = f32(600u + clamp(shard_mat, 1u, 255u));
+            let ptype_s = f32(600u + clamp(shard_mat, 1u, 31u));
             np.vel = nrm * 6.8 + jit * 5.4 + vec3<f32>(0.0, 3.4, 0.0);
             np.life = 1.65 + hash(sd + 43u) * 0.95;
             np.max_life_type = bitcast<f32>(pack2x16float(vec2<f32>(np.life, ptype_s)));
@@ -449,7 +449,7 @@ fn push_proj_hit(slot: u32, evt: u32, wall_hit: u32, gen: u32, pos: vec3<f32>, v
 
 fn sample_near_wall_mat(pos: vec3<f32>) -> u32 {
     let v0 = get_voxel(pos);
-    if (abs(v0.r) > 0.5 && abs(v0.r) < 250.0) {
+    if (abs(v0.r) > 0.5 && abs(v0.r) < 31.5) {
         return clamp(u32(round(abs(v0.r))), 1u, 31u);
     }
     let offs = array<vec3<f32>, 6>(
@@ -459,7 +459,7 @@ fn sample_near_wall_mat(pos: vec3<f32>) -> u32 {
     );
     for (var k = 0u; k < 6u; k = k + 1u) {
         let vk = get_voxel(pos + offs[k]);
-        if (abs(vk.r) > 0.5 && abs(vk.r) < 250.0) {
+        if (abs(vk.r) > 0.5 && abs(vk.r) < 31.5) {
             return clamp(u32(round(abs(vk.r))), 1u, 31u);
         }
     }
@@ -570,10 +570,11 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 }
             }
         } else {
-            // Aerodynamic slipstream + gravity + modifiers
+            // Aerodynamic slipstream + Maelstrom Rankine hurricane bend + gravity + modifiers
             let wind_p = sample_wind_vel(p.pos, cam_pos);
             if (dot(wind_p.xyz, wind_p.xyz) > 0.01) {
-                p.vel = mix(p.vel, wind_p.xyz * 15.5, clamp(0.42 * dt, 0.0, 0.15));
+                let w_rate = select(0.42, 2.85, abs(wind_p.w) > 0.55);
+                p.vel = mix(p.vel, wind_p.xyz * 15.5, clamp(w_rate * dt, 0.0, 0.28));
             }
             p.vel.y -= grav * dt;
 
@@ -699,26 +700,28 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                     let spd_c = max(length(p.vel), 0.01);
                     let dir_c = p.vel / spd_c;
 
-                    // 1. Cleaving Chakram (`FLAG_CLEAVE`) through creature
+                    // 1. Cleaving Chakram / Rail-Lance (`FLAG_CLEAVE`) through creature
                     if (((flags & FLAG_CLEAVE) != 0u) && ent_hit && !wall_hit) {
                         push_proj_hit(i, 2u, 0u, gen, nx_p, p.vel, hit_target, dist_m);
-                        emit_gpu_fx_burst(nx_p, -dir_c, 8u, 2u, max(mat_id, 14u), i * 53u + frame_u);
-                        p.pos = nx_p + dir_c * (rad * 1.5 + 0.92);
-                        // Smart-bank Chakram toward nearest other enemy within 14.5m!
-                        var best_d: f32 = 14.5;
-                        var bank_d = dir_c;
-                        for (var bi = 0u; bi < ent_cnt; bi = bi + 1u) {
-                            if (bi == hit_target) { continue; }
-                            let be = s_entities[bi];
-                            if (be.pos_type.w < 3.5) { continue; }
-                            let bv = be.pos_type.xyz - p.pos;
-                            let bd = length(bv);
-                            if (bd > 0.4 && bd < best_d) {
-                                best_d = bd;
-                                bank_d = bv / bd;
+                        emit_gpu_fx_burst(nx_p, -dir_c, 8u, 2u, select(8u, mat_id, mat_id >= 1u && mat_id <= 31u), i * 53u + frame_u);
+                        p.pos = nx_p + dir_c * (rad * 1.5 + 0.96);
+                        if (mesh_id == 7u) {
+                            // Smart-bank Chakram toward nearest other enemy within 14.5m!
+                            var best_d: f32 = 14.5;
+                            var bank_d = dir_c;
+                            for (var bi = 0u; bi < ent_cnt; bi = bi + 1u) {
+                                if (bi == hit_target) { continue; }
+                                let be = s_entities[bi];
+                                if (be.pos_type.w < 3.5) { continue; }
+                                let bv = be.pos_type.xyz - p.pos;
+                                let bd = length(bv);
+                                if (bd > 0.4 && bd < best_d) {
+                                    best_d = bd;
+                                    bank_d = bv / bd;
+                                }
                             }
+                            p.vel = normalize(mix(dir_c, bank_d, 0.85)) * spd_c;
                         }
-                        p.vel = normalize(mix(dir_c, bank_d, 0.85)) * spd_c;
                         break;
                     }
 
@@ -726,7 +729,7 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                     if (pierce > 0) {
                         pierce -= 1;
                         push_proj_hit(i, 2u, select(0u, 1u, wall_hit && !ent_hit), gen, nx_p, p.vel, hit_target, dist_m);
-                        emit_gpu_fx_burst(nx_p, -dir_c, 5u, 2u, select(max(mat_id, 14u), sample_near_wall_mat(nx_p), wall_hit), i * 67u + frame_u);
+                        emit_gpu_fx_burst(nx_p, -dir_c, 5u, 2u, select(select(8u, mat_id, mat_id >= 1u && mat_id <= 31u), sample_near_wall_mat(nx_p), wall_hit), i * 67u + frame_u);
                         p.pos = nx_p + dir_c * (rad * 1.4 + 0.62);
                         break;
                     }
@@ -738,7 +741,7 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                         if (vn < 0.0) {
                             p.vel = (p.vel - 2.0 * vn * wn) * restit;
                         }
-                        if ((flags & FLAG_CLEAVE) != 0u) {
+                        if (mesh_id == 7u) {
                             p.vel.y *= 0.24;
                             let nspd = clamp(spd_c * 1.01, 32.0, 145.0);
                             p.vel = normalize(p.vel + vec3<f32>(0.0001, 0.0, 0.0)) * nspd;
@@ -765,7 +768,7 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
                     // 5. Final Impact!
                     let out_n = select(-dir_c, get_sdf_normal(nx_p), wall_hit);
-                    let sh_mat = select(select(14u, mat_id, mat_id >= 1u && mat_id < 256u), sample_near_wall_mat(nx_p), wall_hit);
+                    let sh_mat = select(select(8u, mat_id, mat_id >= 1u && mat_id <= 31u), sample_near_wall_mat(nx_p), wall_hit);
                     push_proj_hit(i, 1u, select(0u, 1u, wall_hit && !ent_hit), gen, nx_p, p.vel, hit_target, dist_m);
                     emit_gpu_fx_burst(nx_p, out_n, 8u, 4u, sh_mat, i * 101u + frame_u);
                     p.life = 0.0;
@@ -854,6 +857,7 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let max_life = max(unpacked.x, 0.01);
     let ptype = u32(unpacked.y + 0.5);
     let is_shrapnel_3d = ptype >= 600u;
+    let is_boulder_3d = ptype >= 1200u;
 
     var grav_fx = -9.8;
     var drag = 0.98;
@@ -963,19 +967,20 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         let n = select(get_normal(next_pos), get_sdf_normal(next_pos), is_shrapnel_3d);
         if (is_shrapnel_3d) {
             let vn = dot(p.vel, n);
+            let seat_off = select(0.06, 0.22, is_boulder_3d);
             if (wind_spd2 > 0.18 || abs(wind.w) > 0.55) {
                 p.vel = air_vel * 0.65 + n * (3.2 + sqrt(wind_spd2) * 2.2);
-                p.pos = p.pos + n * 0.12;
+                p.pos = p.pos + n * (seat_off + 0.08);
             } else if (vn < 0.0) {
                 let v_n = vn * n;
                 let v_t = p.vel - v_n;
                 let reb = (-v_n * bounciness) + (v_t * 0.68);
                 if (length(reb) < 1.35 && n.y > 0.52) {
                     p.vel = vec3<f32>(0.0);
-                    p.pos = next_pos + n * 0.06;
+                    p.pos = next_pos + n * seat_off;
                 } else {
                     p.vel = reb;
-                    p.pos = p.pos + p.vel * dt + n * 0.06;
+                    p.pos = p.pos + p.vel * dt + n * seat_off;
                 }
             } else {
                 p.pos = next_pos;
@@ -1008,16 +1013,20 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     if (p.life <= 0.0 || p.pos.y < -240.0) {
         p.life = 0.0;
     } else if (is_shrapnel_3d) {
-        let sh_mat = clamp(ptype - 600u, 1u, 525u);
-        let is_crys = (sh_mat == 8u || sh_mat == 9u || sh_mat == 14u || sh_mat == 15u || sh_mat == 17u);
-        let sh_mesh = select(2u + (i % 3u), 5u, is_crys);
+        let raw_smat = select(ptype - 600u, ptype - 1200u, is_boulder_3d);
+        let sh_mat = clamp(raw_smat, 1u, 31u);
+        let is_crys = (sh_mat == 6u || sh_mat == 7u || sh_mat == 8u || sh_mat == 9u);
+        let sh_mesh = select(select(2u + (i % 3u), 5u, is_crys), 10u, sh_mat == 10u);
         let spd_s = length(p.vel);
-        let spin_ang = select(f32(i) * 1.13, f32(i) * 1.13 + p.life * (7.5 + f32(i & 7u) * 1.2), spd_s > 0.20);
+        let spin_rate = select(7.5 + f32(i & 7u) * 1.2, 4.2 + f32(i & 3u) * 0.85, is_boulder_3d);
+        let spin_ang = select(f32(i) * 1.13, f32(i) * 1.13 + p.life * spin_rate, spd_s > 0.20);
         let ax_sh = normalize(vec3<f32>(sin(f32(i) * 0.73), 0.65, cos(f32(i) * 1.37)));
         let q_sh = quat_axis_angle(ax_sh, spin_ang);
-        let fade_s = clamp(p.life / min(max_life * 0.35, 0.40), 0.0, 1.0);
-        let base_sz = (0.075 + hash(i * 19u) * 0.085) * fade_s;
-        let glow_sh = select(0.0, 1.15, sh_mat == 14u || sh_mat == 15u || sh_mat == 17u || sh_mat == 25u || sh_mat == 258u || sh_mat == 259u);
+        let fade_s = clamp(p.life / min(max_life * 0.35, 0.45), 0.0, 1.0);
+        let chip_sz = 0.075 + hash(i * 19u) * 0.085;
+        let bldr_sz = 0.28 + hash(i * 19u) * 0.24;
+        let base_sz = select(chip_sz, bldr_sz, is_boulder_3d) * fade_s;
+        let glow_sh = select(0.0, 1.15, sh_mat == 8u || sh_mat == 14u || sh_mat == 20u || sh_mat == 21u);
         push_raster_instance(
             p.pos, sh_mesh, sh_mat, q_sh,
             vec3<f32>(base_sz), glow_sh,

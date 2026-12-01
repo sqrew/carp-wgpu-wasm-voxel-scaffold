@@ -68,7 +68,7 @@ fn main(@builtin(local_invocation_id) local_id: vec3<u32>) {
                 break;
             }
             var step_size = max(d, 0.04);
-            if (sdf_val.x < 0.0 || sdf_val.x == 5.0 || d < 0.25) {
+            if (sdf_val.x < 0.0 || sdf_val.x == f32(MAT_GOLD) || d < 0.25) {
                 step_size = clamp(step_size, 0.005, 0.35);
             }
             t = t + step_size;
@@ -190,7 +190,7 @@ fn main(@builtin(local_invocation_id) local_id: vec3<u32>) {
 
     // -------------------------------------------------------------------------
     // 4. Match Snuff Mask + [4] Gauntlet & Boot Terrain/Stress/Splash Probe -> hit_buffer[3]
-    //    .x = snuff_mask, .y = hit_sol_mat (1..255), .z = hit_stress (0..1), .w = splash_mat (257..264)
+    //    .x = snuff_mask, .y = hit_sol_mat (1..17), .z = hit_stress (0..1), .w = splash_mat (18..25)
     // -------------------------------------------------------------------------
     var snuff_mask: u32 = 0u;
     if (u.match_info.x > 0.5) {
@@ -199,13 +199,13 @@ fn main(@builtin(local_invocation_id) local_id: vec3<u32>) {
             if (m.w > 0.01) {
                 let l0 = get_liquid_world(m.xyz);
                 let l1 = get_liquid_world(m.xyz - vec3<f32>(0.0, 0.35, 0.0));
-                let r0 = u32(clamp(round(abs(l0.x)), 0.0, 255.0));
-                let r1 = u32(clamp(round(abs(l1.x)), 0.0, 255.0));
+                let r0 = u32(clamp(round(abs(l0.x)), 0.0, 31.0));
+                let r1 = u32(clamp(round(abs(l1.x)), 0.0, 31.0));
                 var wet = false;
-                if (r0 > 0u && l0.y > 0.08 && (materials[256u + r0].tags & 8388608u) != 0u) {
+                if (is_liquid_id(r0) && l0.y > 0.08 && (materials[r0].tags & 8388608u) != 0u) {
                     wet = true;
                 }
-                if (r1 > 0u && l1.y > 0.08 && (materials[256u + r1].tags & 8388608u) != 0u) {
+                if (is_liquid_id(r1) && l1.y > 0.08 && (materials[r1].tags & 8388608u) != 0u) {
                     wet = true;
                 }
                 let mv_snuff = sample_entity_vel(m.xyz, box_min, box_max);
@@ -232,7 +232,7 @@ fn main(@builtin(local_invocation_id) local_id: vec3<u32>) {
             }
             let sol = get_solid_world(sp);
             let s_raw = round(abs(sol.x));
-            if (hit_sol_mat < 0.5 && s_raw >= 0.5 && s_raw < 254.5 && s_raw != 18.0) {
+            if (hit_sol_mat < 0.5 && s_raw >= 1.0 && s_raw <= 17.0 && s_raw != f32(MAT_SEAL)) {
                 hit_sol_mat = s_raw;
             }
             let st_val = get_light_world(sp).a;
@@ -243,7 +243,7 @@ fn main(@builtin(local_invocation_id) local_id: vec3<u32>) {
         if (hit_sol_mat < 0.5) {
             let sol_below = get_solid_world(p + vec3<f32>(0.0, -1.2, 0.0));
             let sb_raw = round(abs(sol_below.x));
-            if (sb_raw >= 0.5 && sb_raw < 254.5 && sb_raw != 18.0) {
+            if (sb_raw >= 1.0 && sb_raw <= 17.0 && sb_raw != f32(MAT_SEAL)) {
                 hit_sol_mat = sb_raw;
             }
         }
@@ -257,8 +257,8 @@ fn main(@builtin(local_invocation_id) local_id: vec3<u32>) {
         let bp = ro + rd * bst;
         let bl = get_liquid_world(bp);
         let bl_raw = round(abs(bl.x));
-        if (bl_raw > 0.5 && bl.y > 0.10) {
-            splash_mat = 256.0 + bl_raw;
+        if (is_liquid_id(u32(bl_raw)) && bl.y > 0.10) {
+            splash_mat = bl_raw;
             break;
         }
         bst = bst + 0.44;
@@ -311,20 +311,20 @@ fn main(@builtin(local_invocation_id) local_id: vec3<u32>) {
                 continue;
             }
             let cl = get_liquid_world(cp);
-            let cl_id = u32(clamp(round(abs(cl.x)), 0.0, 255.0));
-            if (cl_id > 0u && cl.y > 0.08) {
-                let lmat = 256.0 + f32(cl_id);
-                if (touch_liq < 0.5 || cl_id != 1u) { touch_liq = lmat; }
-                let ltags = materials[256u + cl_id].tags;
+            let cl_id = u32(clamp(round(abs(cl.x)), 0.0, 31.0));
+            if (is_liquid_id(cl_id) && cl.y > 0.08) {
+                let lmat = f32(cl_id);
+                if (touch_liq < 0.5 || cl_id != MAT_WATER) { touch_liq = lmat; }
+                let ltags = materials[cl_id].tags;
                 if ((ltags & 2u) != 0u) { touch_ign = 1.0; }
                 if ((ltags & 8388608u) != 0u) { touch_ext = 1.0; }
             }
             let cg = get_gas_world(cp);
-            let cg_id = u32(clamp(round(abs(cg.x)), 0.0, 255.0));
-            if (cg_id > 0u && cg.y > 0.08) {
-                let gmat = 512.0 + f32(cg_id);
-                if (touch_gas < 0.5 || cg_id == 3u || cg_id == 6u || cg_id == 8u) { touch_gas = gmat; }
-                let gtags = materials[512u + cg_id].tags;
+            let cg_id = u32(clamp(round(abs(cg.x)), 0.0, 31.0));
+            if (is_gas_id(cg_id) && cg.y > 0.08) {
+                let gmat = f32(cg_id);
+                if (touch_gas < 0.5 || cg_id == MAT_FIRE || cg_id == MAT_FIREDAMP || cg_id == MAT_MIASMA) { touch_gas = gmat; }
+                let gtags = materials[cg_id].tags;
                 if ((gtags & 2u) != 0u) { touch_ign = 1.0; }
             }
         }
@@ -358,28 +358,28 @@ fn main(@builtin(local_invocation_id) local_id: vec3<u32>) {
                 // Liquids are juicy, easy to slurp, and great player bait!
                 let sl = get_liquid_world(sp);
                 let sl_raw = round(abs(sl.x));
-                if (sl_raw >= 0.5 && sl.y > 0.08) {
-                    cand_mat = 256.0 + sl_raw;
-                    appetite = select(16.0, 25.0, sl_raw >= 2.0);
-                    if (sl_raw == 6.0 || sl_raw == 7.0) { appetite = 32.0; }
+                if (is_liquid_id(u32(sl_raw)) && sl.y > 0.08) {
+                    cand_mat = sl_raw;
+                    appetite = select(16.0, 25.0, sl_raw != f32(MAT_WATER));
+                    if (sl_raw == f32(MAT_AMBROSIA)) { appetite = 32.0; }
                 } else {
-                    // Reactive cave solids (skip dull filler Stone 1, Soil 2, Sand 6, Obsidian 16, Bedrock 255)
+                    // Reactive cave solids (skip dull filler Stone 1, Soil 2, Obsidian 9, Sand 11, Seal 16, Bedrock 31)
                     let ss = get_solid_world(sp);
                     let ss_raw = round(abs(ss.x));
-                    if (ss.y <= 0.18 && ss_raw >= 2.5 && ss_raw < 254.5 && ss_raw != 6.0 && ss_raw != 16.0) {
+                    if (ss.y <= 0.18 && ss_raw >= 3.0 && ss_raw <= 15.0 && ss_raw != f32(MAT_OBSIDIAN) && ss_raw != f32(MAT_SAND)) {
                         cand_mat = ss_raw;
                         appetite = 16.0;
-                        if (ss_raw == 10.0 || ss_raw == 13.0 || ss_raw == 14.0 || ss_raw == 15.0 || ss_raw == 17.0) {
+                        if (ss_raw == f32(MAT_SLIME) || ss_raw == f32(MAT_SPORE_POD) || ss_raw == f32(MAT_CRYSTAL)) {
                             appetite = 27.0;
-                        } else if (ss_raw == 4.0 || ss_raw == 5.0 || ss_raw == 7.0 || ss_raw == 12.0) {
+                        } else if (ss_raw == f32(MAT_COAL) || ss_raw == f32(MAT_STEEL) || ss_raw == f32(MAT_GOLD) || ss_raw == f32(MAT_GUNPOWDER)) {
                             appetite = 23.0;
                         }
                     } else {
-                        // Dense energetic gases (Steam 513, Acid Vapor 517, Methane 518, Spore Cloud 520, Hydrogen 521, Butane 522, Chlorine 523, Acetylene 525)
+                        // Energetic gases (Steam 26, Firedamp 29, Miasma 30)
                         let sg = get_gas_world(sp);
                         let sg_raw = round(abs(sg.x));
-                        if (sg.y > 0.16 && (sg_raw == 1.0 || sg_raw == 5.0 || sg_raw == 6.0 || sg_raw == 8.0 || sg_raw == 9.0 || sg_raw == 10.0 || sg_raw == 11.0 || sg_raw == 13.0)) {
-                            cand_mat = 512.0 + sg_raw;
+                        if (sg.y > 0.16 && (sg_raw == f32(MAT_STEAM) || sg_raw == f32(MAT_FIREDAMP) || sg_raw == f32(MAT_MIASMA))) {
+                            cand_mat = sg_raw;
                             appetite = 18.0;
                         }
                     }
@@ -391,18 +391,24 @@ fn main(@builtin(local_invocation_id) local_id: vec3<u32>) {
                         // Grey Slime: curious stem-cell omnivore for any reactive element!
                         diet_ok = true;
                     } else {
-                        // Element-Locked Slime: strictly craves its locked element family (or golden Ambrosia 262!)
+                        // Element-Locked Slime: strictly craves its locked element family (or golden Ambrosia 23!)
                         let exact = abs(cand_mat - my_mat) < 0.5;
-                        let ambrosia = abs(cand_mat - 262.0) < 0.5;
-                        let hydro = (my_mat == 8.0 || my_mat == 257.0 || my_mat == 271.0 || my_mat == 513.0) && (cand_mat == 8.0 || cand_mat == 257.0 || cand_mat == 271.0 || cand_mat == 513.0);
-                        let acid_fam = (my_mat == 23.0 || my_mat == 259.0 || my_mat == 517.0 || my_mat == 523.0) && (cand_mat == 23.0 || cand_mat == 259.0 || cand_mat == 517.0 || cand_mat == 523.0);
-                        let spore_fam = (my_mat == 13.0 || my_mat == 520.0) && (cand_mat == 13.0 || cand_mat == 520.0);
-                        let pyro_fam = (my_mat == 258.0 || my_mat == 515.0 || my_mat == 519.0) && (cand_mat == 258.0 || cand_mat == 515.0 || cand_mat == 519.0);
-                        let boom_fam = (my_mat == 7.0 || my_mat == 12.0 || my_mat == 263.0 || my_mat == 270.0 || my_mat == 518.0 || my_mat == 525.0) && (cand_mat == 7.0 || cand_mat == 12.0 || cand_mat == 263.0 || cand_mat == 270.0 || cand_mat == 518.0 || cand_mat == 525.0);
-                        let alkali_fam = (my_mat == 20.0 || my_mat == 21.0 || my_mat == 22.0 || my_mat == 269.0) && (cand_mat == 20.0 || cand_mat == 21.0 || cand_mat == 22.0 || cand_mat == 269.0);
-                        let oil_fam = (my_mat == 19.0 || my_mat == 260.0 || my_mat == 265.0 || my_mat == 266.0 || my_mat == 267.0 || my_mat == 522.0) && (cand_mat == 19.0 || cand_mat == 260.0 || cand_mat == 265.0 || cand_mat == 266.0 || cand_mat == 267.0 || cand_mat == 522.0);
-                        let sponge_drink = (my_mat == 11.0) && (cand_mat >= 256.5 && cand_mat <= 271.5);
-                        diet_ok = exact || ambrosia || hydro || acid_fam || spore_fam || pyro_fam || boom_fam || alkali_fam || oil_fam || sponge_drink;
+                        let ambrosia = abs(cand_mat - f32(MAT_AMBROSIA)) < 0.5;
+                        let hydro = (my_mat == f32(MAT_ICE) || my_mat == f32(MAT_WATER) || my_mat == f32(MAT_CRYO) || my_mat == f32(MAT_STEAM))
+                                 && (cand_mat == f32(MAT_ICE) || cand_mat == f32(MAT_WATER) || cand_mat == f32(MAT_CRYO) || cand_mat == f32(MAT_STEAM));
+                        let acid_fam = (my_mat == f32(MAT_ACID) || my_mat == f32(MAT_MIASMA))
+                                    && (cand_mat == f32(MAT_ACID) || cand_mat == f32(MAT_MIASMA));
+                        let spore_fam = (my_mat == f32(MAT_SLIME) || my_mat == f32(MAT_SPORE_POD) || my_mat == f32(MAT_FOLIAGE))
+                                     && (cand_mat == f32(MAT_SLIME) || cand_mat == f32(MAT_SPORE_POD) || cand_mat == f32(MAT_FOLIAGE));
+                        let pyro_fam = (my_mat == f32(MAT_LAVA) || my_mat == f32(MAT_FIRE))
+                                    && (cand_mat == f32(MAT_LAVA) || cand_mat == f32(MAT_FIRE));
+                        let boom_fam = (my_mat == f32(MAT_GUNPOWDER) || my_mat == f32(MAT_FIREDAMP))
+                                    && (cand_mat == f32(MAT_GUNPOWDER) || cand_mat == f32(MAT_FIREDAMP));
+                        let oil_fam = (my_mat == f32(MAT_COAL) || my_mat == f32(MAT_OIL))
+                                   && (cand_mat == f32(MAT_COAL) || cand_mat == f32(MAT_OIL));
+                        let metal_fam = (my_mat == f32(MAT_STEEL) || my_mat == f32(MAT_GOLD) || my_mat == f32(MAT_MERCURY))
+                                     && (cand_mat == f32(MAT_STEEL) || cand_mat == f32(MAT_GOLD) || cand_mat == f32(MAT_MERCURY));
+                        diet_ok = exact || ambrosia || hydro || acid_fam || spore_fam || pyro_fam || boom_fam || oil_fam || metal_fam;
                         if (exact) { appetite = appetite + 16.0; }
                     }
 
@@ -443,10 +449,10 @@ fn main(@builtin(local_invocation_id) local_id: vec3<u32>) {
             continue;
         }
         let pl = get_liquid_world(pp);
-        let pl_id = u32(clamp(round(abs(pl.x)), 0.0, 255.0));
-        if (pl_id > 0u && pl.y > 0.08) {
-            let lmat = 256.0 + f32(pl_id);
-            let ltags = materials[256u + pl_id].tags;
+        let pl_id = u32(clamp(round(abs(pl.x)), 0.0, 31.0));
+        if (is_liquid_id(pl_id) && pl.y > 0.08) {
+            let lmat = f32(pl_id);
+            let ltags = materials[pl_id].tags;
             let l_haz = (ltags & (2u | 128u | 32768u)) != 0u;
             if (p_liq < 0.5 || l_haz) { p_liq = lmat; }
             if ((ltags & 2u) != 0u) { p_ign = max(p_ign, 1.0); }
@@ -454,10 +460,10 @@ fn main(@builtin(local_invocation_id) local_id: vec3<u32>) {
             if (pl.z > 0.18) { p_ign = max(p_ign, 2.0); }
         }
         let pg = get_gas_world(pp);
-        let pg_id = u32(clamp(round(abs(pg.x)), 0.0, 255.0));
-        if (pg_id > 0u && pg.y > 0.08) {
-            let gmat = 512.0 + f32(pg_id);
-            let gtags = materials[512u + pg_id].tags;
+        let pg_id = u32(clamp(round(abs(pg.x)), 0.0, 31.0));
+        if (is_gas_id(pg_id) && pg.y > 0.08) {
+            let gmat = f32(pg_id);
+            let gtags = materials[pg_id].tags;
             let g_haz = (gtags & (2u | 128u | 32768u)) != 0u;
             if (p_gas < 0.5 || g_haz) { p_gas = gmat; }
             if ((gtags & 2u) != 0u) { p_ign = max(p_ign, 1.0); }
@@ -470,11 +476,10 @@ fn main(@builtin(local_invocation_id) local_id: vec3<u32>) {
     if (p_liq < 0.5) {
         let f_sol0 = get_solid_world(ro - vec3<f32>(0.0, 1.55, 0.0));
         let f_sol1 = get_solid_world(ro - vec3<f32>(0.0, 1.25, 0.0));
-        let stain_z = select(f_sol1.z, f_sol0.z, f_sol0.z >= 2.5);
-        if (stain_z >= 2.5) {
-            let st_lid = clamp(round(stain_z) - 2.0, 1.0, 15.0);
-            p_liq = 256.0 + st_lid;
-            if (st_lid == 6.0) { p_heal = 1.0; }
+        let stain_z = select(f_sol1.z, f_sol0.z, f_sol0.z >= 17.5);
+        if (stain_z >= 17.5 && stain_z <= 25.5) {
+            p_liq = clamp(round(stain_z), 18.0, 25.0);
+            if (p_liq == f32(MAT_AMBROSIA)) { p_heal = 1.0; }
         }
     }
     hit_buffer[36u] = vec4<f32>(p_liq, p_gas, p_ign, p_heal);
@@ -513,20 +518,20 @@ fn main(@builtin(local_invocation_id) local_id: vec3<u32>) {
                 continue;
             }
             let hl = get_liquid_world(hp);
-            let hl_id = u32(clamp(round(abs(hl.x)), 0.0, 255.0));
-            if (hl_id > 0u && hl.y > 0.08) {
-                let lmat = 256.0 + f32(hl_id);
-                let ltags = materials[256u + hl_id].tags;
+            let hl_id = u32(clamp(round(abs(hl.x)), 0.0, 31.0));
+            if (is_liquid_id(hl_id) && hl.y > 0.08) {
+                let lmat = f32(hl_id);
+                let ltags = materials[hl_id].tags;
                 let l_haz = (ltags & (2u | 128u | 32768u)) != 0u;
                 if (h_liq < 0.5 || l_haz) { h_liq = lmat; }
                 if ((ltags & 2u) != 0u) { h_ign = max(h_ign, 1.0); }
                 if (hl.z > 0.18) { h_ign = max(h_ign, 2.0); }
             }
             let hg = get_gas_world(hp);
-            let hg_id = u32(clamp(round(abs(hg.x)), 0.0, 255.0));
-            if (hg_id > 0u && hg.y > 0.08) {
-                let gmat = 512.0 + f32(hg_id);
-                let gtags = materials[512u + hg_id].tags;
+            let hg_id = u32(clamp(round(abs(hg.x)), 0.0, 31.0));
+            if (is_gas_id(hg_id) && hg.y > 0.08) {
+                let gmat = f32(hg_id);
+                let gtags = materials[hg_id].tags;
                 let g_haz = (gtags & (2u | 128u | 32768u)) != 0u;
                 if (h_gas < 0.5 || g_haz) { h_gas = gmat; }
                 if ((gtags & 2u) != 0u) { h_ign = max(h_ign, 1.0); }
@@ -613,20 +618,20 @@ fn main(@builtin(local_invocation_id) local_id: vec3<u32>) {
                 continue;
             }
             let ml = get_liquid_world(mp);
-            let ml_id = u32(clamp(round(abs(ml.x)), 0.0, 255.0));
-            if (ml_id > 0u && ml.y > 0.08) {
-                let lmat = 256.0 + f32(ml_id);
-                let ltags = materials[256u + ml_id].tags;
+            let ml_id = u32(clamp(round(abs(ml.x)), 0.0, 31.0));
+            if (is_liquid_id(ml_id) && ml.y > 0.08) {
+                let lmat = f32(ml_id);
+                let ltags = materials[ml_id].tags;
                 let l_haz = (ltags & (2u | 128u | 32768u)) != 0u;
                 if (m_liq < 0.5 || l_haz) { m_liq = lmat; }
                 if ((ltags & 2u) != 0u) { m_ign = max(m_ign, 1.0); }
                 if (ml.z > 0.18) { m_ign = max(m_ign, 2.0); }
             }
             let mg = get_gas_world(mp);
-            let mg_id = u32(clamp(round(abs(mg.x)), 0.0, 255.0));
-            if (mg_id > 0u && mg.y > 0.08) {
-                let gmat = 512.0 + f32(mg_id);
-                let gtags = materials[512u + mg_id].tags;
+            let mg_id = u32(clamp(round(abs(mg.x)), 0.0, 31.0));
+            if (is_gas_id(mg_id) && mg.y > 0.08) {
+                let gmat = f32(mg_id);
+                let gtags = materials[mg_id].tags;
                 let g_haz = (gtags & (2u | 128u | 32768u)) != 0u;
                 if (m_gas < 0.5 || g_haz) { m_gas = gmat; }
                 if ((gtags & 2u) != 0u) { m_ign = max(m_ign, 1.0); }
@@ -671,12 +676,13 @@ fn main(@builtin(local_invocation_id) local_id: vec3<u32>) {
             continue;
         }
 
-        // Scan 20 rotating golden-spiral rays (2.0m .. 16.5m) for ANY voxel in the Ecomancer's 256-wide phase segment!
-        // Phase 0 (Solid): floor(id / 256) == 0 (1..254)
-        // Phase 1 (Liquid): floor(id / 256) == 1 (257..511)
-        // Phase 2 (Gas): floor(id / 256) == 2 (513..767)
+        // Scan 20 rotating golden-spiral rays (2.0m .. 16.5m) for ANY voxel in the Ecomancer's unified phase!
+        // Phase 0 (Solid): 1..15
+        // Phase 1 (Liquid): 18..25
+        // Phase 2 (Gas): 26..30
         // `best_amt` stores the exact `+found_mat_id` (>= 1.0) at `best_sup`!
-        let tphase = floor(tmat / 256.0);
+        let t_u = u32(clamp(tmat, 0.0, 31.0));
+        let tphase = select(select(0.0, 1.0, is_liquid_id(t_u)), 2.0, is_gas_id(t_u));
         var best_sup = vec3<f32>(0.0);
         var best_amt: f32 = 0.0;
         var best_score: f32 = -1.0;
@@ -703,11 +709,11 @@ fn main(@builtin(local_invocation_id) local_id: vec3<u32>) {
                         if (sd < 0.32) {
                             let iv = get_solid_world(sp + sdir * 0.65);
                             var smat = round(abs(iv.x));
-                            if (smat < 1.0 || smat >= 254.5) {
+                            if (smat < 1.0 || smat > 15.5) {
                                 smat = round(abs(sv.x));
                             }
-                            if (smat >= 1.0 && smat < 254.5 && smat != 18.0) {
-                                let exotic = smat >= 3.0 && smat != 6.0 && smat != 16.0 && smat != 26.0 && smat != 30.0;
+                            if (smat >= 1.0 && smat <= 15.0) {
+                                let exotic = smat >= 3.0 && smat != f32(MAT_OBSIDIAN) && smat != f32(MAT_SAND) && smat != f32(MAT_FOLIAGE);
                                 let sc = 20.0 - abs(st - 6.5) + select(0.0, 6.5, exotic);
                                 if (sc > best_score) {
                                     best_score = sc;
@@ -731,12 +737,12 @@ fn main(@builtin(local_invocation_id) local_id: vec3<u32>) {
                         if (get_solid_world(sp).y * 0.5 < -0.25) { break; }
                         let lv = get_liquid_world(sp);
                         let l_id = round(abs(lv.x));
-                        if (l_id >= 1.0 && l_id <= 15.0 && lv.y > 0.10) {
-                            let sc = lv.y * 12.0 + select(0.0, 5.5, l_id >= 2.0) + (17.0 - st) * 0.25;
+                        if (is_liquid_id(u32(l_id)) && lv.y > 0.10) {
+                            let sc = lv.y * 12.0 + select(0.0, 5.5, l_id != f32(MAT_WATER)) + (17.0 - st) * 0.25;
                             if (sc > best_score) {
                                 best_score = sc;
                                 best_sup = floor(sp) + vec3<f32>(0.5);
-                                best_amt = 256.0 + l_id;
+                                best_amt = l_id;
                             }
                             break;
                         }
@@ -754,12 +760,12 @@ fn main(@builtin(local_invocation_id) local_id: vec3<u32>) {
                         if (get_solid_world(sp).y * 0.5 < -0.25) { break; }
                         let gv = get_gas_world(sp);
                         let g_id = round(abs(gv.x));
-                        if (g_id >= 1.0 && g_id <= 13.0 && gv.y > 0.10) {
-                            let sc = gv.y * 12.0 + select(0.0, 5.5, g_id >= 2.0) + (17.0 - st) * 0.25;
+                        if (is_gas_id(u32(g_id)) && gv.y > 0.10) {
+                            let sc = gv.y * 12.0 + select(0.0, 5.5, g_id != f32(MAT_STEAM)) + (17.0 - st) * 0.25;
                             if (sc > best_score) {
                                 best_score = sc;
                                 best_sup = floor(sp) + vec3<f32>(0.5);
-                                best_amt = 512.0 + g_id;
+                                best_amt = g_id;
                             }
                             break;
                         }
@@ -769,7 +775,7 @@ fn main(@builtin(local_invocation_id) local_id: vec3<u32>) {
             }
         }
 
-        // If the Ecomancer's entire 256-segment phase is depleted within 16.5m, scan for the richest phase to Re-Attune to!
+        // If the Ecomancer's phase is depleted within 16.5m, scan for the richest phase to Re-Attune to!
         if (best_amt < 0.5) {
             var alt_sup = mpos + vec3<f32>(0.0, -1.2, 0.0);
             var alt_mat: f32 = 1.0;
@@ -791,9 +797,9 @@ fn main(@builtin(local_invocation_id) local_id: vec3<u32>) {
                     }
                     let alv = get_liquid_world(asp);
                     let al_id = round(abs(alv.x));
-                    if (al_id >= 1.0 && al_id <= 15.0 && alv.y > 0.12 && abs(1.0 - tphase) > 0.5) {
-                        let cmat = 256.0 + al_id;
-                        let sc = 36.0 + alv.y * 10.0 + select(0.0, 8.0, al_id >= 2.0) - ast * 0.4;
+                    if (is_liquid_id(u32(al_id)) && alv.y > 0.12 && abs(1.0 - tphase) > 0.5) {
+                        let cmat = al_id;
+                        let sc = 36.0 + alv.y * 10.0 + select(0.0, 8.0, al_id != f32(MAT_WATER)) - ast * 0.4;
                         if (sc > alt_score) {
                             alt_score = sc;
                             alt_sup = floor(asp) + vec3<f32>(0.5);
@@ -803,8 +809,8 @@ fn main(@builtin(local_invocation_id) local_id: vec3<u32>) {
                     }
                     let agv = get_gas_world(asp);
                     let ag_id = round(abs(agv.x));
-                    if (ag_id >= 1.0 && ag_id <= 13.0 && agv.y > 0.16 && abs(2.0 - tphase) > 0.5) {
-                        let cmat = 512.0 + ag_id;
+                    if (is_gas_id(u32(ag_id)) && agv.y > 0.16 && abs(2.0 - tphase) > 0.5) {
+                        let cmat = ag_id;
                         let sc = 26.0 + agv.y * 8.0 - ast * 0.4;
                         if (sc > alt_score) {
                             alt_score = sc;
@@ -817,11 +823,11 @@ fn main(@builtin(local_invocation_id) local_id: vec3<u32>) {
                     if (asd < 0.32) {
                         let aiv = get_solid_world(asp + asdir * 0.65);
                         var smat = round(abs(aiv.x));
-                        if (smat < 1.0 || smat >= 254.5 || smat == 18.0) {
+                        if (smat < 1.0 || smat > 15.5) {
                             smat = round(abs(asv.x));
                         }
-                        if (smat >= 1.0 && smat < 254.5 && smat != 18.0 && abs(0.0 - tphase) > 0.5) {
-                            let exotic = smat >= 3.0 && smat != 6.0 && smat != 16.0 && smat != 26.0 && smat != 30.0;
+                        if (smat >= 1.0 && smat <= 15.0 && abs(0.0 - tphase) > 0.5) {
+                            let exotic = smat >= 3.0 && smat != f32(MAT_OBSIDIAN) && smat != f32(MAT_SAND) && smat != f32(MAT_FOLIAGE);
                             let sc = select(18.0, 31.0, exotic) - ast * 0.4;
                             if (sc > alt_score) {
                                 alt_score = sc;

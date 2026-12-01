@@ -177,14 +177,14 @@ fn eval_open_pressure(p: vec3<f32>) -> vec2<f32> {
 fn eval_cell_fluid_rho(p_cell: vec3<f32>) -> f32 {
     var rho: f32 = 0.0;
     let liq = get_liquid_world(p_cell);
-    if (liq.y > 0.04) {
-        let lid = clamp(u32(round(abs(liq.x))), 1u, 15u);
-        rho += clamp(liq.y, 0.0, 1.0) * materials[256u + lid].density;
+    let lid = u32(round(abs(liq.x)));
+    if (liq.y > 0.04 && is_liquid_id(lid)) {
+        rho += clamp(liq.y, 0.0, 1.0) * materials[lid].density;
     }
     let gas = get_gas_world(p_cell);
-    if (gas.y > 0.08) {
-        let gid = clamp(u32(round(abs(gas.x))), 1u, 13u);
-        rho += clamp(gas.y, 0.0, 1.50) * materials[512u + gid].density * 0.12;
+    let gid = u32(round(abs(gas.x)));
+    if (gas.y > 0.08 && is_gas_id(gid)) {
+        rho += clamp(gas.y, 0.0, 1.50) * materials[gid].density * 0.12;
     }
     return rho;
 }
@@ -296,7 +296,11 @@ fn probe_universal_succ(
     var sol_pos = hit_p;
     var sol_fb_id: f32 = 0.0;
     var sol_fb_pos = hit_p;
-    let want_sol = (lock_mat < 0.5) || (lock_mat > 0.5 && lock_mat < 255.5);
+    let lock_u = u32(round(max(0.0, lock_mat)));
+    let lock_sol = (lock_u >= 1u && lock_u <= 17u);
+    let lock_liq = is_liquid_id(lock_u);
+    let lock_gas = is_gas_id(lock_u);
+    let want_sol = (lock_mat < 0.5) || lock_sol;
     if (want_sol && hit && hit_t <= 65.0) {
         let depth_offs = array<f32, 7>(0.0, 0.35, 0.75, 1.25, 1.85, 2.45, -0.25);
         for (var di = 0u; di < 7u; di = di + 1u) {
@@ -311,9 +315,9 @@ fn probe_universal_succ(
                 }
                 let sol = get_solid_world(sp);
                 let s_raw = round(abs(sol.x));
-                if (s_raw >= 0.5 && s_raw < 254.5 && s_raw != 18.0) {
+                if (s_raw >= 1.0 && s_raw <= 17.0 && s_raw != f32(MAT_SEAL)) {
                     if (lock_mat > 0.5) {
-                        if (s_raw == lock_mat || s_raw == 5.0) {
+                        if (s_raw == lock_mat || s_raw == f32(MAT_GOLD)) {
                             sol_id = s_raw;
                             sol_pos = sp;
                             break;
@@ -340,9 +344,9 @@ fn probe_universal_succ(
                         let sp = base_c + vec3<f32>(f32(dx), f32(dy), f32(dz));
                         let sol = get_solid_world(sp);
                         let s_raw = round(abs(sol.x));
-                        if (s_raw >= 0.5 && s_raw < 254.5 && s_raw != 18.0) {
+                        if (s_raw >= 1.0 && s_raw <= 17.0 && s_raw != f32(MAT_SEAL)) {
                             if (lock_mat > 0.5) {
-                                if ((s_raw == lock_mat || s_raw == 5.0) && sol_id < 0.5) {
+                                if ((s_raw == lock_mat || s_raw == f32(MAT_GOLD)) && sol_id < 0.5) {
                                     sol_id = s_raw;
                                     sol_pos = sp;
                                 }
@@ -361,17 +365,17 @@ fn probe_universal_succ(
                 }
             }
         }
-        if (lock_mat > 0.5 && lock_mat < 255.5) {
+        if (lock_sol) {
             if (sol_id > 0.5) { return vec4<f32>(sol_pos, sol_id); }
             return vec4<f32>(0.0);
         }
-    } else if (lock_mat > 0.5 && lock_mat < 255.5) {
+    } else if (lock_sol) {
         return vec4<f32>(0.0);
     }
 
-    // 2. Single-pass raymarch for Liquid (257..511) & Gas (513..767) so rock behind plumes/puddles never blocks intake!
-    let want_liq = (lock_mat < 0.5) || (lock_mat > 256.5 && lock_mat < 511.5);
-    let want_gas = (lock_mat < 0.5) || (lock_mat > 512.5);
+    // 2. Single-pass raymarch for Liquid (18..25) & Gas (26..30) so rock behind plumes/puddles never blocks intake!
+    let want_liq = (lock_mat < 0.5) || lock_liq;
+    let want_gas = (lock_mat < 0.5) || lock_gas;
     let max_t = min(select(65.0, hit_t + 1.35, hit), 65.0);
 
     var liq_id: f32 = 0.0;
@@ -394,8 +398,8 @@ fn probe_universal_succ(
     var st: f32 = 0.0;
     for (var s = 0; s < 112; s = s + 1) {
         if (st > max_t) { break; }
-        if (lock_mat > 256.5 && lock_mat < 511.5 && liq_id > 0.5) { break; }
-        if (lock_mat > 512.5 && gas_id > 0.5) { break; }
+        if (lock_liq && liq_id > 0.5) { break; }
+        if (lock_gas && gas_id > 0.5) { break; }
         if (lock_mat < 0.5 && liq_id > 0.5 && gas_id > 0.5) { break; }
         let base_p = ro + rd * st;
         for (var k = 0u; k < 7u; k = k + 1u) {
@@ -406,8 +410,8 @@ fn probe_universal_succ(
                     sp_l.z > box_min.z + 1.0 && sp_l.z < box_max.z - 1.0) {
                     let liq = get_liquid_world(sp_l);
                     let l_raw = round(abs(liq.x));
-                    if (l_raw > 0.5 && liq.y > 0.012) {
-                        let l_mat = 256.0 + l_raw;
+                    if (is_liquid_id(u32(l_raw)) && liq.y > 0.012) {
+                        let l_mat = l_raw;
                         let c_pos = floor(sp_l) + vec3<f32>(0.5);
                         if (lock_mat > 0.5) {
                             if (l_mat == lock_mat) { liq_id = l_mat; liq_pos = c_pos; liq_t = st; }
@@ -427,15 +431,15 @@ fn probe_universal_succ(
                     sp_g.z > box_min.z + 1.0 && sp_g.z < box_max.z - 1.0) {
                     let gas = get_gas_world(sp_g);
                     let g_raw = round(abs(gas.x));
-                    if (g_raw > 0.5 && gas.y > 0.012) {
-                        let g_mat = 512.0 + g_raw;
+                    if (is_gas_id(u32(g_raw)) && gas.y > 0.012) {
+                        let g_mat = g_raw;
                         let c_pos = floor(sp_g) + vec3<f32>(0.5);
                         if (lock_mat > 0.5) {
                             if (g_mat == lock_mat) { gas_id = g_mat; gas_pos = c_pos; gas_t = st; }
                         } else {
                             if (gas_fb_id < 0.5) { gas_fb_id = g_mat; gas_fb_pos = c_pos; gas_fb_t = st; }
                             if (avoid_mat < 0.5 || abs(g_mat - avoid_mat) > 0.5) {
-                                if (g_mat != 514.0) {
+                                if (g_mat != f32(MAT_SMOKE)) {
                                     gas_id = g_mat; gas_pos = c_pos; gas_t = st;
                                 } else if (gas_smoke_id < 0.5) {
                                     gas_smoke_id = g_mat; gas_smoke_pos = c_pos; gas_smoke_t = st;
@@ -460,8 +464,8 @@ fn probe_universal_succ(
                         sp_l.z > box_min.z + 1.0 && sp_l.z < box_max.z - 1.0) {
                         let liq = get_liquid_world(sp_l);
                         let l_raw = round(abs(liq.x));
-                        if (l_raw > 0.5 && liq.y > 0.010) {
-                            let l_mat = 256.0 + l_raw;
+                        if (is_liquid_id(u32(l_raw)) && liq.y > 0.010) {
+                            let l_mat = l_raw;
                             let c_pos = floor(sp_l) + vec3<f32>(0.5);
                             if (lock_mat > 0.5) {
                                 if (l_mat == lock_mat) { liq_id = l_mat; liq_pos = c_pos; liq_t = hit_t; }
@@ -481,15 +485,15 @@ fn probe_universal_succ(
                         sp_g.z > box_min.z + 1.0 && sp_g.z < box_max.z - 1.0) {
                         let gas = get_gas_world(sp_g);
                         let g_raw = round(abs(gas.x));
-                        if (g_raw > 0.5 && gas.y > 0.010) {
-                            let g_mat = 512.0 + g_raw;
+                        if (is_gas_id(u32(g_raw)) && gas.y > 0.010) {
+                            let g_mat = g_raw;
                             let c_pos = floor(sp_g) + vec3<f32>(0.5);
                             if (lock_mat > 0.5) {
                                 if (g_mat == lock_mat) { gas_id = g_mat; gas_pos = c_pos; gas_t = hit_t; }
                             } else {
                                 if (gas_fb_id < 0.5) { gas_fb_id = g_mat; gas_fb_pos = c_pos; gas_fb_t = hit_t; }
                                 if (avoid_mat < 0.5 || abs(g_mat - avoid_mat) > 0.5) {
-                                    if (g_mat != 514.0) {
+                                    if (g_mat != f32(MAT_SMOKE)) {
                                         gas_id = g_mat; gas_pos = c_pos; gas_t = hit_t;
                                     } else if (gas_smoke_id < 0.5) {
                                         gas_smoke_id = g_mat; gas_smoke_pos = c_pos; gas_smoke_t = hit_t;
@@ -509,7 +513,7 @@ fn probe_universal_succ(
         gas_t = gas_smoke_t;
     }
 
-    if (want_gas && gas_id < 0.5 && u.match_info.x > 0.5 && (lock_mat < 0.5 || lock_mat == 515.0)) {
+    if (want_gas && gas_id < 0.5 && u.match_info.x > 0.5 && (lock_mat < 0.5 || lock_mat == f32(MAT_FIRE))) {
         let max_m_t = min(select(45.0, hit_t + 1.5, hit), 45.0);
         for (var mi: u32 = 0u; mi < 8u; mi = mi + 1u) {
             let m = u.matches[mi];
@@ -520,14 +524,14 @@ fn probe_universal_succ(
                     let perp_m = length(rel_m - rd * proj_m);
                     if (perp_m <= 2.65) {
                         if (lock_mat > 0.5) {
-                            gas_id = 515.0; gas_pos = m.xyz + vec3<f32>(0.0, 0.35, 0.0); gas_t = proj_m;
+                            gas_id = f32(MAT_FIRE); gas_pos = m.xyz + vec3<f32>(0.0, 0.35, 0.0); gas_t = proj_m;
                             break;
                         } else {
                             if (gas_fb_id < 0.5) {
-                                gas_fb_id = 515.0; gas_fb_pos = m.xyz + vec3<f32>(0.0, 0.35, 0.0); gas_fb_t = proj_m;
+                                gas_fb_id = f32(MAT_FIRE); gas_fb_pos = m.xyz + vec3<f32>(0.0, 0.35, 0.0); gas_fb_t = proj_m;
                             }
-                            if (avoid_mat < 0.5 || abs(515.0 - avoid_mat) > 0.5) {
-                                gas_id = 515.0; gas_pos = m.xyz + vec3<f32>(0.0, 0.35, 0.0); gas_t = proj_m;
+                            if (avoid_mat < 0.5 || abs(f32(MAT_FIRE) - avoid_mat) > 0.5) {
+                                gas_id = f32(MAT_FIRE); gas_pos = m.xyz + vec3<f32>(0.0, 0.35, 0.0); gas_t = proj_m;
                                 break;
                             }
                         }
@@ -537,11 +541,11 @@ fn probe_universal_succ(
         }
     }
 
-    if (lock_mat > 256.5 && lock_mat < 511.5) {
+    if (lock_liq) {
         if (liq_id > 0.5) { return vec4<f32>(liq_pos, liq_id); }
         return vec4<f32>(0.0);
     }
-    if (lock_mat > 512.5) {
+    if (lock_gas) {
         if (gas_id > 0.5) { return vec4<f32>(gas_pos, gas_id); }
         return vec4<f32>(0.0);
     }

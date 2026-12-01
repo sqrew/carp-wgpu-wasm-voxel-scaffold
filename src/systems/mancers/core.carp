@@ -102,12 +102,12 @@
               (set! best ok))))
         best)))
 
-  ;; 1024-range segmented by 256: Phase 0 = Solid (0..255), Phase 1 = Liquid (256..511), Phase 2 = Gas (512..767)
+  ;; Unified `0..31` phase (`0=Solid, 1=Liquid 18..25, 2=Gas 26..30, 3=Lawmancer >=769`)
   (defn mat-phase [mat-id]
-    (/ (Float.round mat-id) 256))
+    (if (>= mat-id 768.5f) 3 (Materials.phase-of mat-id)))
 
   (defn same-phase? [mat-a mat-b]
-    (= (/ (Float.round mat-a) 256) (/ (Float.round mat-b) 256)))
+    (= (MancerSystem.mat-phase mat-a) (MancerSystem.mat-phase mat-b)))
 
   ;; Lawmancer encoding:
   ;;   769..774 = Single Lawmancer (0=Thermo, 1=Baro, 2=Gravi, 3=Chrono, 4=Photo, 5=Electro)
@@ -154,7 +154,7 @@
         ga
         (Vector3.mul &(Vector3.add &ga &gb) 0.58))))
 
-  ;; Normalize any solid (1..25, except 18), liquid (257..271), gas (513..525), or Lawmancer (769..815)!
+  ;; Normalize any solid (`1..15`), liquid (`18..25`), gas (`26..30`), or Lawmancer (`769..815`)!
   (defn normalize-mancer-mat [raw-mat seed]
     (let [m (Float.round raw-mat)]
       (if (and (>= m 769) (<= m 774))
@@ -162,38 +162,36 @@
         (if (and (>= m 780) (<= m 815))
           (let [p (- m 780)]
             (MancerSystem.encode-dual-law (/ p 6) (Int.mod p 6)))
-          (if (and (>= m 1) (and (<= m 25) (/= m 18)))
+          (if (and (>= m 1) (<= m 15))
             (Float.from-int m)
-            (if (and (>= m 257) (<= m 271))
+            (if (and (>= m 18) (<= m 30))
               (Float.from-int m)
-              (if (and (>= m 513) (<= m 525))
-                (Float.from-int m)
-                (let [pick (Int.mod (Int.abs seed) 16)]
-                  (if (= pick 0) 1.0f
-                  (if (= pick 1) 8.0f
-                  (if (= pick 2) 12.0f
-                  (if (= pick 3) 14.0f
-                  (if (= pick 4) 258.0f
-                  (if (= pick 5) 259.0f
-                  (if (= pick 6) 260.0f
-                  (if (= pick 7) 262.0f
-                  (if (= pick 8) 515.0f
-                  (if (= pick 9) 520.0f
-                  (if (= pick 10) 7.0f
-                  (if (= pick 11) 20.0f
-                  (if (= pick 12) 269.0f
-                  (if (= pick 13) 271.0f
-                  (if (= pick 14) 525.0f
-                                  5.0f)))))))))))))))))))))))
+              (let [pick (Int.mod (Int.abs seed) 16)]
+                (if (= pick 0) 1.0f
+                (if (= pick 1) 4.0f
+                (if (= pick 2) 5.0f
+                (if (= pick 3) 6.0f
+                (if (= pick 4) 8.0f
+                (if (= pick 5) 9.0f
+                (if (= pick 6) 10.0f
+                (if (= pick 7) 12.0f
+                (if (= pick 8) 13.0f
+                (if (= pick 9) 14.0f
+                (if (= pick 10) 19.0f
+                (if (= pick 11) 20.0f
+                (if (= pick 12) 21.0f
+                (if (= pick 13) 23.0f
+                (if (= pick 14) 25.0f
+                                28.0f))))))))))))))))))))))
 
   ;; Phase Bender & Lawmancer durability: Dual Lawmancer = 220 HP, Single Lawmancer = 175 HP, Solid = 165-185, Liquid = 150, Gas = 135
   (defn mancer-max-hp [mat-id]
     (let [m (Float.round mat-id)
-          ph (/ m 256)]
+          ph (MancerSystem.mat-phase mat-id)]
       (if (>= m 780) 220.0f
       (if (>= m 769) 175.0f
-      (if (= m 16) 185.0f
-      (if (= m 5)  175.0f
+      (if (or (= m 9) (= m 5)) 185.0f
+      (if (= m 10) 175.0f
       (if (= ph 0) 165.0f
       (if (= ph 1) 150.0f
         135.0f))))))))
@@ -251,7 +249,7 @@
                                   new-sdf (if carve?
                                             (if (> old-sdf neg-s) old-sdf neg-s)
                                             (if (< smin-sdf old-sdf) smin-sdf old-sdf))]
-                              (when (not (and carve? (or (= old-id 255.0f) (= old-id 18.0f))))
+                              (when (not (and carve? (or (= old-id 31.0f) (= old-id 16.0f))))
                                 (do
                                   (Pointer.set (Pointer.add p-data (Long.from-int (+ offset 1))) new-sdf)
                                   (when (and (not carve?) (and (<= new-sdf 0.0f) (or (> old-sdf 0.0f) (< sphere-sdf -0.15f))))
@@ -306,8 +304,8 @@
                         (when (< dist r-scan)
                           (let [old-id (Pointer.to-value (Pointer.add p-data (Long.from-int offset)))
                                 abs-id (Float.abs old-id)]
-                            (when (and (/= old-id 255.0f) (/= abs-id 18.0f))
-                              (let [mid (Int.clamp 1 254 (if (> abs-id 0.5f) (Float.to-int (+ abs-id 0.5f)) 1))
+                            (when (and (/= old-id 31.0f) (/= abs-id 16.0f))
+                              (let [mid (Int.clamp 1 30 (if (> abs-id 0.5f) (Float.to-int (+ abs-id 0.5f)) 1))
                                     m-ref (Array.unsafe-nth &Materials.registry mid)
                                     s-tough (Double.from-float @(Materials.Material.toughness m-ref))
                                     s-tags @(Materials.Material.tags m-ref)
@@ -319,8 +317,8 @@
                                     cleav-mul (- 1.32 (* 0.58 cleav))
                                     r-eff (* radius (* tough-mul cleav-mul))
                                     brittle? (/= (Int.bit-and s-tags 16384) 0)
-                                    sed? (or (= mid 1) (or (= mid 4) (or (= mid 6) (or (= mid 21) (= mid 24)))))
-                                    wood? (or (= mid 3) (or (= mid 28) (= mid 30)))
+                                    sed? (or (= mid 1) (or (= mid 2) (or (= mid 4) (= mid 11))))
+                                    wood? (or (= mid 3) (= mid 15))
                                     eff-dist (if sed?
                                                (+ (Double.sqrt (+ (* (* vx 0.86) (* vx 0.86))
                                                                   (+ (* (* vy 1.26) (* vy 1.26))
@@ -361,7 +359,7 @@
         (let [idx @(Array.unsafe-nth o-idx oslot)
               gen @(Array.unsafe-nth o-gen oslot)
               omat @(Array.unsafe-nth o-mat oslot)
-              is-gold? (= (Float.round omat) 5)]
+              is-gold? (= (Float.round omat) 10)]
           (do
             (Array.aset! o-state oslot 0)
             (Array.aset! (MancerBank.orb-owner mbk) oslot -1)
@@ -398,8 +396,8 @@
         -1
         (let [mbk (EngineState.mancers state)
               ecs (EngineState.ecs-world state)
-              is-gold? (= (Float.round mat-id) 5)
-              rad-f (if is-gold? 0.44f (if (< mat-id 256.0f) 0.68f 0.74f))
+              is-gold? (= (Float.round mat-id) 10)
+              rad-f (if is-gold? 0.44f (if (Materials.solid? mat-id) 0.68f 0.74f))
               rad-d (Double.from-float rad-f)]
           (if is-gold?
             (let [nug-e (GoldSystem.spawn-nugget! state spawn-pos init-vel rad-d 25)]
@@ -480,8 +478,8 @@
           fy (Double.to-float @(Vector3.y pos))
           fz (Double.to-float @(Vector3.z pos))
           jpt (if is-law? PARTICLE-TYPE-MAGIC (Materials.jet-ptype mmat))
-          val1 (if (>= m 780) 45 (if is-law? 30 (if (= m 5) 35 20)))
-          val2 (if (>= m 780) 35 (if is-law? 25 (if (= m 5) 25 15)))
+          val1 (if (>= m 780) 45 (if is-law? 30 (if (= m 10) 35 20)))
+          val2 (if (>= m 780) 35 (if is-law? 25 (if (= m 10) 25 15)))
           p1 (Vector3.add pos &(Vector3.init 0.18 0.35 0.0))
           p2 (Vector3.add pos &(Vector3.init -0.18 0.35 0.0))
           v1 (Vector3.init (+ (* (Double.from-float dx) 3.8) 2.2) 7.4 (+ (* (Double.from-float dz) 3.8) 1.5))
@@ -493,8 +491,8 @@
             (ParticleSystem.emit! ps fx (+ fy 0.45f) fz 0.0f 6.0f 0.0f 2.8f 42 PARTICLE-TYPE-MAGIC 0.48f 0.12f))
           (do
             ;; Massive MAT_BLOOD burst + warlock arcane collapse!
-            (EngineState.push-voxel-action! state fx fy fz 2.75f 261.0f 0.94f 0.0f)
-            (ParticleSystem.emit! ps fx (+ fy 0.25f) fz (* dx 6.0f) 7.0f (* dz 6.0f) 2.5f 42 105.0f 0.48f 1.0f)
+            (EngineState.push-voxel-action! state fx fy fz 2.75f 22.0f 0.94f 0.0f)
+            (ParticleSystem.emit! ps fx (+ fy 0.25f) fz (* dx 6.0f) 7.0f (* dz 6.0f) 2.5f 42 122.0f 0.48f 1.0f)
             (ParticleSystem.emit! ps fx (+ fy 0.45f) fz 0.0f 5.5f 0.0f 2.2f 28 jpt 0.42f 0.65f)
             (ParticleSystem.emit! ps fx (+ fy 0.65f) fz 0.0f 4.2f 0.0f 1.8f 24 PARTICLE-TYPE-MAGIC 0.45f 0.2f)))
         (ignore (GoldSystem.spawn-nugget! state p1 v1 0.34 val1))

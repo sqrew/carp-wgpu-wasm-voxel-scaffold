@@ -108,12 +108,12 @@
                 at-m (if (> (RigBelt.tank-fill rig at) 0.002f) (RigBelt.tank-mat rig at) 0.0f)
                 ot (- 1 at)
                 ot-m (if (> (RigBelt.tank-fill rig ot) 0.002f) (RigBelt.tank-mat rig ot) 0.0f)
-                pick-mat (if h-mod? (+ 256.0f @(Player.current-liq player))
-                         (if g-mod? (+ 512.0f @(Player.current-gas player))
+                pick-mat (if h-mod? @(Player.current-liq player)
+                         (if g-mod? @(Player.current-gas player)
                          (if (> succ-w 0.5f) succ-w
                          (if (> at-m 0.5f) at-m
                          (if (> ot-m 0.5f) ot-m
-                         (if (and (> hit-w 0.5f) (and (> hit-m 0.5f) (< hit-m 254.5f))) hit-m
+                         (if (and (> hit-w 0.5f) (and (Materials.solid? hit-m) (/= (Float.round hit-m) 31))) hit-m
                            @(Player.current-mat player)))))))
                 spawn-p (MancerSystem.safe-mancer-spawn-pos world cam-pos cam-dir)
                 sx (Double.to-float @(Vector3.x &spawn-p))
@@ -216,8 +216,8 @@
                             jdz (- fz jet-z)
                             jdist (Float.sqrt (+ (+ (* jdx jdx) (* jdy jdy)) (* jdz jdz)))
                             sprayed? (and (> spray-mat 0.5f) (< jdist (+ mrad 2.15f)))
-                            eff-liq (if (and sprayed? (and (>= spray-mat 256.5f) (< spray-mat 512.0f))) spray-mat touch-liq)
-                            eff-gas (if (and sprayed? (>= spray-mat 512.5f)) spray-mat touch-gas)
+                            eff-liq (if (and sprayed? (Materials.liquid? spray-mat)) spray-mat touch-liq)
+                            eff-gas (if (and sprayed? (Materials.gas? spray-mat)) spray-mat touch-gas)
                             phase-spd (if is-law? (if (< p-dist 6.0) 4.40f 2.65f) (if (< p-dist 5.0) 6.20f 2.35f))
                             killed? false]
                         (do
@@ -252,8 +252,8 @@
                             (if is-law?
                               ;; Lawmancer Acid/Lava hazard vault (Thermomancers ignore thermal fire/lava)
                               (let [thermo? (or (= (MancerSystem.law-a-of mmat) 0) (= (MancerSystem.law-b-of mmat) 0))
-                                    acid? (= (Float.round eff-liq) 259)
-                                    lava? (and (not thermo?) (= (Float.round eff-liq) 260))
+                                    acid? (= (Float.round eff-liq) 21)
+                                    lava? (and (not thermo?) (= (Float.round eff-liq) 20))
                                     ldmg (if acid? 8.0f (if lava? 9.0f 0.0f))]
                                 (when (> ldmg 0.5f)
                                   (do
@@ -269,17 +269,17 @@
                                           (RigidBody.set-body! rb @b)
                                           (ECS.add-component! ecs &ent (CompBody.init @rb))))))))
                               (let [m-ph (MancerSystem.mat-phase mmat)
-                                    same-liq? (and (> eff-liq 256.5f) (= m-ph 1))
-                                    same-gas? (and (> eff-gas 512.5f) (= m-ph 2))
+                                    same-liq? (and (Materials.liquid? eff-liq) (= m-ph 1))
+                                    same-gas? (and (Materials.gas? eff-gas) (= m-ph 2))
                                     fire-absorb? (and (> touch-ign 0.5f) (or (= m-ph 2) (Materials.igniter? mmat)))
                                     env-dmg (if (and (> touch-ign 0.5f) (not (or same-liq? (or same-gas? fire-absorb?)))) 9.0f
-                                            (if (and (not same-liq?) (= (Float.round eff-liq) 259)) 8.0f
-                                            (if (and (not same-gas?) (or (= (Float.round eff-gas) 517) (= (Float.round eff-gas) 514))) 6.0f
+                                            (if (and (not same-liq?) (= (Float.round eff-liq) 21)) 8.0f
+                                            (if (and (not same-gas?) (= (Float.round eff-gas) 30)) 6.0f
                                               0.0f)))
-                                    etag (if (> touch-ign 0.5f) 2 (if (= (Float.round eff-liq) 259) 4 6))]
+                                    etag (if (> touch-ign 0.5f) 2 (if (= (Float.round eff-liq) 21) 4 6))]
                                 (if (or same-liq? (or same-gas? fire-absorb?))
                                   ;; PHASE-WIDE VACUUM ABSORPTION: Physically suck surrounding liquid/gas/fire out of the world into HP & Halo Orbs!
-                                  (let [abs-raw (if same-liq? eff-liq (if same-gas? eff-gas (if (> touch-ign 0.5f) 515.0f mmat)))
+                                  (let [abs-raw (if same-liq? eff-liq (if same-gas? eff-gas (if (> touch-ign 0.5f) 28.0f mmat)))
                                         abs-mat (MancerSystem.normalize-mancer-mat abs-raw (+ fc mk))
                                         spt (Materials.succ-ptype abs-mat)
                                         cur-hp @(Array.unsafe-nth (MancerBank.hp mbk) mk)
@@ -291,13 +291,13 @@
                                         (Array.aset! m-mat mk abs-mat)
                                         (ECS.add-component! ecs &ent (CompColor.init (Materials.slime-color abs-mat 0)))
                                         ;; Drain the absorbed fluid/gas/flame directly out of the 3D voxel grid around the Mancer!
-                                        (let [vac-r (if need-orb? (if (< abs-mat 512.0f) 3.85f 4.65f) 2.55f)
+                                        (let [vac-r (if need-orb? (if (Materials.liquid? abs-mat) 3.85f 4.65f) 2.55f)
                                               vac-s (if need-orb? -0.95f -0.78f)]
                                           (do
-                                            (when (>= abs-mat 256.5f)
+                                            (when (Materials.fluid? abs-mat)
                                               (EngineState.push-voxel-action! state fx fy fz vac-r abs-mat vac-s 0.0f))
                                             (when (> touch-ign 0.5f)
-                                              (EngineState.push-voxel-action! state fx (+ fy 0.25f) fz 4.65f 515.0f -0.95f 0.0f))))
+                                              (EngineState.push-voxel-action! state fx (+ fy 0.25f) fz 4.65f 28.0f -0.95f 0.0f))))
                                         ;; 6-spoke inward-spiraling vacuum vortex ring tearing matter from 2.8m into the Mancer's halo!
                                         (for [vi 0 6]
                                           (let [vang (+ (* (Float.from-int vi) 1.0472f) (* (Float.from-int fc) 0.35f))
@@ -325,11 +325,12 @@
                                           dmat (if (>= douse-slot 0) @(Array.unsafe-nth (MancerBank.orb-mat mbk) douse-slot) mmat)
                                           rm (Float.round dmat)
                                           can-douse? (and (>= douse-slot 0)
-                                                          (or (= rm 257)
-                                                              (or (= rm 8)
-                                                                  (or (Materials.healing? dmat)
-                                                                      (or (= rm 10)
-                                                                          (or (<= rm 3) (= rm 6)))))))]
+                                                          (or (= rm 18)
+                                                              (or (= rm 6)
+                                                                  (or (= rm 24)
+                                                                      (or (Materials.healing? dmat)
+                                                                          (or (= rm 13)
+                                                                              (or (<= rm 3) (= rm 11))))))))]
                                       (if can-douse?
                                         ;; EMERGENCY SELF-DOUSE / SELF-MEDICATE: Slam 1 Halo Orb at own feet & vault skyward!
                                         (let [cur-hp @(Array.unsafe-nth (MancerBank.hp mbk) mk)
@@ -338,9 +339,9 @@
                                           (do
                                             (MancerSystem.destroy-orb-slot! state douse-slot false)
                                             (EngineState.push-voxel-action! state fx (- fy 0.25f) fz 2.55f
-                                              (if (and (< rm 256) (Materials.granular? dmat)) (- 0.0f dmat) dmat) 0.92f 0.0f)
-                                            (when (or (= rm 257) (= rm 8))
-                                              (EngineState.push-voxel-action! state fx (+ fy 0.35f) fz 2.65f 513.0f 0.85f 0.0f))
+                                              (if (and (Materials.solid? dmat) (Materials.granular? dmat)) (- 0.0f dmat) dmat) 0.92f 0.0f)
+                                            (when (or (= rm 18) (or (= rm 6) (= rm 24)))
+                                              (EngineState.push-voxel-action! state fx (+ fy 0.35f) fz 2.65f 26.0f 0.85f 0.0f))
                                             (when (Materials.healing? dmat)
                                               (Array.aset! (MancerBank.hp mbk) mk (MancerSystem.fmin max-hp (+ cur-hp 24.0f))))
                                             (ParticleSystem.emit! ps fx fy fz 0.0f 5.0f 0.0f 1.8f 20 (Materials.jet-ptype dmat) 0.38f 0.2f)

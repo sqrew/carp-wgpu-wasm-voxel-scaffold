@@ -12,33 +12,30 @@ struct GasProps {
 }
 
 fn get_gas_props(id: f32) -> GasProps {
-    if (id < 0.5) { return GasProps(0.0, 0.0, 0.0, 0.0); }
-    let mat_id = clamp(u32(round(id)), 0u, 255u);
-    let idx = (512u + mat_id) * 8u;
-    let density = bitcast<f32>(registry_data[idx + 5u]);
-    let tags = registry_data[idx + 7u];
+    let mat_id = clamp_mat_u(id);
+    if (!is_gas_id(mat_id)) { return GasProps(0.0, 0.0, 0.0, 0.0); }
+    let density = get_mat_density(id);
+    let tags = get_mat_tags(id, 0u);
+    let dec_reg = get_mat_ior_decay(mat_id);
     
     var g = min(1.0, 0.34 / max(density, 0.1));
     var l = min(1.0, 0.11 / max(density, 0.1));
-    var dec = 0.0;
+    var dec = select(0.0, max(dec_reg, 0.001), (tags & TAG_DISSIPATES) != 0u);
     if ((tags & TAG_HEAVY_GAS) != 0u) {
         g = -min(1.0, density * 0.12);
     }
-    if ((tags & TAG_DISSIPATES) != 0u) {
-        dec = 0.014;
-    }
-    if (mat_id == 3u) {
-        // Fire (3): fierce upward tongue, tight lateral column, crisp flame tip decay into Smoke
+    if (mat_id == MAT_FIRE) {
+        // Fire (28): fierce upward tongue, tight lateral column, crisp flame tip decay into Smoke
         g = 0.44;
         l = 0.048;
         dec = 0.028;
-    } else if (mat_id == 4u) {
-        // Smoke (4): strong buoyant chimney rise, tight plume confinement in open air, slow lingering decay!
+    } else if (mat_id == MAT_SMOKE) {
+        // Smoke (27): strong buoyant chimney rise, tight plume confinement in open air, slow lingering decay!
         g = 0.42;
         l = 0.042;
         dec = 0.0028;
-    } else if (mat_id == 1u) {
-        // Steam (1): brisk buoyant plume that lingers in ceiling domes before condensing
+    } else if (mat_id == MAT_STEAM) {
+        // Steam (26): brisk buoyant plume that lingers in ceiling domes before condensing
         g = 0.40;
         l = 0.052;
         dec = 0.0045;
@@ -98,7 +95,7 @@ fn step_in_window(base_ip: vec3<i32>, delta: vec3<i32>, win_min: vec3<i32>) -> b
 }
 
 fn get_solid(base_ip: vec3<i32>, delta: vec3<i32>, win_min: vec3<i32>) -> vec4<f32> {
-    if (!step_in_window(base_ip, delta, win_min)) { return vec4<f32>(255.0, -1.0, 0.0, 10.0); }
+    if (!step_in_window(base_ip, delta, win_min)) { return vec4<f32>(f32(MAT_BEDROCK), -1.0, 0.0, 10.0); }
     let wrapped = (base_ip + delta + vec3<i32>(160)) % 160;
     return textureLoad(solid_texture, wrapped, 0);
 }
@@ -243,7 +240,7 @@ fn main(
     let wp_self = get_world_pos(ip, u.cam_pos.xyz) + vec3<f32>(0.5);
     let vox_cnt_g = min(u32(round(u.match_info.z)), 64u);
     let media_d = textureLoad(media_texture, (lp * 2) / 5, 0);
-    let brush_gas = u.hit_pos.w > 0.5 && u.edit_params.z > 0.5 && distance(wp_self, u.hit_pos.xyz) <= (u.brush_radius + 1.5);
+    let brush_gas = u.hit_pos.w > 0.5 && is_gas_id(clamp_mat_u(u.edit_params.z)) && distance(wp_self, u.hit_pos.xyz) <= (u.brush_radius + 1.5);
 
     // Fast 64^3 Media-EDT Empty-Air Skip: >8.25m from any gas & >4.85m from any liquid (immune to valley breeze & Black Hole wind!)
     if (media_d.g > 0.05 && media_d.b > 0.05 && self_vol <= 0.001 && !brush_gas && abs(self_vel.w) < 4.2) {
@@ -258,15 +255,11 @@ fn main(
             for (var vi: u32 = 0u; vi < vox_cnt_g; vi = vi + 1u) {
                 let vp = u.vox_pos[vi];
                 let va = u.vox_act[vi];
-                if (vp.w > 0.05 && va.x >= 512.5 && va.y > 0.001 && distance(wp_self, vp.xyz) <= (vp.w + 1.5)) {
+                if (vp.w > 0.05 && is_gas_id(clamp_mat_u(va.x)) && va.y > 0.001 && distance(wp_self, vp.xyz) <= (vp.w + 1.5)) {
                     wake_ext = true;
                     break;
                 }
             }
-        }
-        if (!wake_ext && sol_here.y <= 1.6) {
-            let sb = round(abs(get_solid(ip, vec3<i32>(0, -1, 0), win_min).x));
-            if (sb == 17.0 || sb == 25.0) { wake_ext = true; }
         }
         if (!wake_ext) {
             if (self_gas.w < 9.5 || self_gas.x != 0.0) {
@@ -308,15 +301,11 @@ fn main(
                 for (var vi: u32 = 0u; vi < vox_cnt_g; vi = vi + 1u) {
                     let vp = u.vox_pos[vi];
                     let va = u.vox_act[vi];
-                    if (vp.w > 0.05 && va.x >= 512.5 && va.y > 0.001 && distance(wp_self, vp.xyz) <= (vp.w + 1.5)) {
+                    if (vp.w > 0.05 && is_gas_id(clamp_mat_u(va.x)) && va.y > 0.001 && distance(wp_self, vp.xyz) <= (vp.w + 1.5)) {
                         wake_halo = true;
                         break;
                     }
                 }
-            }
-            if (!wake_halo && sol_here.y <= 1.6) {
-                let sb = round(abs(get_solid(ip, vec3<i32>(0, -1, 0), win_min).x));
-                if (sb == 17.0 || sb == 25.0) { wake_halo = true; }
             }
             if (!wake_halo) {
                 if (self_gas.w < 9.5 || self_gas.x != 0.0) {
@@ -342,7 +331,7 @@ fn main(
         for (var vi: u32 = 0u; vi < vox_cnt_g; vi = vi + 1u) {
             let vp = u.vox_pos[vi];
             let va = u.vox_act[vi];
-            if (vp.w > 0.05 && va.x >= 512.5 && abs(va.y) > 0.001 && distance(wp_self, vp.xyz) <= (vp.w + 1.5)) {
+            if (vp.w > 0.05 && is_gas_id(clamp_mat_u(va.x)) && abs(va.y) > 0.001 && distance(wp_self, vp.xyz) <= (vp.w + 1.5)) {
                 vox_near = true;
                 break;
             }
@@ -547,10 +536,9 @@ fn main(
     if (u.hit_pos.w > 0.5) {
         let world_pos = get_world_pos(ip, u.cam_pos.xyz);
         let dist = distance(world_pos, u.hit_pos.xyz);
-        if (dist <= u.brush_radius && u.edit_params.z > 0.5) {
-            var p_id = u.edit_params.z;
-            if (p_id >= 512.0) { p_id = p_id - 512.0; }
-            next_id = p_id;
+        let g_u = clamp_mat_u(u.edit_params.z);
+        if (dist <= u.brush_radius && is_gas_id(g_u)) {
+            next_id = f32(g_u);
             next_vol = min(1.0, next_vol + u.edit_params.w);
         }
     }
@@ -562,10 +550,11 @@ fn main(
         for (var vi: u32 = 0u; vi < vox_cnt; vi = vi + 1u) {
             let vp = u.vox_pos[vi];
             let va = u.vox_act[vi];
-            if (vp.w > 0.05 && va.x >= 512.5 && abs(va.y) > 0.001) {
+            let va_u = clamp_mat_u(va.x);
+            if (vp.w > 0.05 && is_gas_id(va_u) && abs(va.y) > 0.001) {
                 let fdist = distance(world_pos, vp.xyz);
                 if (fdist <= vp.w) {
-                    let target_gid = round(va.x - 512.0);
+                    let target_gid = f32(va_u);
                     if (va.y < 0.0) {
                         let falloff = clamp(1.15 - 0.65 * (fdist / max(vp.w, 0.5)), 0.25, 1.0);
                         if (abs(round(abs(next_id)) - target_gid) < 0.5 && next_vol > 0.0) {
@@ -600,12 +589,12 @@ fn main(
         for (var mi: u32 = 0u; mi < 8u; mi = mi + 1u) {
             let m = u.matches[mi];
             if (m.w > 0.01 && distance(m_wp, m.xyz) <= 1.25) {
-                let l_id_u = clamp(u32(round(abs(my_liq.x))), 0u, 255u);
-                if (l_id_u > 0u && my_liq.y > 0.08 && (registry_data[(256u + l_id_u) * 8u + 7u] & TAG_EXTINGUISHER) != 0u) {
-                    next_id = 1.0; // MAT_STEAM (tssst!)
+                let l_id_u = clamp_mat_u(my_liq.x);
+                if (is_liquid_id(l_id_u) && my_liq.y > 0.08 && (get_mat_tags(my_liq.x, 0u) & TAG_EXTINGUISHER) != 0u) {
+                    next_id = f32(MAT_STEAM);
                     next_vol = max(next_vol, 0.85);
                 } else {
-                    next_id = 3.0; // MAT_FIRE (TAG_IGNITER -> ignites Oil, Methane, Gel, Gunpowder, Wood, melts Ice)
+                    next_id = f32(MAT_FIRE);
                     next_vol = max(next_vol, 0.82 * clamp(m.w + 0.25, 0.4, 1.0));
                 }
                 next_sleep = 0.0;
@@ -623,10 +612,10 @@ fn main(
     if (next_vol > 0.05 && next_id > 0.5) {
         var gas_reacted = false;
         if (my_liq.y > 0.05 && my_liq.x > 0.5) {
-            let rx0 = get_reaction(abs(next_id), 512u, abs(my_liq.x), 256u);
-            if (rx0.x != abs(next_id) + 512.0) {
-                if (rx0.x >= 512.0) {
-                    next_id = rx0.x - 512.0;
+            let rx0 = get_reaction(abs(next_id), 0u, abs(my_liq.x), 0u);
+            if (rx0.x != abs(next_id)) {
+                if (is_gas_id(clamp_mat_u(rx0.x))) {
+                    next_id = rx0.x;
                 } else {
                     next_id = 0.0; next_vol = 0.0;
                 }
@@ -640,18 +629,17 @@ fn main(
             if (!step_in_window(ip, nd, win_min)) { continue; }
             let n_sol = get_solid(ip, nd, win_min);
             if (n_sol.y <= 0.0 && abs(n_sol.x) > 0.5) {
-                // Oil-stained rock/surfaces (n_sol.z == 6.0) sustain and feed adjacent Fire (3.0)!
-                if (abs(next_id) == 3.0 && round(n_sol.z) == 6.0) {
+                // Oil-stained rock/steel surfaces (n_sol.z == MAT_OIL) sustain and feed adjacent Fire!
+                if (round(abs(next_id)) == f32(MAT_FIRE) && round(n_sol.z) == f32(MAT_OIL)) {
                     next_vol = min(1.0, next_vol + 0.38);
                     next_sleep = 0.0;
                 }
-                let rx = get_reaction(abs(next_id), 512u, abs(n_sol.x), 0u);
-                if (rx.x != abs(next_id) + 512.0) {
-                    if (round(n_sol.z) == 3.0 && abs(next_id) == 3.0) {
-                        // Fire hitting a [WET] Water-stained block flashes to Steam (1.0)!
-                        next_id = 1.0;
-                    } else if (rx.x >= 512.0) {
-                        next_id = rx.x - 512.0;
+                let rx = get_reaction(abs(next_id), 0u, abs(n_sol.x), 0u);
+                if (rx.x != abs(next_id)) {
+                    if (round(n_sol.z) == f32(MAT_WATER) && round(abs(next_id)) == f32(MAT_FIRE)) {
+                        next_id = f32(MAT_STEAM);
+                    } else if (is_gas_id(clamp_mat_u(rx.x))) {
+                        next_id = rx.x;
                     } else {
                         next_id = 0.0; next_vol = 0.0;
                     }
@@ -661,18 +649,18 @@ fn main(
             }
             let n_liq = get_liquid(ip, nd, win_min);
             if (n_liq.y > 0.05 && n_liq.x > 0.5) {
-                let rx = get_reaction(abs(next_id), 512u, abs(n_liq.x), 256u);
-                if (rx.x != abs(next_id) + 512.0) {
-                    if (rx.x >= 512.0) { next_id = rx.x - 512.0; } else { next_id = 0.0; next_vol = 0.0; }
+                let rx = get_reaction(abs(next_id), 0u, abs(n_liq.x), 0u);
+                if (rx.x != abs(next_id)) {
+                    if (is_gas_id(clamp_mat_u(rx.x))) { next_id = rx.x; } else { next_id = 0.0; next_vol = 0.0; }
                     next_sleep = 0.0;
                     break;
                 }
             }
             let n_gas = get_gas(ip, nd, win_min);
             if (n_gas.y > 0.05 && n_gas.x > 0.5) {
-                let rx = get_reaction(abs(next_id), 512u, abs(n_gas.x), 512u);
-                if (rx.x != abs(next_id) + 512.0) {
-                    if (rx.x >= 512.0) { next_id = rx.x - 512.0; } else { next_id = 0.0; next_vol = 0.0; }
+                let rx = get_reaction(abs(next_id), 0u, abs(n_gas.x), 0u);
+                if (rx.x != abs(next_id)) {
+                    if (is_gas_id(clamp_mat_u(rx.x))) { next_id = rx.x; } else { next_id = 0.0; next_vol = 0.0; }
                     next_sleep = 0.0;
                     break;
                 }
@@ -681,14 +669,14 @@ fn main(
     }
     
     if (my_liq.y > 0.04) {
-        // Water Electrolysis: Water (1.0) carrying > 0.72V electrical charge evolves compressed Hydrogen (9.0)!
-        if (round(abs(my_liq.x)) == 1.0 && my_liq.z > 0.72) {
-            spawn_gas_id = 9.0;
+        // Water Electrolysis: Water (18.0) carrying > 0.72V electrical charge evolves compressed Firedamp (29.0)!
+        if (round(abs(my_liq.x)) == f32(MAT_WATER) && my_liq.z > 0.72) {
+            spawn_gas_id = f32(MAT_FIREDAMP);
             spawn_gas_vol = 1.0;
         } else if (self_vol > 0.05 && abs(self_gas.x) > 0.5) {
-            let rx_self = get_reaction(abs(my_liq.x), 256u, abs(self_gas.x), 512u);
-            if (rx_self.x >= 512.0) {
-                spawn_gas_id = rx_self.x - 512.0; spawn_gas_vol = 1.0;
+            let rx_self = get_reaction(abs(my_liq.x), 0u, abs(self_gas.x), 0u);
+            if (is_gas_id(clamp_mat_u(rx_self.x))) {
+                spawn_gas_id = rx_self.x; spawn_gas_vol = 1.0;
             }
         }
         for (var i = 0u; i < 6u; i++) {
@@ -697,51 +685,51 @@ fn main(
             if (!step_in_window(ip, nd, win_min)) { continue; }
             let n_sol = get_solid(ip, nd, win_min);
             if (n_sol.y <= 0.0 && abs(n_sol.x) > 0.5) {
-                let rx = get_reaction(abs(my_liq.x), 256u, abs(n_sol.x), 0u);
-                let g_prod = select(rx.y, rx.x, rx.x >= 512.0);
-                if (g_prod >= 512.0) {
-                    spawn_gas_id = g_prod - 512.0; spawn_gas_vol = 1.0; break;
+                let rx = get_reaction(abs(my_liq.x), 0u, abs(n_sol.x), 0u);
+                let g_prod = select(rx.y, rx.x, is_gas_id(clamp_mat_u(rx.x)));
+                if (is_gas_id(clamp_mat_u(g_prod))) {
+                    spawn_gas_id = g_prod; spawn_gas_vol = 1.0; break;
                 }
             }
             let n_liq = get_liquid(ip, nd, win_min);
             if (n_liq.y > 0.05) {
-                let rx = get_reaction(abs(my_liq.x), 256u, n_liq.x, 256u);
-                if (rx.x >= 512.0) {
-                    spawn_gas_id = rx.x - 512.0; spawn_gas_vol = 1.0; break;
+                let rx = get_reaction(abs(my_liq.x), 0u, n_liq.x, 0u);
+                if (is_gas_id(clamp_mat_u(rx.x))) {
+                    spawn_gas_id = rx.x; spawn_gas_vol = 1.0; break;
                 }
             }
             let n_gas = get_gas(ip, nd, win_min);
             if (n_gas.y > 0.05) {
-                let rx = get_reaction(abs(my_liq.x), 256u, n_gas.x, 512u);
-                if (rx.x >= 512.0) {
-                    spawn_gas_id = rx.x - 512.0; spawn_gas_vol = 1.0; break;
+                let rx = get_reaction(abs(my_liq.x), 0u, n_gas.x, 0u);
+                if (is_gas_id(clamp_mat_u(rx.x))) {
+                    spawn_gas_id = rx.x; spawn_gas_vol = 1.0; break;
                 }
             }
         }
     } else if (my_sol.y <= 0.0 && abs(my_sol.x) > 0.5) {
-        let is_wet_sol = round(my_sol.z) == 3.0;
+        let is_wet_sol = round(my_sol.z) == f32(MAT_WATER);
         for (var i = 0u; i < 6u; i++) {
             let nd = dirs6[i];
             if (!step_in_window(ip, nd, win_min)) { continue; }
             let n_liq = get_liquid(ip, nd, win_min);
             if (n_liq.y > 0.05) {
-                let rx = get_reaction(abs(my_sol.x), 0u, n_liq.x, 256u);
-                if (rx.x >= 512.0) {
-                    spawn_gas_id = select(rx.x - 512.0, 1.0, is_wet_sol && rx.x == 515.0);
+                let rx = get_reaction(abs(my_sol.x), 0u, n_liq.x, 0u);
+                if (is_gas_id(clamp_mat_u(rx.x))) {
+                    spawn_gas_id = select(rx.x, f32(MAT_STEAM), is_wet_sol && round(rx.x) == f32(MAT_FIRE));
                     spawn_gas_vol = 1.0; break;
                 }
             }
             let n_gas = get_gas(ip, nd, win_min);
             if (n_gas.y > 0.05) {
-                let rx = get_reaction(abs(my_sol.x), 0u, n_gas.x, 512u);
-                if (rx.x >= 512.0) {
-                    spawn_gas_id = select(rx.x - 512.0, 1.0, is_wet_sol && rx.x == 515.0);
+                let rx = get_reaction(abs(my_sol.x), 0u, n_gas.x, 0u);
+                if (is_gas_id(clamp_mat_u(rx.x))) {
+                    spawn_gas_id = select(rx.x, f32(MAT_STEAM), is_wet_sol && round(rx.x) == f32(MAT_FIRE));
                     spawn_gas_vol = 1.0; break;
                 }
             }
         }
     } else {
-        // 4.2. Passive Volatile Outgassing, Pyrophoric Air Ignition & Kelvin-Helmholtz Cyclone Spray Atomization:
+        // 4.2. Passive Cryo Mist & Kelvin-Helmholtz Cyclone Spray Atomization:
         let liq_b1 = get_liquid(ip, down_d, win_min);
         let liq_b2 = get_liquid(ip, vec3<i32>(0, -2, 0), win_min);
         let liq_below = select(liq_b1, liq_b2, liq_b1.y <= 0.16 && liq_b2.y > 0.28 && !is_solid(ip, down_d, win_min));
@@ -750,50 +738,33 @@ fn main(
         if (liq_below.y > 0.18 && shear_xz > 2.45 && (core_suct > 0.28 || self_vel.y > 0.85) && next_vol < 0.86) {
             let lid_s = round(abs(liq_below.x));
             let spray_v = clamp((shear_xz - 2.45) * 0.14 + core_suct * 0.16, 0.08, 0.52);
-            if (lid_s == 2.0) {
-                spawn_gas_id = 3.0; // Lava -> roaring Firenado!
+            if (lid_s == f32(MAT_LAVA)) {
+                spawn_gas_id = f32(MAT_FIRE); // Lava -> roaring Firenado!
                 spawn_gas_vol = spray_v * 1.15;
-            } else if (lid_s == 3.0) {
-                spawn_gas_id = 5.0; // Acid -> corrosive Acid Vapor funnel!
+            } else if (lid_s == f32(MAT_ACID)) {
+                spawn_gas_id = f32(MAT_MIASMA); // Acid -> corrosive Miasma funnel!
                 spawn_gas_vol = spray_v;
-            } else if (lid_s == 8.0) {
-                spawn_gas_id = 11.0; // Toxic Sludge -> green Chlorine tornado!
+            } else if (lid_s == f32(MAT_OIL)) {
+                spawn_gas_id = f32(MAT_FIREDAMP); // Oil -> flammable Firedamp aerosol tornado!
                 spawn_gas_vol = spray_v;
-            } else if (lid_s == 4.0 || lid_s == 7.0 || lid_s == 9.0 || lid_s == 10.0 || lid_s == 11.0 || lid_s == 14.0) {
-                spawn_gas_id = 10.0; // Fuels -> flammable Butane fuel-air aerosol tornado!
-                spawn_gas_vol = spray_v;
-            } else if (lid_s != 12.0) {
-                spawn_gas_id = 1.0; // Water / Cryo / Ambrosia / Blood / Lye -> towering Steam sea-spray waterspout!
+            } else if (lid_s != f32(MAT_MERCURY)) {
+                spawn_gas_id = f32(MAT_STEAM); // Water / Cryo / Ambrosia / Blood -> towering Steam waterspout!
                 spawn_gas_vol = spray_v * 1.18;
             }
-        } else if (core_suct > 0.82 && shear_xz > 4.10 && self_vel.y > 1.35 && next_vol < 0.36 && (next_vol < 0.04 || round(abs(next_id)) == 1.0)) {
+        } else if (core_suct > 0.82 && shear_xz > 4.10 && self_vel.y > 1.35 && next_vol < 0.36 && (next_vol < 0.04 || round(abs(next_id)) == f32(MAT_STEAM))) {
             // Bernoulli adiabatic dew-point condensation along intense low-pressure tornado eyewalls!
-            spawn_gas_id = 1.0;
+            spawn_gas_id = f32(MAT_STEAM);
             spawn_gas_vol = clamp((core_suct - 0.82) * 0.16, 0.04, 0.18);
-        } else if (liq_b1.y > 0.35 && round(abs(liq_b1.x)) == 11.0 && next_vol < 0.32) {
-            spawn_gas_id = 10.0;
-            spawn_gas_vol = 0.04;
-        } else if (liq_b1.y > 0.25 && round(abs(liq_b1.x)) == 15.0 && next_vol < 0.28) {
-            spawn_gas_id = 1.0;
+        } else if (liq_b1.y > 0.25 && round(abs(liq_b1.x)) == f32(MAT_CRYO) && next_vol < 0.28) {
+            spawn_gas_id = f32(MAT_STEAM);
             spawn_gas_vol = 0.035;
-        } else {
-            let sol_below = get_solid(ip, down_d, win_min);
-            if (sol_below.y <= 0.0 && round(abs(sol_below.x)) == 17.0 && next_vol < 0.28) {
-                spawn_gas_id = 12.0;
-                spawn_gas_vol = 0.025;
-            } else if (sol_below.y <= 0.0 && round(abs(sol_below.x)) == 25.0 && my_liq.y < 0.04 && next_vol < 0.35) {
-                spawn_gas_id = 3.0;
-                spawn_gas_vol = 0.85;
-            }
         }
     }
     
     let tau_self = select(clamp(tg_self.x * 2.0, 0.0, 1.35), 0.0, tg_self.x < 0.12);
     if (spawn_gas_vol > 0.0) {
         let sg = round(abs(spawn_gas_id));
-        // Progressive phase-expansion boil-pump: Steam (1), Acid Vapor (5), Hydrogen (9), Chlorine (11) & Acetylene (13)
-        // flash to 1.0 on initial contact and steadily pressurize up to 1.75 under sustained bulk boiling (Fire/Smoke stay <= 1.0)!
-        let is_boil_gas = spawn_gas_vol >= 0.95 && (sg == 1.0 || sg == 5.0 || sg == 9.0 || sg == 11.0 || sg == 13.0);
+        let is_boil_gas = spawn_gas_vol >= 0.95 && (sg == f32(MAT_STEAM) || sg == f32(MAT_FIREDAMP) || sg == f32(MAT_MIASMA));
         if (next_vol < 0.95) {
             next_id = spawn_gas_id;
             next_vol = min(1.0, next_vol + spawn_gas_vol);
@@ -807,15 +778,15 @@ fn main(
     // --- 5. Evaporate, decay and clamp (Chrono-scaled; detonation pulse flashes into Fire!) ---
     let next_props = get_gas_props(next_id);
     let under_roof = is_solid(ip, up_d, win_min) || is_solid(ip, vec3<i32>(0, 2, 0), win_min);
-    let eff_decay = select(next_props.decay, next_props.decay * 0.42, under_roof && (abs(next_id) == 4.0 || abs(next_id) == 1.0)) * tau_self;
+    let eff_decay = select(next_props.decay, next_props.decay * 0.42, under_roof && (round(abs(next_id)) == f32(MAT_SMOKE) || round(abs(next_id)) == f32(MAT_STEAM))) * tau_self;
     next_vol = max(0.0, next_vol - eff_decay);
 
-    if (self_vel.w >= 4.3 || (abs(self_vel.w) > 2.05 && round(abs(next_id)) == 13.0 && next_vol > 0.10)) {
-        next_id = 3.0; // Detonated explosive or shock-ignited Acetylene flashes into Fire!
+    if (self_vel.w >= 4.3 || (abs(self_vel.w) > 2.05 && round(abs(next_id)) == f32(MAT_FIREDAMP) && next_vol > 0.10)) {
+        next_id = f32(MAT_FIRE); // Detonated explosive or shock-ignited Firedamp flashes into Fire!
         next_vol = 0.92;
         next_sleep = 0.0;
-    } else if (abs(next_id) == 3.0 && next_vol > 0.0 && next_vol < 0.22) {
-        next_id = 4.0; // Dying Fire plume turns into rising Smoke without creating excess volume!
+    } else if (round(abs(next_id)) == f32(MAT_FIRE) && next_vol > 0.0 && next_vol < 0.22) {
+        next_id = f32(MAT_SMOKE); // Dying Fire plume turns into rising Smoke without creating excess volume!
         next_vol = min(0.24, next_vol + 0.04);
     } else if (next_vol < 0.01) {
         next_vol = 0.0;
@@ -855,7 +826,7 @@ fn main(
                     next_age = 0.0;
                     next_sleep = 0.0;
                     break;
-                } else if (dg < r_vac && (!is_star_g || round(abs(next_id)) != 3.0)) {
+                } else if (dg < r_vac && (!is_star_g || round(abs(next_id)) != f32(MAT_FIRE))) {
                     next_vol *= mix(select(0.76, 0.82, is_star_g), 0.96, dg / r_vac);
                     if (next_vol < 0.015) {
                         next_id = 0.0;

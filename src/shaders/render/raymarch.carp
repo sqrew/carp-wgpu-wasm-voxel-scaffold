@@ -89,8 +89,9 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
         if (in_liq) {
             let start_w = ray_p - floor(ray_p / 160.0) * 160.0;
             let start_ip = vec3<i32>(clamp(start_w, vec3<f32>(0.0), vec3<f32>(159.0)));
-            let s_lid = max(1u, resolve_liquid_id(start_w, start_ip));
-            let smat = materials[s_lid + 256u];
+            let raw_slid = resolve_liquid_id(start_w, start_ip);
+            let s_lid = select(MAT_WATER, raw_slid, is_liquid_id(raw_slid));
+            let smat = materials[s_lid];
             let sopt = get_liquid_optics(s_lid, vec3<f32>(smat.r, smat.g, smat.b));
             meniscus_sigma = sopt.sigma_ext;
             meniscus_caustic = sopt.caustic_tint;
@@ -260,8 +261,8 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
 
             if (liq_val.g > 0.05) {
                 let liq_id_u = resolve_liquid_id(wrapped_p, ip_cell);
-                if (liq_id_u >= 1u) {
-                let mat = materials[liq_id_u + 256u];
+                if (is_liquid_id(liq_id_u)) {
+                let mat = materials[liq_id_u];
                 let base_liq = vec3<f32>(mat.r, mat.g, mat.b);
                 let opt = get_liquid_optics(liq_id_u, base_liq);
                 let v_liq = textureSampleLevel(vel_texture, voxel_sampler, uvw, 0.0);
@@ -318,13 +319,13 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                         spec_glint += vec3<f32>(1.0, 0.97, 0.90) * (tight_s * 1.95 + broad_s) * f_att_m;
                     }
 
-                    if (liq_id_u == 12u) {
-                        // Mercury (12): Liquid-chrome T-1000 mirror reflectance!
+                    if (liq_id_u == MAT_MERCURY) {
+                        // Mercury (25): Liquid-chrome T-1000 mirror reflectance!
                         let chrome_tint = vec3<f32>(0.86, 0.90, 0.96);
                         refl_env = (refl_env + light_env * 0.38) * chrome_tint;
                         spec_glint *= chrome_tint * 1.45;
                     } else if (opt.thin_film > 0.01) {
-                        // Thin-film rainbow interference on Crude Oil / Diesel / Kerosene / Ambrosia!
+                        // Thin-film rainbow interference on Oil / Ambrosia!
                         let rainbow = 0.52 + 0.48 * cos(ndv * 15.0 + rip_w * 5.2 + vec3<f32>(0.0, 2.094, 4.188));
                         refl_env *= mix(vec3<f32>(1.0), rainbow * 1.35, opt.thin_film);
                         spec_glint *= mix(vec3<f32>(1.0), rainbow * 1.20, opt.thin_film * 0.65);
@@ -332,14 +333,14 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
 
                     // Capillary shoreline meniscus rim where liquid laps against rock walls/ledges!
                     var shore_foam = vec3<f32>(0.0);
-                    if (dist < 0.28 && liq_id_u != 2u && liq_id_u != 12u) {
+                    if (dist < 0.28 && liq_id_u != MAT_LAVA && liq_id_u != MAT_MERCURY) {
                         let rim_m = smoothstep(0.28, 0.02, dist) * (0.62 + 0.38 * rip_w);
                         let foam_col = mix(vec3<f32>(0.90, 0.96, 1.0), base_liq + vec3<f32>(0.45), 0.35);
                         shore_foam = foam_col * max(light_env, vec3<f32>(0.18)) * rim_m * 0.32;
                     }
 
                     var surf_refl = refl_env * fres + spec_glint + shore_foam;
-                    if (liq_id_u == 2u) {
+                    if (liq_id_u == MAT_LAVA) {
                         surf_refl *= 0.22;
                     }
 
@@ -352,11 +353,11 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                         meniscus_ior = select(0.75, opt.ior_eta, opt.ior_eta > 0.01);
                         meniscus_sky = m_sky;
                         meniscus_refl_saved = surf_refl;
-                        meniscus_fres_saved = select(fres, 0.0, liq_id_u == 2u);
+                        meniscus_fres_saved = select(fres, 0.0, liq_id_u == MAT_LAVA);
                     }
 
                     in_scatter_rgb += trans_rgb * surf_refl;
-                    if (liq_id_u != 2u) {
+                    if (liq_id_u != MAT_LAVA) {
                         trans_rgb *= (1.0 - fres);
                     }
 
@@ -381,7 +382,7 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                 if (is_lum_liq) {
                     let base_glow = base_liq * max(1.0, mat.a * 0.65);
                     let l_fade = smoothstep(34.0, 7.0, t);
-                    if (liq_id_u == 2u && l_fade > 0.01) {
+                    if (liq_id_u == MAT_LAVA && l_fade > 0.01) {
                         // Lava: dark cooling basaltic crust plates + white-hot magma fissures!
                         let m_sp = sample_spectral_3d(p * 8.5 + vec3<f32>(u.time * 0.32, -u.time * 0.20, u.time * 0.26));
                         let crust_thresh = 0.14 + clamp(l_spd * 0.25, 0.0, 0.38);
@@ -397,12 +398,12 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                     } else {
                         vol_radiance = base_glow * select(0.55, 1.0, opt.ior_eta < 0.01);
                     }
-                } else if (liq_id_u == 12u) {
+                } else if (liq_id_u == MAT_MERCURY) {
                     vol_radiance = opt.scatter_col * max(light_env, vec3<f32>(0.16));
                 }
 
                 // True aerated whitewater spray ONLY on broken air-mixed crests/waterfalls/waterspouts (liq_val.g < 0.68 && l_spd > 1.85), never clouding deep pools!
-                if (l_spd > 1.85 && liq_val.g < 0.68 && liq_id_u != 2u && liq_id_u != 12u) {
+                if (l_spd > 1.85 && liq_val.g < 0.68 && liq_id_u != MAT_LAVA && liq_id_u != MAT_MERCURY) {
                     let aer = smoothstep(0.68, 0.18, liq_val.g) * smoothstep(1.85, 4.2, l_spd);
                     let bub = sample_spectral_3d(p * 9.5 + vec3<f32>(0.0, -u.time * 2.2, u.time * 0.85));
                     let foam = aer * smoothstep(-0.10, 0.45, bub.r * 0.65 + bub.a * 0.55);
@@ -446,22 +447,22 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                     }
                 }
                 let gid = resolve_gas_id(p_gas);
-                if (gid >= 1u && bh_gas_vac > 0.02) {
+                if (is_gas_id(gid) && bh_gas_vac > 0.02) {
                     let sp2 = sample_spectral_3d(p * 6.8 + vec3<f32>(u.time * 0.45, -u.time * 1.35, 0.0));
                     let dens_mod = clamp(0.74 + 0.56 * (sp1.a * 0.60 + sp2.r * 0.40), 0.25, 1.48) * smoothstep(0.032, 0.36, gas_val.g) * bh_gas_vac;
-                    let mat = materials[gid + 512u];
+                    let mat = materials[gid];
                     var gas_color = vec3<f32>(mat.r, mat.g, mat.b);
                     var absorb = mat.density;
                     let v_gas = textureSampleLevel(vel_texture, voxel_sampler, uvw_gas, 0.0);
                     let g_spd = length(v_gas.xyz);
                     let p_adv = p_gas - v_gas.xyz * 1.65;
 
-                    if (gid == 3u) {
+                    if (gid == MAT_FIRE) {
                         let flicker = sin(u.time * 15.0 + dot(p_adv, vec3<f32>(3.4, 2.6, 3.4))) * 0.15 + 0.85;
                         let blowtorch = 1.0 + clamp(g_spd * 0.28, 0.0, 0.75);
                         gas_color = vec3<f32>(mat.r, mat.g * flicker, mat.b + clamp(g_spd * 0.08, 0.0, 0.32)) * blowtorch;
                         absorb = mat.density * flicker * (1.0 + clamp(g_spd * 0.18, 0.0, 0.45));
-                    } else if (gid == 4u || gid == 1u) {
+                    } else if (gid == MAT_SMOKE || gid == MAT_STEAM) {
                         let billow = clamp(0.55 + 0.42 * (sp1.a * 0.55 + sp2.g * 0.45), 0.15, 1.05);
                         let g_gi = max(vec3<f32>(0.0), textureSampleLevel(light_texture, voxel_sampler, uvw_gas, 0.0).rgb);
                         var g_flash = vec3<f32>(0.0);
@@ -792,8 +793,8 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                     emissive = smat_b.emissive_base * mix(1.0, lum_sculpt, clamp(detail_fade * 1.15, 0.0, 1.0));
                     // Luminescent crystals/ores bleed intense inner light through stress fissures!
                     emissive += smat_b.emissive_base * crack_core * (1.25 + 1.5 * strain);
-                    if (mat_id_u == 18u) {
-                        // Abyssal Seal (18): ancient pulsing 24k golden runic veins etched across dark violet stone!
+                    if (mat_id_u == MAT_SEAL) {
+                        // Abyssal Seal (16): ancient pulsing 24k golden runic veins etched across dark violet stone!
                         let rg = abs(fract(p.x * 0.28 + sin(p.z * 0.36) * 0.35) - 0.5) + abs(fract(p.z * 0.28 - cos(p.x * 0.36) * 0.35) - 0.5);
                         let rvein = smoothstep(0.16, 0.03, abs(rg - 0.42)) * (0.70 + 0.30 * sin(u.time * 2.4 + p.x * 0.4 + p.z * 0.4));
                         emissive += vec3<f32>(1.75, 1.22, 0.26) * rvein;
@@ -840,11 +841,16 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                 let raw_h = -cur_rd + spec_l_dir;
                 let h_vec = raw_h / max(length(raw_h), 0.001);
                 let gi_spec_tint = mix(vec3<f32>(0.92, 0.96, 1.0), clamp(pos_gi_base * 1.25, vec3<f32>(0.2), vec3<f32>(1.6)), clamp(sh1_kappa, 0.0, 0.75));
-                if (mat_id_u == 5u) {
+                if (mat_id_u == MAT_GOLD) {
                     let n_dot_h = max(dot(normal, h_vec), 0.0);
                     let spec_mod = 0.58 + 1.65 * surf_imp.spec_glint;
                     let glint = pow(n_dot_h, 9.0) * spec_mod;
                     gold_spec += vec3<f32>(1.45, 1.12, 0.28) * (glint * min(length(total_light), 2.4) + 0.08);
+                } else if (mat_id_u == MAT_STEEL) {
+                    let n_dot_h = max(dot(normal, h_vec), 0.0);
+                    let spec_mod = 0.58 + 1.65 * surf_imp.spec_glint;
+                    let glint = pow(n_dot_h, 14.0) * spec_mod;
+                    gold_spec += vec3<f32>(0.90, 0.96, 1.06) * (glint * min(length(total_light), 2.4) + 0.05);
                 } else if (surf_imp.spec_glint > 0.002) {
                     let micro_spec = surf_imp.spec_glint * pow(max(dot(normal, h_vec), 0.0), 14.0) * min(length(total_light), 2.2);
                     gold_spec += mix(gi_spec_tint, base_color + vec3<f32>(0.32), 0.40) * micro_spec;

@@ -39,7 +39,7 @@ fn resolve_far_surface_mat(p: vec3<f32>, raw_n: vec3<f32>) -> FarMatSample {
                 let tc = vec3<i32>(clamp(wq, vec3<f32>(0.0), vec3<f32>(159.0)));
                 let tv = textureLoad(far_solid_texture, tc, 0);
                 let cid = u32(round(abs(tv.r)));
-                if (cid >= 1u && cid <= 255u) {
+                if (cid >= 1u && cid <= 31u) {
                     let w = wx * wy * wz;
                     let m = materials[cid];
                     let mc = vec3<f32>(m.r, m.g, m.b);
@@ -78,7 +78,7 @@ fn resolve_far_surface_mat(p: vec3<f32>, raw_n: vec3<f32>) -> FarMatSample {
                 let tc3 = vec3<i32>(clamp(w3, vec3<f32>(0.0), vec3<f32>(159.0)));
                 let tv3 = textureLoad(far_solid_texture, tc3, 0);
                 let cid3 = u32(round(abs(tv3.r)));
-                if (cid3 >= 1u && cid3 <= 255u) {
+                if (cid3 >= 1u && cid3 <= 31u) {
                     let d2 = f32(kx * kx + ky * ky + kz * kz);
                     if (d2 < min_d2) {
                         min_d2 = d2;
@@ -100,41 +100,47 @@ fn eval_far_sky_exposure(p: vec3<f32>, raw_n: vec3<f32>, far_max_y: f32) -> f32 
     let base_sky = clamp((p.y + 8.0) / 22.0, 0.0, 1.0);
     if (base_sky <= 0.002) { return 0.0; }
 
-    let up_dir = normalize(vec3<f32>(raw_n.x * 0.45, 1.0, raw_n.z * 0.45));
+    let up_dir = normalize(vec3<f32>(raw_n.x * 0.32, max(raw_n.y, 0.65) + 0.55, raw_n.z * 0.32));
     var sky_trans: f32 = 1.0;
-    var t_sky: f32 = 4.2;
-    for (var s = 0; s < 6; s = s + 1) {
+    var t_sky: f32 = 2.2;
+    for (var s = 0; s < 10; s = s + 1) {
         let q = p + up_dir * t_sky;
         if (q.y >= far_max_y - 6.0) { break; }
         let d_f = sample_far_sdf(q);
-        if (d_f < 0.85) {
-            sky_trans = sky_trans * smoothstep(-3.6, 0.85, d_f);
-            if (sky_trans < 0.03) {
+        if (d_f < 2.2) {
+            let occ_step = smoothstep(-2.2, 2.2, d_f);
+            sky_trans = sky_trans * (occ_step * occ_step);
+            if (sky_trans < 0.015) {
                 sky_trans = 0.0;
                 break;
             }
         }
-        t_sky = t_sky + clamp(d_f * 0.72, 4.5, 22.0);
-        if (t_sky > 96.0) { break; }
+        t_sky = t_sky + clamp(d_f * 0.55, 2.6, 16.0);
+        if (t_sky > 128.0) { break; }
     }
     return base_sky * sky_trans;
 }
 
 fn eval_far_shadow(p: vec3<f32>, light_dir: vec3<f32>, far_min: vec3<f32>, far_max: vec3<f32>) -> f32 {
     var res: f32 = 1.0;
-    var ts: f32 = 4.2;
-    for (var i = 0; i < 10; i = i + 1) {
+    var ts: f32 = 0.85;
+    var ph: f32 = 1e20;
+    for (var i = 0; i < 16; i = i + 1) {
         let q = p + light_dir * ts;
         if (any(q < far_min) || any(q > far_max)) { break; }
-        let h = sample_far_sdf(q) * 0.65;
-        if (h < 0.18) {
-            return 0.06;
+        let raw_d = sample_far_sdf(q);
+        let h = raw_d * 0.62;
+        if (raw_d < 0.08) {
+            return 0.05;
         }
-        res = min(res, 10.0 * h / ts);
-        ts = ts + clamp(h, 2.4, 20.0);
-        if (ts > 148.0) { break; }
+        let y = (h * h) / (2.0 * ph);
+        let d = sqrt(max(0.0, h * h - y * y));
+        res = min(res, 16.0 * d / max(0.08, ts - y));
+        ph = max(h, 0.02);
+        ts = ts + clamp(h, 1.35, 16.0);
+        if (ts > 180.0) { break; }
     }
-    return clamp(res * res * (3.0 - 2.0 * res), 0.06, 1.0);
+    return clamp(res * res * (3.0 - 2.0 * res), 0.05, 1.0);
 }
 
 fn shade_far_clipmap_hit(
@@ -163,7 +169,7 @@ fn shade_far_clipmap_hit(
     // Subtle procedural triplanar rock cleavage & grain so 4m vistas retain crisp geological relief!
     let sp_m1 = sample_spectral_3d(p * 0.42);
     let sp_m2 = sample_spectral_3d(p * 1.35 + sp_m1.rgb * 0.8);
-    let bump_fade = smoothstep(300.0, 82.0, t_hit) * select(0.24, 0.06, mat_id_u == 26u || mat_id_u == 9u || mat_id_u == 18u);
+    let bump_fade = smoothstep(300.0, 82.0, t_hit) * select(0.24, 0.06, mat_id_u == MAT_FOLIAGE || mat_id_u == MAT_GLASS || mat_id_u == MAT_SEAL || mat_id_u == MAT_STEEL);
     let tan_b = (sp_m1.rgb * 0.65 + sp_m2.gbr * 0.35);
     let normal = normalize(raw_normal + (tan_b - raw_normal * dot(tan_b, raw_normal)) * bump_fade);
 
@@ -174,25 +180,33 @@ fn shade_far_clipmap_hit(
     let diffuse = max(dot(normal, light_dir), 0.0);
     var sha: f32 = 1.0;
     if (sun_intensity > 0.002 && diffuse > 0.001) {
-        sha = eval_far_shadow(p + raw_normal * 2.6, light_dir, far_min, far_max);
+        sha = eval_far_shadow(p + raw_normal * 1.35, light_dir, far_min, far_max);
     }
 
     let moon_dir = -light_dir;
     let moon_intensity = clamp(-u.sun_dir.y * 4.0, 0.0, 1.0) * 0.15 * sky_exp;
     let moon_light = vec3<f32>(0.7, 0.8, 1.0) * max(dot(normal, moon_dir), 0.0) * moon_intensity;
 
-    // 2-tap macro canyon / archway Ambient Occlusion
-    let ao1 = clamp(sample_far_sdf(p + raw_normal * 3.6) / 3.6, 0.0, 1.0);
-    let ao2 = clamp(sample_far_sdf(p + raw_normal * 9.5) / 9.5, 0.0, 1.0);
-    let ao = clamp(0.32 + 0.38 * ao1 + 0.30 * ao2, 0.25, 1.0);
+    // 3-tap multi-scale ledge/archway/gorge Ambient Occlusion + spectral micro-cavity (matching L0 shadow depth!)
+    let d_ao1 = sample_far_sdf(p + raw_normal * 2.6);
+    let d_ao2 = sample_far_sdf(p + raw_normal * 6.5);
+    let d_ao3 = sample_far_sdf(p + raw_normal * 15.0);
+    let occ1 = clamp((2.6 - d_ao1) / 2.6, 0.0, 1.0);
+    let occ2 = clamp((6.5 - d_ao2) / 6.5, 0.0, 1.0);
+    let occ3 = clamp((15.0 - d_ao3) / 15.0, 0.0, 1.0);
+    let macro_ao = clamp(1.0 - (occ1 * 0.52 + occ2 * 0.36 + occ3 * 0.26), 0.04, 1.0);
+    let micro_cav = clamp(0.48 - sp_m1.a * 0.65 - sp_m2.g * 0.35, 0.0, 1.0);
+    let ao = macro_ao * mix(1.0, 0.58, micro_cav * smoothstep(280.0, 75.0, t_hit));
 
+    // Match L0's negative-GI alcove shadow-flood across the 80m clipmap seam
+    let shadow_pocket = mix(0.44, 1.0, clamp(sky_exp * 0.78 + sha * diffuse * 0.45, 0.0, 1.0));
     let hemi = clamp(normal.y * 0.5 + 0.5, 0.0, 1.0);
-    let cave_amb_col = mix(vec3<f32>(0.028, 0.032, 0.048), vec3<f32>(0.052, 0.062, 0.088), hemi);
-    let ambient = mix(cave_amb_col, mix(gnd_amb_col, sky_amb_col, hemi), sky_exp) * ao;
+    let cave_amb_col = mix(vec3<f32>(0.022, 0.026, 0.040), vec3<f32>(0.046, 0.055, 0.078), hemi);
+    let ambient = mix(cave_amb_col, mix(gnd_amb_col, sky_amb_col, hemi) * shadow_pocket, sky_exp) * ao;
     let direct = vec3<f32>(1.0, 0.95, 0.85) * diffuse * sha * sun_intensity;
 
     var emissive = fmat.emissive;
-    if (mat_id_u == 18u) {
+    if (mat_id_u == MAT_SEAL) {
         let rg = abs(fract(p.x * 0.28 + sin(p.z * 0.36) * 0.35) - 0.5) + abs(fract(p.z * 0.28 - cos(p.x * 0.36) * 0.35) - 0.5);
         let rvein = smoothstep(0.18, 0.03, abs(rg - 0.42)) * (0.70 + 0.30 * sin(u.time * 2.4 + p.x * 0.4 + p.z * 0.4));
         emissive += vec3<f32>(1.75, 1.22, 0.26) * rvein;
@@ -203,9 +217,12 @@ fn shade_far_clipmap_hit(
     let total_light = max(vec3<f32>(0.0), direct + ambient + moon_light);
 
     var spec = vec3<f32>(0.0);
-    if (mat_id_u == 5u) {
+    if (mat_id_u == MAT_GOLD) {
         let h_v = normalize(-cur_rd + light_dir + vec3<f32>(0.0001));
         spec = vec3<f32>(1.35, 1.05, 0.26) * pow(max(dot(normal, h_v), 0.0), 9.0) * min(length(total_light), 2.2);
+    } else if (mat_id_u == MAT_STEEL) {
+        let h_v = normalize(-cur_rd + light_dir + vec3<f32>(0.0001));
+        spec = vec3<f32>(0.88, 0.94, 1.04) * pow(max(dot(normal, h_v), 0.0), 12.0) * min(length(total_light), 2.2);
     }
 
     return albedo * total_light + emissive + spec;
