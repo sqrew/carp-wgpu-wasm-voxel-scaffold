@@ -437,12 +437,11 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
             if (gas_val.g > 0.032) {
                 var bh_gas_vac: f32 = 1.0;
                 if (bh_mask != 0u) {
-                    bh_gas_vac = 0.36;
                     for (var bkg: u32 = 0u; bkg < 4u; bkg = bkg + 1u) {
                         if ((bh_mask & (1u << bkg)) != 0u) {
                             let bpg = u.bh_pos[bkg];
                             let rsg = abs(bpg.w);
-                            bh_gas_vac = min(bh_gas_vac, smoothstep(rsg * 2.6 + 0.8, rsg * 9.5 + 3.5, length(p - bpg.xyz)) * 0.36);
+                            bh_gas_vac = min(bh_gas_vac, smoothstep(rsg * 2.2 + 0.6, rsg * 11.2 + 3.2, length(p - bpg.xyz)));
                         }
                     }
                 }
@@ -534,20 +533,20 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                             let e2_d = cross(n_disk, e1_d);
                             let ring_k = select(0.0, floor(bc.w / 6.2831853), bc.w >= 6.28);
                             let ring_env = clamp(ring_k / 54.0, 0.0, 1.0);
-                            if (ring_env > 0.005) {
-                                // Post-Merger $m=2$ Quadrupole Gravitational-Wave Ringdown Ripple!
-                                let r_gw = rs * 1.45 + (1.0 - ring_env) * (rs * 9.5 + 12.5);
-                                let gw_shell = exp(-pow((rb - r_gw) / 1.55, 2.0)) * ring_env;
-                                if (gw_shell > 0.015) {
+                            let ring_fl = ring_env * ring_env;
+                            if (ring_env > 0.01) {
+                                // Pure Transparent Schlieren $m=2$ Quadrupole Gravitational-Wave Lensing Ripple (zero milky fog, tapered smoothly inside `edge_w`!)
+                                let r_gw = rs * 1.50 + (1.0 - ring_env) * (rs * 6.2 + 1.8);
+                                let gw_shell = exp(-pow((rb - r_gw) / 0.62, 2.0)) * ring_env * (edge_w * edge_w);
+                                if (gw_shell > 0.01) {
                                     let gw_phi = atan2(dot(rel_b, e2_d), dot(rel_b, e1_d));
                                     let gw_quad = cos(2.0 * gw_phi - u.time * 26.0);
-                                    cur_rd = normalize(cur_rd + perp_in * (gw_shell * gw_quad * 0.075 * step_len * cam_safe));
-                                    let gw_tint = mix(vec3<f32>(0.72, 1.05, 1.95), vec3<f32>(1.85, 1.25, 0.65), 0.5 + 0.5 * gw_quad);
-                                    in_scatter_rgb += trans_rgb * gw_tint * (gw_shell * (0.55 + 0.45 * abs(gw_quad)) * 0.42 * step_len);
+                                    cur_rd = normalize(cur_rd + perp_in * (gw_shell * gw_quad * 0.058 * step_len * cam_safe));
+                                    in_scatter_rgb += trans_rgb * vec3<f32>(0.90, 1.10, 1.65) * (gw_shell * ring_fl * 0.018 * step_len);
                                 }
                             }
                             let disk_outer = rs * select(6.2, 8.5, is_pinch);
-                            let pinch_boost = select(1.0 + ring_env * 1.65, 2.8, is_pinch);
+                            let pinch_boost = select(1.0 + ring_fl * 0.38, 2.8, is_pinch);
                             let tint_arc = max(bc.rgb, vec3<f32>(0.55, 0.35, 0.92));
 
                             // 1. Watertight Analytical Geodesic-Plane Accretion Disk Crossing (0 step-aliasing, 0 Moire rings!)
@@ -589,7 +588,7 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                                         let disk_alpha = clamp(r_prof * fil * graze_boost * 0.82, 0.0, 0.95);
                                         let disk_emit = disk_col * (disk_alpha * beam * pinch_boost * 1.48);
                                         in_scatter_rgb += trans_rgb * disk_emit;
-                                        trans_rgb *= (1.0 - disk_alpha * 0.90);
+                                        trans_rgb *= (1.0 - disk_alpha * 0.76);
                                     }
                                 }
                             } else if (abs(h0) < rs * 0.085 && abs(dot(next_rd, n_disk)) < 0.20) {
@@ -634,7 +633,7 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                                     let j_core = exp(-(rho_j * rho_j) / max(jet_rad * jet_rad, 0.0004));
                                     let j_len = smoothstep(jet_reach, rs * 1.25, abs_h) * smoothstep(rs * 0.88, rs * 1.40, abs_h);
                                     let j_curl = 0.65 + 0.45 * sample_curl_3d(p * 3.8 - n_disk * sign(h0) * (u.time * 9.5)).b;
-                                    let j_gain = select(0.26 + ring_env * 3.4, 5.2, is_pinch);
+                                    let j_gain = select(0.26 + ring_fl * 2.2, 5.2, is_pinch);
                                     let j_col = mix(tint_arc, vec3<f32>(0.82, 0.95, 1.58), 0.72);
                                     in_scatter_rgb += trans_rgb * j_col * (j_core * j_len * j_curl * j_gain * step_len / max(rs, 0.30));
                                 }
