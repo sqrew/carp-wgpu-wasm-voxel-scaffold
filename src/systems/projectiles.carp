@@ -1,0 +1,284 @@
+;; =============================================================================
+;; projectiles.carp — Async GPU `ProjHit` Resolver & Spatial Impact Coalescer
+;;   Drains the 64-slot race-free `ProjHit` ring populated by `particle-compute`
+;;   (`0.000 ms` per-frame CPU flight cost!) and executes exact `WandSystem`
+;;   SDF carves, CA reagent injections, elemental creature reactions, Linker
+;;   payloads (`Impact`, `Timer`, `Expire`, `Bounce`), `Chakram` catch refunds,
+;;   and `Pym / Massive / Long Shot / FX4 / Impart / Explosive / Blink` runes.
+;; =============================================================================
+
+(defmodule ProjectileSystem
+  ;; Fast-path creature damage + CA reagent deposit when `frame-carves >= 8`
+  ;; (prevents 20-pellet buckshot blasts from running 20 redundant CPU `World.edit-sdf!` passes in 1 frame!)
+  (defn apply-coalesced-pellet-hit! [state world ps ecs hx hy hz dx dy dz wid bmat iwid imat brad dmg-m blast-m fxp]
+    (let [payload (WandSystem.get-coupled-payload wid bmat iwid imat)
+          inv (WandSystem.fx-inv fxp)
+          kb-sign (if (> inv 0) (- 0.0f (WandSystem.inv-scale inv)) 1.0f)
+          base-r (Float.clamp 0.10f 1.0f @(SpellPayload.radius &payload))
+          sz-scale (Float.clamp 0.70f 5.50f (/ brad base-r))
+          vol-scale (Float.clamp 0.75f 6.00f (* sz-scale blast-m))
+          sp-mat @(SpellPayload.spawn-mat &payload)
+          sp-rad (Float.clamp 0.0f 6.50f (* @(SpellPayload.spawn-rad &payload) vol-scale))
+          kb (* (* @(SpellPayload.knockback &payload) blast-m) kb-sign)
+          etag @(SpellPayload.elem-tag &payload)
+          blast-r (Float.clamp 1.15f 5.50f (* 1.35f (Float.clamp 0.90f 3.5f (* 0.5f (+ 1.0f vol-scale)))))]
+      (do
+        (when (and (> (Float.abs sp-mat) 0.5f) (> sp-rad 0.05f))
+          (WandSystem.inject-gpu-reagent! state hx (+ hy 0.18f) hz (* sp-rad 0.85f) sp-mat 0.72f))
+        (WandSystem.apply-impact-forces-and-reactions-scaled! state world ps ecs
+          hx hy hz dx dy dz kb blast-r etag wid bmat dmg-m)
+        (when (>= iwid 0)
+          (let [ietag (WandSystem.mat-elem-tag imat iwid)]
+            (WandSystem.apply-impact-forces-and-reactions-scaled! state world ps ecs
+              hx hy hz dx dy dz 0.0f blast-r ietag iwid imat (* 0.55f dmg-m)))))))
+
+  (defn drain-hits! [state]
+    (let [cnt (gpu-readback-pop-proj-hit-count)]
+      (when (> cnt 0)
+        (let [world (EngineState.world state)
+              ps (EngineState.particles state)
+              ecs (EngineState.ecs-world state)
+              wb (EngineState.wands state)
+              pb (EngineState.projectiles state)
+              fc @(EngineState.frame-count state)
+              p-gen (ProjectileBank.gen pb)
+              p-alive (ProjectileBank.alive pb)
+              p-fac (ProjectileBank.faction pb)
+              p-wid (ProjectileBank.wid pb)
+              p-bmat (ProjectileBank.bmat pb)
+              p-biw (ProjectileBank.biw pb)
+              p-bim (ProjectileBank.bim pb)
+              p-rad (ProjectileBank.rad pb)
+              p-dmg (ProjectileBank.dmg pb)
+              p-bls (ProjectileBank.blast pb)
+              p-spl (ProjectileBank.split pb)
+              p-lgt (ProjectileBank.light pb)
+              p-sty (ProjectileBank.style pb)
+              p-hom (ProjectileBank.homing pb)
+              p-fx1 (ProjectileBank.fx1 pb)
+              p-fx2 (ProjectileBank.fx2 pb)
+              p-fx3 (ProjectileBank.fx3 pb)
+              p-fx4 (ProjectileBank.fx4 pb)
+              p-tkind (ProjectileBank.tkind pb)
+              p-tpack (ProjectileBank.tpack pb)
+              p-tfx1 (ProjectileBank.tfx1 pb)
+              p-tfx2 (ProjectileBank.tfx2 pb)
+              p-tfx3 (ProjectileBank.tfx3 pb)
+              p-tfx4 (ProjectileBank.tfx4 pb)
+              frame-expls 0
+              frame-blinks 0
+              frame-bnc-trigs 0
+              frame-carves 0]
+          (do
+            (for [k 0 cnt]
+              (let [slot (gpu-proj-hit-slot k)
+                    evt (gpu-proj-hit-evt k)
+                    wall-i (gpu-proj-hit-wall k)
+                    gen (gpu-proj-hit-gen k)]
+                (when (and (>= slot 0)
+                           (and (< slot 8192)
+                                (and @(Array.unsafe-nth p-alive slot)
+                                     (= gen @(Array.unsafe-nth p-gen slot)))))
+                  (let [hx (gpu-proj-hit-px k)
+                        hy (gpu-proj-hit-py k)
+                        hz (gpu-proj-hit-pz k)
+                        vx (gpu-proj-hit-vx k)
+                        vy (gpu-proj-hit-vy k)
+                        vz (gpu-proj-hit-vz k)
+                        target (gpu-proj-hit-target k)
+                        dist-dm (gpu-proj-hit-dist-dm k)
+                        cur-dist-m (* 0.1f (Float.from-int dist-dm))
+                        wall-hit? (= wall-i 1)
+                        spd (Float.sqrt (+ (+ (* vx vx) (* vy vy)) (* vz vz)))
+                        inv-s (if (> spd 0.01f) (/ 1.0f spd) 0.0f)
+                        dx (if (> spd 0.01f) (* vx inv-s) 0.0f)
+                        dy (if (> spd 0.01f) (* vy inv-s) 1.0f)
+                        dz (if (> spd 0.01f) (* vz inv-s) 0.0f)
+                        faction @(Array.unsafe-nth p-fac slot)
+                        wid @(Array.unsafe-nth p-wid slot)
+                        bmat @(Array.unsafe-nth p-bmat slot)
+                        biw @(Array.unsafe-nth p-biw slot)
+                        bim @(Array.unsafe-nth p-bim slot)
+                        brad @(Array.unsafe-nth p-rad slot)
+                        base-dmg @(Array.unsafe-nth p-dmg slot)
+                        bblast @(Array.unsafe-nth p-bls slot)
+                        bspl @(Array.unsafe-nth p-spl slot)
+                        blgt @(Array.unsafe-nth p-lgt slot)
+                        bsty @(Array.unsafe-nth p-sty slot)
+                        bhom @(Array.unsafe-nth p-hom slot)
+                        fxp @(Array.unsafe-nth p-fx1 slot)
+                        fx2-cur @(Array.unsafe-nth p-fx2 slot)
+                        fx3-cur @(Array.unsafe-nth p-fx3 slot)
+                        fx4-cur @(Array.unsafe-nth p-fx4 slot)
+                        tkind @(Array.unsafe-nth p-tkind slot)
+                        tpack @(Array.unsafe-nth p-tpack slot)
+                        tfx1 @(Array.unsafe-nth p-tfx1 slot)
+                        tfx2 @(Array.unsafe-nth p-tfx2 slot)
+                        tfx3 @(Array.unsafe-nth p-tfx3 slot)
+                        tfx4 @(Array.unsafe-nth p-tfx4 slot)
+                        szm (WandSystem.fx2-szm fx2-cur)
+                        szs (WandSystem.fx2-szs fx2-cur)
+                        mas (WandSystem.fx3-mas fx3-cur)
+                        lsm (WandSystem.fx3-lsm fx3-cur)
+                        lss (WandSystem.fx3-lss fx3-cur)
+                        bdmg (if (> lsm 0)
+                               (* base-dmg (WandSystem.longshot-dmg-mul lsm lss cur-dist-m))
+                               base-dmg)
+                        blk (WandSystem.fx-blk fxp)
+                        exp (WandSystem.fx-exp fxp)
+                        inv (WandSystem.fx-inv fxp)
+                        imp (WandSystem.fx-imp fxp)]
+                    (do
+                      (WandBelt.set-pending-fx3! wb 0)
+                      (WandBelt.set-pending-tfx3! wb tfx3)
+                      (WandBelt.set-pending-fx4! wb fx4-cur)
+                      (WandBelt.set-pending-tfx4! wb tfx4)
+
+                      ;; Enemy projectile (`faction == 1`) hitting Player capsule (`0xFFFE` = `65534`)
+                      (when (and (= faction 1) (= target 65534))
+                        (ignore (PlayerSystem.damage-player! state (* bdmg 14.0f) true
+                                  (Double.from-float (* dx 8.5f))
+                                  (Double.from-float (+ (* dy 4.5f) 3.5f))
+                                  (Double.from-float (* dz 8.5f)))))
+
+                      (if (= evt 1)
+                        ;; === 1. FINAL IMPACT (or Armed Caltrop Mine Proximity Trip!) ===
+                        (let [do-carve? (or (< frame-carves 8) (or (/= bspl 0) (> bsty 0)))
+                              eff-spl (if (and (< bspl 0) (> exp 0)) (- bspl 10) bspl)]
+                          (do
+                            (when (or (= tkind 1) (or (= tkind 2) (= tkind 3)))
+                              (do
+                                (Array.aset! p-tkind slot 0)
+                                (WandSystem.unleash-trig-payload2! state world ps ecs wb fc
+                                  hx hy hz dx dy dz wall-hit? wid bmat biw bim tpack tfx1 tfx2)))
+                            (if do-carve?
+                              (do
+                                (set! frame-carves (+ frame-carves 1))
+                                (WandSystem.trigger-bolt-impact! state world ps ecs hx hy hz dx dy dz wid bmat biw bim
+                                  brad bdmg bblast eff-spl 0 blgt bhom bsty fxp))
+                              (ProjectileSystem.apply-coalesced-pellet-hit! state world ps ecs
+                                hx hy hz dx dy dz wid bmat biw bim brad bdmg bblast fxp))
+                            (set! frame-expls
+                              (WandSystem.apply-bolt-hit-modifiers! state world ps ecs hx hy hz dx dy dz vx vy vz
+                                wid bmat biw bim bdmg bblast brad bsty fxp
+                                szm szs mas lsm lss cur-dist-m fx4-cur
+                                true do-carve? do-carve? 1.00f 1.00f frame-expls))
+                            (when (and (> blk 0) (< frame-blinks 3))
+                              (let [pvec (Vector3.init (Double.from-float hx) (Double.from-float hy) (Double.from-float hz))
+                                    bnrm (if wall-hit?
+                                           (Physics.estimate-sdf-normal world &pvec)
+                                           (Vector3.init (Double.from-float (- 0.0f dx))
+                                                         (Double.from-float (- 0.0f dy))
+                                                         (Double.from-float (- 0.0f dz))))]
+                                (do
+                                  (WandSystem.blink-with-polarity! state world ps ecs hx hy hz
+                                    (Double.to-float @(Vector3.x &bnrm))
+                                    (Double.to-float @(Vector3.y &bnrm))
+                                    (Double.to-float @(Vector3.z &bnrm))
+                                    inv)
+                                  (set! frame-blinks (+ frame-blinks 1)))))
+                            (Array.aset! p-alive slot false)))
+
+                        (if (= evt 2)
+                          ;; === 2. PIERCE-THROUGH / CHAKRAM CREATURE CLEAVE ===
+                          (let [cleave? (and (= bsty 12) (not wall-hit?))
+                                pt-dmg (if cleave? bdmg (* bdmg 0.76f))
+                                pt-bls (if cleave? (* bblast 0.90f) (* bblast 0.78f))
+                                do-carve? (< frame-carves 8)]
+                            (do
+                              (when (or (= tkind 1) (= tkind 2))
+                                (do
+                                  (Array.aset! p-tkind slot 0)
+                                  (WandSystem.unleash-trig-payload2! state world ps ecs wb fc
+                                    hx hy hz dx dy dz wall-hit? wid bmat biw bim tpack tfx1 tfx2)))
+                              (when (and cleave? (and (= tkind 4) (< frame-bnc-trigs 10)))
+                                (do
+                                  (set! frame-bnc-trigs (+ frame-bnc-trigs 1))
+                                  (WandSystem.unleash-trig-payload2! state world ps ecs wb fc
+                                    hx hy hz dx dy dz false wid bmat biw bim tpack tfx1 tfx2)))
+                              (if do-carve?
+                                (do
+                                  (set! frame-carves (+ frame-carves 1))
+                                  (WandSystem.trigger-bolt-impact! state world ps ecs hx hy hz dx dy dz wid bmat biw bim
+                                    brad pt-dmg pt-bls 0 0 blgt bhom bsty fxp))
+                                (ProjectileSystem.apply-coalesced-pellet-hit! state world ps ecs
+                                  hx hy hz dx dy dz wid bmat biw bim brad pt-dmg pt-bls fxp))
+                              (set! frame-expls
+                                (WandSystem.apply-bolt-hit-modifiers! state world ps ecs hx hy hz dx dy dz vx vy vz
+                                  wid bmat biw bim pt-dmg pt-bls brad bsty fxp
+                                  szm szs mas lsm lss cur-dist-m fx4-cur
+                                  (= szm 5) (= lsm 6) (and (not cleave?) do-carve?) 0.88f 0.76f frame-expls))
+                              (when (and (> blk 0) (< frame-blinks 3))
+                                (do
+                                  (WandSystem.blink-with-polarity! state world ps ecs hx hy hz
+                                    (- 0.0f dx) (- 0.0f dy) (- 0.0f dz) inv)
+                                  (set! frame-blinks (+ frame-blinks 1))))))
+
+                          (if (= evt 3)
+                            ;; === 3. SDF WALL RICOCHET (`FLAG-REPORT-BOUNCE`) ===
+                            (do
+                              (set! frame-expls
+                                (WandSystem.apply-bolt-hit-modifiers! state world ps ecs hx hy hz dx dy dz vx vy vz
+                                  wid bmat biw bim (* bdmg 0.72f) bblast brad bsty fxp
+                                  (if (= szm 5) 5 0) szs mas
+                                  (if (or (= lsm 6) (and (= lsm 1) (>= cur-dist-m 18.0f))) lsm 0)
+                                  lss cur-dist-m fx4-cur
+                                  true false false 0.0f 0.74f frame-expls))
+                              (when (> imp 0)
+                                (WandSystem.apply-impart-impulse! state ps ecs hx hy hz vx vy vz brad imp inv 0.72f))
+                              (when (and (= tkind 4) (< frame-bnc-trigs 10))
+                                (do
+                                  (set! frame-bnc-trigs (+ frame-bnc-trigs 1))
+                                  (WandSystem.unleash-trig-payload2! state world ps ecs wb fc
+                                    hx hy hz dx dy dz true wid bmat biw bim tpack tfx1 tfx2)))
+                              (when (and (> blk 0) (< frame-blinks 3))
+                                (let [pvec (Vector3.init (Double.from-float hx) (Double.from-float hy) (Double.from-float hz))
+                                      nrm (Physics.estimate-sdf-normal world &pvec)]
+                                  (do
+                                    (WandSystem.blink-with-polarity! state world ps ecs hx hy hz
+                                      (Double.to-float @(Vector3.x &nrm))
+                                      (Double.to-float @(Vector3.y &nrm))
+                                      (Double.to-float @(Vector3.z &nrm))
+                                      inv)
+                                    (set! frame-blinks (+ frame-blinks 1))))))
+
+                            ;; === 4. CHAKRAM CATCH (`65532`), MID-AIR TIMER (`65535`), OR EXPIRE (`65533`) ===
+                            (if (= target 65532)
+                              (let [w-mana (WandBelt.mana wb)
+                                    act-w (WandSystem.clamp-int 0 2 @(WandBelt.idx wb))
+                                    act-ch (WandSystem.get-chassis wb act-w)
+                                    mmax-c @(WandChassis.mana-max &act-ch)
+                                    cur-mc @(Array.unsafe-nth w-mana act-w)]
+                                (do
+                                  (Array.aset! w-mana act-w (Float.clamp 0.0f mmax-c (+ cur-mc 5.5f)))
+                                  (WandBelt.set-cooldown! wb (Float.clamp 0.0f 10.0f (- @(WandBelt.cooldown wb) 0.10f)))
+                                  (WandBelt.set-coupled-cd! wb (Float.clamp 0.0f 10.0f (- @(WandBelt.coupled-cd wb) 0.10f)))
+                                  (ParticleSystem.emit! ps hx hy hz 0.0f 1.8f 0.0f 1.15f 10 PARTICLE-TYPE-MAGIC 0.26f 0.10f)
+                                  (ParticleSystem.emit-sparks! ps hx hy hz 0.0f 1.0f 0.0f 8)
+                                  (Array.aset! p-alive slot false)))
+                              (if (= target 65535)
+                                (when (= tkind 2)
+                                  (do
+                                    (Array.aset! p-tkind slot 0)
+                                    (WandSystem.unleash-trig-payload2! state world ps ecs wb fc
+                                      hx hy hz dx dy dz false wid bmat biw bim tpack tfx1 tfx2)))
+                                (do
+                                  (when (or (= tkind 2) (= tkind 3))
+                                    (do
+                                      (Array.aset! p-tkind slot 0)
+                                      (WandSystem.unleash-trig-payload2! state world ps ecs wb fc
+                                        hx hy hz dx dy dz false wid bmat biw bim tpack tfx1 tfx2)))
+                                  (set! frame-expls
+                                    (WandSystem.apply-bolt-hit-modifiers! state world ps ecs hx hy hz dx dy dz vx vy vz
+                                      wid bmat biw bim bdmg bblast brad bsty fxp
+                                      szm szs mas lsm lss cur-dist-m fx4-cur
+                                      true true true 0.85f 0.85f frame-expls))
+                                  (when (or (= wid 2) (= bsty 13))
+                                    (WandSystem.trigger-bolt-impact! state world ps ecs hx hy hz dx dy dz wid bmat biw bim
+                                      brad bdmg bblast (if (and (< bspl 0) (> exp 0)) (- bspl 10) bspl) 0 blgt bhom bsty fxp))
+                                  (Array.aset! p-alive slot false))))))))))))
+            (WandBelt.set-pending-fx3! wb 0)
+            (WandBelt.set-pending-tfx3! wb 0)
+            (WandBelt.set-pending-fx4! wb 0)
+            (WandBelt.set-pending-tfx4! wb 0))))))
+)

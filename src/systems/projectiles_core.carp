@@ -1,0 +1,501 @@
+;; =============================================================================
+;; projectiles_core.carp — GPU Particle-Projectile Spawner & Recipe Allocator
+;;   Allocates passive CPU recipe slots in `ProjectileBank` (`0.000 ms` flight!)
+;;   and queues 3D rasterized `ParticleSystem` projectiles (`slots 0 .. 8191`),
+;;   transparently delegating exotic mid-flight CPU-tethered runes (`Nuclear`,
+;;   `Magnet/Repulse` fields, `Sticky` host parasites, `Trail` skywriting,
+;;   `Glitch` phase-warps) to `WandSystem.spawn-bolt-trig2!`.
+;; =============================================================================
+
+(defmodule ProjectileSystem
+  ;; GPU `ctrl.x >> 20` behavior flags (matching `shaders/particles/compute.carp`)
+  (def FLAG-CLEAVE        1)
+  (def FLAG-CALTROP       2)
+  (def FLAG-REPORT-BOUNCE 4)
+  (def FLAG-REPORT-EXPIRE 8)
+  (def FLAG-HOVER        16)
+  (def FLAG-BOOMERANG    32)
+  (def FLAG-HELIX-SINE   64)
+  (def FLAG-TRAIL-SPARKS 128)
+
+  (defn pick-projectile-mesh [mesh-hint style wid bmat light slot]
+    (if (>= mesh-hint 0)
+      mesh-hint
+      (if (= style 12)
+        VoxelMeshes.SAW-RING
+        (if (= style 13)
+          VoxelMeshes.CALTROP-JACK
+          (if (= style 2)
+            VoxelMeshes.ICOSA
+            (if (and (= wid 0) (> bmat 0.5f))
+              (if (= (Float.round bmat) 5)
+                VoxelMeshes.GOLD-NUGGET
+                (+ VoxelMeshes.ROCK-SHARD-A (Int.mod slot 3)))
+              (if (and (> light 0) (<= bmat 0.5f))
+                VoxelMeshes.CRYSTAL-SPIKE
+                VoxelMeshes.HEX-SABOT)))))))
+
+  (defn spawn-wand-bullet! [state sx sy sz vx vy vz wid bmat iwid imat
+                            rad grav life bounces pierce split light style dmg-m blast-m homing
+                            fx-pack fx2-pack trig-kind trig-timer trig-pack trig-fx trig-fx2
+                            mesh-hint]
+    (let [wb (EngineState.wands state)
+          pb (EngineState.projectiles state)
+          ps (EngineState.particles state)
+          slot0 @(ProjectileBank.next-slot pb)
+          trl-c (WandSystem.fx-trl fx-pack)
+          hvr-c (WandSystem.fx-hvr fx-pack)
+          bmg-c (WandSystem.fx-bmg fx-pack)
+          blk-c (WandSystem.fx-blk fx-pack)
+          glt-c (WandSystem.fx-glt fx-pack)
+          exp-c (WandSystem.fx-exp fx-pack)
+          inv-c (WandSystem.fx-inv fx-pack)
+          imp-c (WandSystem.fx-imp fx-pack)
+          pls-c (WandSystem.fx-pls fx-pack)
+          srg-c (WandSystem.fx-srg fx-pack)
+          hlx-c (WandSystem.fx-hlx fx-pack)
+          sin-c (WandSystem.fx-sin fx-pack)
+          stk-c (WandSystem.fx-stk fx-pack)
+          is-flubber? (and (> inv-c 0) (= stk-c 3))
+          eff-stk-c (if is-flubber? 0 stk-c)
+          raw-fx4 @(WandBelt.pending-fx4 wb)
+          in-tfx4 @(WandBelt.pending-tfx4 wb)
+          is-daughter4? (>= raw-fx4 67108864)
+          ovc-raw (if is-daughter4? (WandSystem.fx4-ovs raw-fx4) (WandSystem.raw-fx4-ovc raw-fx4))
+          live-fx4 (WandSystem.resolve-spawn-fx4 raw-fx4 inv-c style (+ @(EngineState.frame-count state) (* slot0 7)))
+          is-daughter? (>= fx2-pack 67108864)
+          live-fx2 (WandSystem.resolve-spawn-fx2-ex fx2-pack inv-c ovc-raw style)
+          raw-fx3 @(WandBelt.pending-fx3 wb)
+          in-tfx3 @(WandBelt.pending-tfx3 wb)
+          is-daughter3? (>= raw-fx3 67108864)
+          live-fx3 (WandSystem.resolve-spawn-fx3-ex raw-fx3 inv-c ovc-raw style)
+          mgm-c (WandSystem.fx3-mgm live-fx3)
+          emp-c (WandSystem.fx2-emp live-fx2)
+          fis-c (WandSystem.fx2-fis live-fx2)
+          fus-c (WandSystem.fx2-fus live-fx2)
+          has-nuc? (or (> emp-c 0) (or (> fis-c 0) (> fus-c 0)))
+          awk-c (WandSystem.fx4-awk live-fx4)
+          cpu-exotic? (or has-nuc?
+                          (or (> mgm-c 0)
+                              (or (> eff-stk-c 0)
+                                  (or (> trl-c 0)
+                                      (or (> glt-c 0)
+                                          (or (= wid 8)
+                                              (or (and (= style 13) (= awk-c 7))
+                                                  (>= @(ParticleSystem.proj-spawn-count ps) PROJ-MAX-SPAWN-REQUESTS))))))))]
+      (if cpu-exotic?
+        (WandSystem.spawn-bolt-trig2! state sx sy sz vx vy vz wid bmat iwid imat
+          rad grav life bounces pierce split light style dmg-m blast-m homing
+          fx-pack fx2-pack trig-kind trig-timer trig-pack trig-fx trig-fx2)
+        (let [pay (WandSystem.get-coupled-payload wid bmat iwid imat)
+              wmod (WandSystem.get-bolt-mod wid bmat)
+              ovm-c (WandSystem.fx4-ovm live-fx4)
+              ovs-c (WandSystem.clamp-int 1 3 (WandSystem.fx4-ovs live-fx4))
+              dgm-c (WandSystem.fx4-dgm live-fx4)
+              dgs-c (WandSystem.clamp-int 1 3 (WandSystem.fx4-dgs live-fx4))
+              slm-c (WandSystem.fx4-slm live-fx4)
+              sls-c (WandSystem.clamp-int 1 3 (WandSystem.fx4-sls live-fx4))
+              apply-fx4? (and (not is-daughter4?) (and (> live-fx4 0) (/= style 4)))
+              sil-quiet-c? (or (= slm-c 1) (= slm-c 3))
+              mas-c (WandSystem.fx3-mas live-fx3)
+              lsm-c (WandSystem.fx3-lsm live-fx3)
+              lss-c (WandSystem.clamp-int 1 3 (WandSystem.fx3-lss live-fx3))
+              apply-mas? (and (not is-daughter3?) (and (> mas-c 0) (/= style 4)))
+              apply-ls? (and (not is-daughter3?) (and (> lsm-c 0) (/= style 4)))
+              szm-c (WandSystem.fx2-szm live-fx2)
+              szs-c (WandSystem.clamp-int 1 3 (WandSystem.fx2-szs live-fx2))
+              apply-sz? (and (not is-daughter?) (and (> szm-c 0) (/= style 4)))
+              rad-fx4 (* rad
+                         (* (if (and apply-fx4? (> ovm-c 0)) (+ 1.0f (* 0.22f (Float.from-int ovs-c))) 1.0f)
+                            (if (not apply-fx4?)
+                              1.0f
+                              (if (= dgm-c 6)
+                                1.38f
+                                (if (or (= dgm-c 1) (= dgm-c 4))
+                                  1.16f
+                                  (if (= dgm-c 7) 0.78f 1.0f))))))
+              rad-ls (* rad-fx4
+                        (if (not apply-ls?)
+                          1.0f
+                          (if (= lsm-c 6)
+                            1.35f
+                            (if (or (= lsm-c 2) (= lsm-c 4))
+                              1.30f
+                              (if (= lsm-c 5)
+                                1.12f
+                                (if (= lsm-c 3) 0.85f 0.95f))))))
+              rad-mas (* rad-ls (if apply-mas? (+ 1.18f (* 0.14f (Float.from-int mas-c))) 1.0f))
+              eff-rad0 (if (not apply-sz?)
+                         rad-mas
+                         (if (= szm-c 1)
+                           (* rad-mas (if (= szs-c 1) 0.42f (if (= szs-c 2) 0.30f 0.22f)))
+                           (if (= szm-c 2)
+                             (* rad-mas (if (= szs-c 1) 2.15f (if (= szs-c 2) 2.85f 3.50f)))
+                             (if (= szm-c 3)
+                               (* rad-mas (if (= szs-c 1) 0.26f (if (= szs-c 2) 0.21f 0.17f)))
+                               (if (= szm-c 5)
+                                 (* rad-mas 0.34f)
+                                 (if (= szm-c 6)
+                                   (Float.clamp 1.35f 3.65f (* (+ rad-mas 0.48f) (+ 2.10f (* 0.48f (Float.from-int szs-c)))))
+                                   rad-mas))))))
+              ovc-spd-m (if (and apply-fx4? (> ovm-c 0)) (+ 1.0f (* 0.15f (Float.from-int ovs-c))) 1.0f)
+              ls-spd-m (* ovc-spd-m
+                          (if (not apply-ls?)
+                            1.0f
+                            (if (= lsm-c 6)
+                              2.25f
+                              (if (= lsm-c 1)
+                                1.18f
+                                (if (= lsm-c 3)
+                                  0.62f
+                                  (if (= lsm-c 5) 1.15f 1.14f))))))
+              sz-spd-m (* ls-spd-m
+                          (if (not apply-sz?)
+                            1.0f
+                            (if (= szm-c 1)
+                              (if (= szs-c 1) 1.55f (if (= szs-c 2) 1.82f 2.08f))
+                              (if (= szm-c 2)
+                                (if (= szs-c 1) 0.82f (if (= szs-c 2) 0.74f 0.68f))
+                                (if (= szm-c 3)
+                                  (if (= szs-c 1) 1.85f (if (= szs-c 2) 2.15f 2.45f))
+                                  (if (= szm-c 4)
+                                    0.86f
+                                    (if (= szm-c 5) 1.45f 0.68f)))))))
+              grav-ls (* grav
+                         (if (not apply-ls?)
+                           1.0f
+                           (if (= lsm-c 6)
+                             0.0f
+                             (if (= lsm-c 3) 0.30f (if (= lsm-c 1) 0.45f 1.0f)))))
+              eff-grav (if (not apply-sz?)
+                         grav-ls
+                         (if (= szm-c 1)
+                           (* grav-ls 0.25f)
+                           (if (= szm-c 2)
+                             (* grav-ls 1.22f)
+                             (if (= szm-c 3)
+                               0.0f
+                               (if (or (= szm-c 5) (= szm-c 6)) (* grav-ls 0.35f) grav-ls)))))
+              ls-life-m (if (not apply-ls?)
+                          1.0f
+                          (if (= lsm-c 1)
+                            1.45f
+                            (if (= lsm-c 2)
+                              (if (= style 13) 0.85f 0.50f)
+                              (if (= lsm-c 3)
+                                1.55f
+                                (if (= lsm-c 5) 1.35f (if (= lsm-c 6) 1.30f 0.92f))))))
+              sz-life-m (* ls-life-m
+                           (if (not apply-sz?)
+                             1.0f
+                             (if (= szm-c 4) 1.28f (if (= szm-c 6) 1.45f 1.0f))))
+              dmg-fx4 (if apply-fx4?
+                        (* dmg-m (WandSystem.fx4-dmg-mul ovm-c ovs-c dgm-c dgs-c slm-c))
+                        dmg-m)
+              eff-dmg (if (not apply-sz?)
+                        dmg-fx4
+                        (* dmg-fx4
+                           (if (= szm-c 1)
+                             (if (= szs-c 1) 0.62f (if (= szs-c 2) 0.50f 0.42f))
+                             (if (= szm-c 2)
+                               (if (= szs-c 1) 1.95f (if (= szs-c 2) 2.75f 3.55f))
+                               (if (= szm-c 3)
+                                 (if (= szs-c 1) 0.48f (if (= szs-c 2) 0.44f 0.40f))
+                                 (if (= szm-c 5)
+                                   (+ 1.00f (* 0.22f (Float.from-int szs-c)))
+                                   (if (= szm-c 6)
+                                     (+ 4.50f (* 2.00f (Float.from-int szs-c)))
+                                     1.0f)))))))
+              bls-fx4 (* blast-m
+                         (* (if (and apply-fx4? (> ovm-c 0)) (+ 1.0f (* 0.35f (Float.from-int ovs-c))) 1.0f)
+                            (if (and apply-fx4? (= dgm-c 6)) 1.65f (if (and apply-fx4? (= dgm-c 1)) 1.25f 1.0f))))
+              bls-ls (* bls-fx4 (if (and apply-ls? (or (= lsm-c 2) (= lsm-c 6))) (+ 1.20f (* 0.18f (Float.from-int lss-c))) 1.0f))
+              bls-mas (* bls-ls (if apply-mas? (+ 1.25f (* 0.20f (Float.from-int mas-c))) 1.0f))
+              eff-bls (if (not apply-sz?)
+                        bls-mas
+                        (* bls-mas
+                           (if (= szm-c 1)
+                             0.48f
+                             (if (= szm-c 2)
+                               (+ 1.25f (* 0.50f (Float.from-int szs-c)))
+                               (if (= szm-c 3)
+                                 0.42f
+                                 (if (= szm-c 4)
+                                   1.45f
+                                   (if (= szm-c 5)
+                                     (+ 1.55f (* 0.30f (Float.from-int szs-c)))
+                                     (+ 2.20f (* 0.65f (Float.from-int szs-c))))))))))
+              sz-prc-add (+ (+ (+ (if apply-mas? (* 2 mas-c) 0)
+                                  (if (and apply-ls? (= lsm-c 6)) (+ 4 lss-c) 0))
+                               (+ (if (and apply-fx4? (= slm-c 3)) (* 2 sls-c) 0)
+                                  (if (and apply-fx4? (= dgm-c 6)) 4 0)))
+                            (if (not apply-sz?)
+                              0
+                              (if (= szm-c 3) (* 4 szs-c) (if (= szm-c 6) 8 0))))
+              vx-s (* vx sz-spd-m)
+              vy-s (* vy sz-spd-m)
+              vz-s (* vz sz-spd-m)
+              v0-mag (Float.sqrt (+ (+ (* vx vx) (* vy vy)) (* vz vz)))
+              muz-push (if (and (or apply-sz? (or apply-mas? (or apply-ls? apply-fx4?)))
+                                (and (> eff-rad0 0.95f) (> v0-mag 0.5f)))
+                         (/ (Float.clamp 0.0f 0.78f (* (- eff-rad0 0.85f) 0.35f)) v0-mag)
+                         0.0f)
+              sx-f (+ sx (* vx muz-push))
+              sy-f (+ sy (* vy muz-push))
+              sz-f (+ sz (* vz muz-push))
+              glow-f (if sil-quiet-c?
+                       0.12f
+                       (if (or (> light 0)
+                               (or (> fx-pack 0)
+                                   (or (> live-fx2 0)
+                                       (or (> live-fx3 0)
+                                           (or (> live-fx4 0)
+                                               (or (> style 0)
+                                                   (or (> trig-kind 0)
+                                                       (or (>= wid 7)
+                                                           (or (and (> bmat 0.5f) (WandSystem.mat-glowing? bmat))
+                                                               (and (>= iwid 0) (and (> imat 0.5f) (WandSystem.mat-glowing? imat))))))))))))
+                         1.0f
+                         0.28f))
+              eff-lgt (if sil-quiet-c?
+                        0
+                        (if (or (= dgm-c 6) (or (= szm-c 6) (= lsm-c 6)))
+                          3
+                          (if (and (or (> ovm-c 0) (or (= dgm-c 5) (or (= slm-c 2) (or (> mas-c 0) (= lsm-c 2))))) (< light 2))
+                            2
+                            (if (and (or (> live-fx2 0)
+                                         (or (> live-fx3 0)
+                                             (or (> live-fx4 0)
+                                                 (or (> exp-c 0)
+                                                     (or (> inv-c 0)
+                                                         (or (> imp-c 0)
+                                                             (or (> pls-c 0)
+                                                                 (or (> srg-c 0)
+                                                                     (or (> hlx-c 0) (> sin-c 0))))))))))
+                                     (< light 1))
+                              1
+                              light))))
+              lboost (if (> eff-lgt 0) (+ 1.0f (* 0.25f (Float.from-int eff-lgt))) 1.0f)
+              base-cr (* (if (<= bmat 0.5f)
+                           (if (= style 13) 1.45f (if (= style 12) 0.56f @(SpellPayload.col-r &pay)))
+                           @(SpellPayload.col-r &pay))
+                         lboost)
+              base-cg (* (if (<= bmat 0.5f)
+                           (if (= style 13) 0.78f (if (= style 12) 1.38f @(SpellPayload.col-g &pay)))
+                           @(SpellPayload.col-g &pay))
+                         lboost)
+              base-cb (* (if (<= bmat 0.5f)
+                           (if (= style 13) 0.42f (if (= style 12) 1.54f @(SpellPayload.col-b &pay)))
+                           @(SpellPayload.col-b &pay))
+                         lboost)
+              cr0 (if (and (> exp-c 0) (> inv-c 0))
+                    (if (<= bmat 0.5f) 1.24f (+ (* base-cr 0.58f) 0.72f))
+                    (if (> exp-c 0)
+                      (if (<= bmat 0.5f) 1.38f (+ (* @(SpellPayload.col-r &pay) 0.80f) 0.42f))
+                      (if is-flubber?
+                        (if (<= bmat 0.5f) 0.42f (+ (* base-cr 0.55f) 0.24f))
+                        (if (> inv-c 0)
+                          (if (<= bmat 0.5f) 1.05f (+ (* base-cr 0.65f) 0.48f))
+                          (if (> imp-c 0)
+                            (if (<= bmat 0.5f) 1.25f (+ (* base-cr 0.82f) 0.32f))
+                            (if (> pls-c 0)
+                              (if (<= bmat 0.5f) 1.32f (+ (* base-cr 0.82f) 0.36f))
+                              base-cr))))))
+              cg0 (if (and (> exp-c 0) (> inv-c 0))
+                    (if (<= bmat 0.5f) 0.22f (* base-cg 0.48f))
+                    (if (> exp-c 0)
+                      (if (<= bmat 0.5f) 0.48f (+ (* @(SpellPayload.col-g &pay) 0.80f) 0.16f))
+                      (if is-flubber?
+                        (if (<= bmat 0.5f) 1.52f (+ (* base-cg 0.75f) 0.62f))
+                        (if (> inv-c 0)
+                          (if (<= bmat 0.5f) 0.26f (+ (* base-cg 0.52f) 0.12f))
+                          (if (> imp-c 0)
+                            (if (<= bmat 0.5f) 1.18f (+ (* base-cg 0.85f) 0.36f))
+                            (if (> srg-c 0)
+                              (if (<= bmat 0.5f) 1.24f (+ (* base-cg 0.85f) 0.30f))
+                              (if (or (> hlx-c 0) (> sin-c 0))
+                                (if (<= bmat 0.5f) 1.30f (+ (* base-cg 0.85f) 0.32f))
+                                base-cg)))))))
+              cb0 (if (and (> exp-c 0) (> inv-c 0))
+                    (if (<= bmat 0.5f) 1.58f (+ (* base-cb 0.68f) 0.88f))
+                    (if (> exp-c 0)
+                      (if (<= bmat 0.5f) 0.12f (* @(SpellPayload.col-b &pay) 0.78f))
+                      (if is-flubber?
+                        (if (<= bmat 0.5f) 0.48f (+ (* base-cb 0.55f) 0.24f))
+                        (if (> inv-c 0)
+                          (if (<= bmat 0.5f) 1.48f (+ (* base-cb 0.72f) 0.68f))
+                          (if (> imp-c 0)
+                            (if (<= bmat 0.5f) 0.28f (+ (* base-cb 0.72f) 0.10f))
+                            (if (> srg-c 0)
+                              (if (<= bmat 0.5f) 1.38f (+ (* base-cb 0.85f) 0.36f))
+                              (if (> hlx-c 0)
+                                (if (<= bmat 0.5f) 1.16f (+ (* base-cb 0.85f) 0.26f))
+                                base-cb)))))))
+              cr1 (if (> szm-c 0)
+                    (let [sr (if (= szm-c 6) 1.95f (if (= szm-c 5) 1.78f (if (= szm-c 4) 1.38f (if (= szm-c 3) 1.36f (if (= szm-c 2) 1.72f 0.34f)))))]
+                      (if (<= bmat 0.5f) sr (+ (* cr0 0.66f) (* sr 0.46f))))
+                    cr0)
+              cg1 (if (> szm-c 0)
+                    (let [sg (if (= szm-c 6) 0.68f (if (= szm-c 5) 0.34f (if (= szm-c 4) 1.62f (if (= szm-c 3) 0.44f (if (= szm-c 2) 0.88f 1.52f)))))]
+                      (if (<= bmat 0.5f) sg (+ (* cg0 0.66f) (* sg 0.46f))))
+                    cg0)
+              cb1 (if (> szm-c 0)
+                    (let [sb (if (= szm-c 6) 0.22f (if (= szm-c 5) 0.92f (if (= szm-c 4) 0.52f (if (= szm-c 3) 1.92f (if (= szm-c 2) 0.28f 1.86f)))))]
+                      (if (<= bmat 0.5f) sb (+ (* cb0 0.66f) (* sb 0.46f))))
+                    cb0)
+              cr2 (if (> lsm-c 0)
+                    (let [lr (if (= lsm-c 6) 1.95f (if (= lsm-c 5) 1.82f (if (= lsm-c 4) 1.72f (if (= lsm-c 3) 0.62f (if (= lsm-c 2) 1.92f 1.68f)))))]
+                      (if (<= bmat 0.5f) lr (+ (* cr1 0.64f) (* lr 0.48f))))
+                    (if (> mas-c 0)
+                      (if (<= bmat 0.5f) 1.75f (+ (* cr1 0.66f) 0.72f))
+                      cr1))
+              cg2 (if (> lsm-c 0)
+                    (let [lg (if (= lsm-c 6) 1.62f (if (= lsm-c 5) 1.36f (if (= lsm-c 4) 0.56f (if (= lsm-c 3) 1.68f (if (= lsm-c 2) 0.94f 1.50f)))))]
+                      (if (<= bmat 0.5f) lg (+ (* cg1 0.64f) (* lg 0.48f))))
+                    (if (> mas-c 0)
+                      (if (<= bmat 0.5f) 1.54f (+ (* cg1 0.66f) 0.62f))
+                      cg1))
+              cb2 (if (> lsm-c 0)
+                    (let [lb (if (= lsm-c 6) 1.98f (if (= lsm-c 5) 0.68f (if (= lsm-c 4) 1.55f (if (= lsm-c 3) 1.85f (if (= lsm-c 2) 0.30f 0.52f)))))]
+                      (if (<= bmat 0.5f) lb (+ (* cb1 0.64f) (* lb 0.48f))))
+                    (if (> mas-c 0)
+                      (if (<= bmat 0.5f) 1.12f (+ (* cb1 0.66f) 0.44f))
+                      cb1))
+              cr (if sil-quiet-c?
+                   (if (= slm-c 3) 0.46f 0.28f)
+                   (if (= slm-c 2)
+                     (if (<= bmat 0.5f) 1.92f (+ (* cr2 0.58f) 0.85f))
+                     (if (> dgm-c 0)
+                       (let [dr (if (= dgm-c 6) 1.95f (if (= dgm-c 5) 0.65f (if (= dgm-c 7) 0.52f (if (or (= dgm-c 1) (= dgm-c 4)) 1.86f 0.36f))))]
+                         (if (<= bmat 0.5f) dr (+ (* cr2 0.62f) (* dr 0.48f))))
+                       (if (> ovm-c 0)
+                         (let [er (if (= awk-c 5) 1.95f (if (= awk-c 1) 0.58f 1.88f))]
+                           (if (<= bmat 0.5f) er (+ (* cr2 0.62f) (* er 0.48f))))
+                         cr2))))
+              cg (if sil-quiet-c?
+                   (if (= slm-c 3) 0.30f 0.34f)
+                   (if (= slm-c 2)
+                     (if (<= bmat 0.5f) 1.38f (+ (* cg2 0.58f) 0.58f))
+                     (if (> dgm-c 0)
+                       (let [dg (if (= dgm-c 6) 1.88f (if (= dgm-c 5) 1.88f (if (= dgm-c 7) 0.72f (if (or (= dgm-c 1) (= dgm-c 4)) 0.26f (if (= dgm-c 3) 1.68f 1.38f)))))]
+                         (if (<= bmat 0.5f) dg (+ (* cg2 0.62f) (* dg 0.48f))))
+                       (if (> ovm-c 0)
+                         (let [eg (if (= awk-c 5) 0.78f (if (= awk-c 1) 1.56f 1.48f))]
+                           (if (<= bmat 0.5f) eg (+ (* cg2 0.62f) (* eg 0.48f))))
+                         cg2))))
+              cb (if sil-quiet-c?
+                   (if (= slm-c 3) 0.72f 0.46f)
+                   (if (= slm-c 2)
+                     (if (<= bmat 0.5f) 0.28f (* cb2 0.62f))
+                     (if (> dgm-c 0)
+                       (let [db (if (= dgm-c 6) 0.76f (if (= dgm-c 5) 0.78f (if (= dgm-c 7) 0.84f (if (or (= dgm-c 1) (= dgm-c 4)) 0.28f (if (= dgm-c 3) 1.35f 1.62f)))))]
+                         (if (<= bmat 0.5f) db (+ (* cb2 0.62f) (* db 0.48f))))
+                       (if (> ovm-c 0)
+                         (let [eb0 (if (= awk-c 5) 0.22f (if (= awk-c 1) 1.95f 0.36f))]
+                           (if (<= bmat 0.5f) eb0 (+ (* cb2 0.62f) (* eb0 0.48f))))
+                         cb2))))
+              clamped-rad (Float.clamp 0.038f 4.65f eff-rad0)
+              odd-slot (Int.mod slot0 2)
+              muzzle-rad (if (and apply-sz? (= szm-c 4))
+                           (* clamped-rad 0.85f)
+                           (if (and apply-ls? (= lsm-c 1))
+                             (* clamped-rad 0.82f)
+                             (if (and apply-ls? (= lsm-c 3)) (* clamped-rad 0.78f) clamped-rad)))
+              init-rad (if (> pls-c 0)
+                         (Float.clamp 0.038f 6.50f (* muzzle-rad (WandSystem.pulse-envelope 0.0f pls-c inv-c odd-slot)))
+                         muzzle-rad)
+              init-srg (if (and (not is-daughter?) (> srg-c 0))
+                         (WandSystem.surge-envelope 0.0f srg-c inv-c odd-slot)
+                         1.0f)
+              path-trim? (and (not is-daughter?) (or (> hlx-c 0) (> sin-c 0)))
+              vx1 (* (if path-trim? (* vx-s 0.78f) vx-s) init-srg)
+              vy1 (* (if path-trim? (* vy-s 0.78f) vy-s) init-srg)
+              vz1 (* (if path-trim? (* vz-s 0.78f) vz-s) init-srg)
+              eff-life (* (if path-trim? (* life 1.24f) life) sz-life-m)
+              raw-hom (+ (Float.abs homing) (if (= @(WandMod.mod-kind &wmod) 1) @(WandMod.homing-turn &wmod) 0.0f))
+              eff-hom (if (> inv-c 0) (- 0.0f raw-hom) raw-hom)
+              eff-prc (+ (+ pierce sz-prc-add) (if (= @(WandMod.mod-kind &wmod) 3) bounces 0))
+              eff-spl (if (and (= split 0) @(WandMod.split-on-hit &wmod)) 2 split)
+              bouncy-bolt? (or (and (> bmat 0.5f) (Materials.bouncy? bmat))
+                               (and (>= iwid 0) (and (> imat 0.5f) (Materials.bouncy? imat))))
+              restit (if is-flubber?
+                       1.24f
+                       (if (= style 13)
+                         0.34f
+                         (if (= style 2) 0.52f (if bouncy-bolt? 1.04f 1.01f))))
+              rep-bnc? (or (= trig-kind 4)
+                           (or (> blk-c 0)
+                               (or (> exp-c 0)
+                                   (or (> imp-c 0)
+                                       (or (= szm-c 5) (or (> mas-c 0) (= lsm-c 6)))))))
+              rep-exp? (or (= trig-kind 2)
+                           (or (= trig-kind 3)
+                               (or (> style 0)
+                                   (or (> exp-c 0)
+                                       (or (> szm-c 0)
+                                           (or (> mas-c 0)
+                                               (or (> lsm-c 0) (> live-fx4 0))))))))
+              gpu-flags (+ (if (= style 12) ProjectileSystem.FLAG-CLEAVE 0)
+                           (+ (if (= style 13) ProjectileSystem.FLAG-CALTROP 0)
+                              (+ (if rep-bnc? ProjectileSystem.FLAG-REPORT-BOUNCE 0)
+                                 (+ (if rep-exp? ProjectileSystem.FLAG-REPORT-EXPIRE 0)
+                                    (+ (if (> hvr-c 0) ProjectileSystem.FLAG-HOVER 0)
+                                       (+ (if (> bmg-c 0) ProjectileSystem.FLAG-BOOMERANG 0)
+                                          (+ (if (or (> hlx-c 0) (> sin-c 0)) ProjectileSystem.FLAG-HELIX-SINE 0)
+                                             (if (and (not sil-quiet-c?) (or (>= eff-lgt 1) (> style 0)))
+                                               ProjectileSystem.FLAG-TRAIL-SPARKS
+                                               0))))))))
+              mesh-id (ProjectileSystem.pick-projectile-mesh mesh-hint style wid bmat eff-lgt slot0)
+              pure-mat? (and (> bmat 0.5f)
+                             (and (= exp-c 0)
+                                  (and (= inv-c 0)
+                                       (and (= szm-c 0)
+                                            (and (= lsm-c 0)
+                                                 (and (= dgm-c 0)
+                                                      (and (= ovm-c 0) (not sil-quiet-c?))))))))
+              vis-mat-id (if pure-mat? (WandSystem.clamp-int 1 525 (Float.round bmat)) 0)
+              peak-rg (if (> cr cg) cr cg)
+              peak-rgb (if (> peak-rg cb) peak-rg cb)
+              peak (if (> peak-rgb 1.0f) peak-rgb 1.0f)
+              nr (Float.clamp 0.0f 1.0f (/ cr peak))
+              ng (Float.clamp 0.0f 1.0f (/ cg peak))
+              nb (Float.clamp 0.0f 1.0f (/ cb peak))
+              emissive (if sil-quiet-c?
+                         0.08f
+                         (Float.clamp 0.12f 3.50f (* glow-f (+ 0.65f (* 0.85f peak)))))
+              p-gen (ProjectileBank.gen pb)
+              next-gen (+ 1 (Int.mod @(Array.unsafe-nth p-gen slot0) 32766))]
+          (do
+            (ProjectileBank.set-next-slot! pb (Int.mod (+ slot0 1) 8192))
+            (Array.aset! p-gen slot0 next-gen)
+            (Array.aset! (ProjectileBank.alive pb) slot0 true)
+            (Array.aset! (ProjectileBank.faction pb) slot0 0)
+            (Array.aset! (ProjectileBank.wid pb) slot0 wid)
+            (Array.aset! (ProjectileBank.bmat pb) slot0 bmat)
+            (Array.aset! (ProjectileBank.biw pb) slot0 iwid)
+            (Array.aset! (ProjectileBank.bim pb) slot0 imat)
+            (Array.aset! (ProjectileBank.rad pb) slot0 init-rad)
+            (Array.aset! (ProjectileBank.dmg pb) slot0 eff-dmg)
+            (Array.aset! (ProjectileBank.blast pb) slot0 eff-bls)
+            (Array.aset! (ProjectileBank.split pb) slot0 eff-spl)
+            (Array.aset! (ProjectileBank.light pb) slot0 eff-lgt)
+            (Array.aset! (ProjectileBank.style pb) slot0 style)
+            (Array.aset! (ProjectileBank.homing pb) slot0 eff-hom)
+            (Array.aset! (ProjectileBank.fx1 pb) slot0 fx-pack)
+            (Array.aset! (ProjectileBank.fx2 pb) slot0 live-fx2)
+            (Array.aset! (ProjectileBank.fx3 pb) slot0 live-fx3)
+            (Array.aset! (ProjectileBank.fx4 pb) slot0 live-fx4)
+            (Array.aset! (ProjectileBank.tkind pb) slot0 trig-kind)
+            (Array.aset! (ProjectileBank.tpack pb) slot0 trig-pack)
+            (Array.aset! (ProjectileBank.tfx1 pb) slot0 trig-fx)
+            (Array.aset! (ProjectileBank.tfx2 pb) slot0 trig-fx2)
+            (Array.aset! (ProjectileBank.tfx3 pb) slot0 (if (> trig-kind 0) in-tfx3 0))
+            (Array.aset! (ProjectileBank.tfx4 pb) slot0 (if (> trig-kind 0) in-tfx4 0))
+            (ParticleSystem.queue-projectile! ps
+              sx-f sy-f sz-f eff-life
+              vx1 vy1 vz1 slot0
+              init-rad eff-grav restit eff-hom
+              mesh-id vis-mat-id 0 gpu-flags
+              bounces eff-prc next-gen trig-timer
+              nr ng nb emissive))))))
+)

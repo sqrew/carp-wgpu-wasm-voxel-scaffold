@@ -1,16 +1,16 @@
 ;; =============================================================================
-;; Particle System Shaders
-;; GPU compute (spawn + update with voxel collision) and billboard render shaders
+;; Particle System Shaders (Wave64-Partitioned Projectiles + FX & 3D Shrapnel)
+;;   - Slots [0 .. 8191]     (128 Wave64 WGs): Gameplay Projectiles -> RasterKit + ProjHit[64]
+;;   - Slots [8192 .. 262143] (3968 Wave64 WGs):
+;;       * ptype < 600:  Premultiplied-Alpha FX Billboards
+;;       * ptype >= 600: Opaque 3D Tumbling Solid Shrapnel -> RasterKit
 ;; =============================================================================
 
-;; ---------------------------------------------------------------------------
-;; Compute shader: unified spawn and physics integration with voxel collision
-;; Particle struct is 32 bytes: pos(vec3) + life(f32) + vel(vec3) + max_life_type(f32)
-;; max_life_type packs (f16 max_life, f16 ptype) into a single 32-bit float
-;; ---------------------------------------------------------------------------
 (def particle-spawn-wgsl
-  "const MAX_PARTICLES: u32 = 262144u;
+  "const PROJ_PARTICLE_SLOTS: u32 = 8192u;
+const FX_PARTICLE_RING: u32 = 253952u;
 const MAX_SPAWN_REQUESTS: u32 = 4096u;
+const MAX_PROJ_SPAWN_REQS: u32 = 1024u;
 
 struct Particle {
     pos: vec3<f32>,
@@ -30,11 +30,25 @@ struct SpawnRequest {
     pad: f32,
 }
 
+struct ProjMeta {
+    phys: vec4<f32>,
+    ctrl: vec4<u32>,
+}
+
+struct ProjSpawnReq {
+    pos_life: vec4<f32>,
+    vel_slot: vec4<f32>,
+    phys:     vec4<f32>,
+    ctrl:     vec4<u32>,
+}
+
 @group(0) @binding(0) var<storage, read_write> particles: array<Particle>;
 @group(0) @binding(1) var<storage, read_write> write_head: atomic<u32>;
 @group(0) @binding(2) var<storage, read> spawn_queue: array<SpawnRequest>;
 @group(0) @binding(3) var<storage, read> spawn_params: array<f32>;
 @group(0) @binding(4) var solid_texture: texture_3d<f32>;
+@group(0) @binding(5) var<storage, read_write> proj_meta: array<ProjMeta>;
+@group(0) @binding(6) var<storage, read> proj_spawn_queue: array<ProjSpawnReq>;
 
 fn hash(seed: u32) -> f32 {
     var s = seed;
@@ -83,7 +97,14 @@ var<workgroup> sh_base: array<u32, 64>;
 @compute @workgroup_size(64)
 fn compute_main(@builtin(local_invocation_id) lid: vec3<u32>) {
     let lane = lid.x;
-    let sc = min(u32(spawn_params[0] + 0.5), MAX_SPAWN_REQUESTS);
+
+    // Keep @binding(5) and @binding(6) unconditionally live in WebGPU auto-layout
+    if (lane == 0u && spawn_params[0] < -999999.0) {
+        proj_meta[0] = ProjMeta(proj_spawn_queue[0].phys, proj_spawn_queue[0].ctrl);
+    }
+
+    // 1. Parallel Wave64 FX & 3D Shrapnel Ringbuffer Spawn into [8192 .. 262143]
+    let sc = min(u32(max(0.0, spawn_params[0] + 0.5)), MAX_SPAWN_REQUESTS);
     for (var rb = 0u; rb < sc; rb = rb + 64u) {
         let r = rb + lane;
         var rc: u32 = 0u;
@@ -103,13 +124,13 @@ fn compute_main(@builtin(local_invocation_id) lid: vec3<u32>) {
                 let vel_len = length(req.vel);
                 let spread_factor = max(req.spread, 0.015);
                 for (var j = lane; j < req_count; j = j + 64u) {
-                    let slot = (base + j) % MAX_PARTICLES;
+                    let slot = PROJ_PARTICLE_SLOTS + ((base + j) % FX_PARTICLE_RING);
                     let seed = (base + j) * 17u + (rb + k) * 31u + 1u;
                     var np: Particle;
                     let jitter = random_in_sphere(seed);
                     let pos_jit = select(0.2, 0.09, req.ptype >= 100.0 && req.ptype < 300.0);
                     np.pos = req.pos + jitter * pos_jit;
-                    if (req.ptype < 300.0 && check_collision(np.pos)) {
+                    if ((req.ptype < 300.0 || req.ptype >= 600.0) && check_collision(np.pos)) {
                         np.pos += get_normal(np.pos) * 0.35;
                     }
                     np.vel = req.vel + jitter * max(vel_len, 2.0) * spread_factor;
@@ -121,11 +142,44 @@ fn compute_main(@builtin(local_invocation_id) lid: vec3<u32>) {
         }
         workgroupBarrier();
     }
+
+    // 2. Parallel Wave64 Gameplay Projectile Spawn into CPU-Assigned Slots [0 .. 8191]
+    let psc = min(u32(max(0.0, spawn_params[1] + 0.5)), MAX_PROJ_SPAWN_REQS);
+    for (var pi = lane; pi < psc; pi = pi + 64u) {
+        let preq = proj_spawn_queue[pi];
+        let pslot = min(u32(max(0.0, preq.vel_slot.w + 0.5)), PROJ_PARTICLE_SLOTS - 1u);
+        var pp: Particle;
+        pp.pos = preq.pos_life.xyz;
+        pp.life = preq.pos_life.w;
+        pp.vel = preq.vel_slot.xyz;
+        pp.max_life_type = bitcast<f32>(pack2x16float(vec2<f32>(max(preq.pos_life.w, 0.01), 900.0)));
+        particles[pslot] = pp;
+        proj_meta[pslot] = ProjMeta(preq.phys, preq.ctrl);
+    }
 }
 ")
 
 (def particle-compute-wgsl
   "const MAX_PARTICLES: u32 = 262144u;
+const PROJ_PARTICLE_SLOTS: u32 = 8192u;
+const FX_PARTICLE_RING: u32 = 253952u;
+const PROJ_HIT_CAP: u32 = 64u;
+
+const FLAG_CLEAVE: u32        = 1u;
+const FLAG_CALTROP: u32       = 2u;
+const FLAG_REPORT_BOUNCE: u32 = 4u;
+const FLAG_REPORT_EXPIRE: u32 = 8u;
+const FLAG_HOVER: u32         = 16u;
+const FLAG_BOOMERANG: u32     = 32u;
+const FLAG_HELIX_SINE: u32    = 64u;
+const FLAG_TRAIL_SPARKS: u32  = 128u;
+
+struct SimParams {
+    p0: vec4<f32>, // dt, cam_x, cam_y, cam_z
+    p1: vec4<f32>, // env_time, pvx, pvz, frame
+    p2: vec4<f32>, // ent_cnt, awake, raster_cpu_cnt, raster_max_inst
+    p3: vec4<f32>, // bh_x, bh_y, bh_z, bh_r
+}
 
 struct Particle {
     pos: vec3<f32>,
@@ -134,13 +188,35 @@ struct Particle {
     max_life_type: f32,
 }
 
-@group(0) @binding(0) var<storage, read_write> particles: array<Particle>;
-@group(0) @binding(1) var<storage, read> time_params: array<f32>;
-@group(0) @binding(2) var solid_texture: texture_3d<f32>;
-@group(0) @binding(3) var vel_texture: texture_3d<f32>;
-@group(0) @binding(4) var curl_texture: texture_3d<f32>;
-@group(0) @binding(5) var<storage, read_write> particle_active_ids: array<u32>;
-@group(0) @binding(6) var<storage, read_write> indirect_args: array<atomic<u32>>;
+struct ProjMeta {
+    phys: vec4<f32>,
+    ctrl: vec4<u32>,
+}
+
+struct Entity {
+    pos_type: vec4<f32>,
+    extents_rad: vec4<f32>,
+    color: vec4<f32>,
+}
+
+struct RasterInstance {
+    pos_ids:   vec4<f32>,
+    quat:      vec4<f32>,
+    scale_col: vec4<u32>,
+}
+
+@group(0) @binding(0)  var<storage, read_write> particles: array<Particle>;
+@group(0) @binding(1)  var<uniform> u_sim: SimParams;
+@group(0) @binding(2)  var solid_texture: texture_3d<f32>;
+@group(0) @binding(3)  var vel_texture: texture_3d<f32>;
+@group(0) @binding(4)  var curl_texture: texture_3d<f32>;
+@group(0) @binding(5)  var<storage, read_write> particle_active_ids: array<u32>;
+@group(0) @binding(6)  var<storage, read_write> indirect_args: array<atomic<u32>>;
+@group(0) @binding(7)  var<storage, read_write> proj_meta: array<ProjMeta>;
+@group(0) @binding(8)  var<storage, read> s_entities: array<Entity>;
+@group(0) @binding(9)  var<storage, read_write> proj_hits: array<atomic<u32>>;
+@group(0) @binding(10) var<storage, read_write> raster_instances: array<RasterInstance>;
+@group(0) @binding(11) var<storage, read_write> raster_gpu_count: array<atomic<u32>>;
 
 fn sample_curl_p64(q: vec3<f32>) -> vec3<f32> {
     let w = q - floor(q / 64.0) * 64.0;
@@ -176,9 +252,7 @@ fn random_in_sphere(seed: u32) -> vec3<f32> {
     let w = hash(seed + 2u) * 2.0 - 1.0;
     let vec = vec3<f32>(u, v, w);
     let len = length(vec);
-    if (len < 0.001) {
-        return vec3<f32>(0.0, 1.0, 0.0);
-    }
+    if (len < 0.001) { return vec3<f32>(0.0, 1.0, 0.0); }
     return vec / len;
 }
 
@@ -187,12 +261,54 @@ fn wrap_coord_160(p: vec3<f32>) -> vec3<i32> {
     return vec3<i32>(clamp(w, vec3<f32>(0.0), vec3<f32>(159.0)));
 }
 
-// Sample voxel texture at world position
 fn get_voxel(pos: vec3<f32>) -> vec4<f32> {
     return textureLoad(solid_texture, wrap_coord_160(pos), 0);
 }
 
-// Trilinear sample of 160^3 3D velocity + pressure field within active camera window
+fn sample_sdf_world(pos: vec3<f32>) -> f32 {
+    if (pos.y <= -192.0) { return -1.0; }
+    let b = pos - vec3<f32>(0.5);
+    let b0 = floor(b);
+    let f = b - b0;
+    let v000 = get_voxel(b0 + vec3<f32>(0.0, 0.0, 0.0));
+    let v100 = get_voxel(b0 + vec3<f32>(1.0, 0.0, 0.0));
+    let v010 = get_voxel(b0 + vec3<f32>(0.0, 1.0, 0.0));
+    let v110 = get_voxel(b0 + vec3<f32>(1.0, 1.0, 0.0));
+    let v001 = get_voxel(b0 + vec3<f32>(0.0, 0.0, 1.0));
+    let v101 = get_voxel(b0 + vec3<f32>(1.0, 0.0, 1.0));
+    let v011 = get_voxel(b0 + vec3<f32>(0.0, 1.0, 1.0));
+    let v111 = get_voxel(b0 + vec3<f32>(1.0, 1.0, 1.0));
+    let d000 = select(4.0, v000.g * 0.5, abs(v000.r) > 0.5 || v000.g < 7.5);
+    let d100 = select(4.0, v100.g * 0.5, abs(v100.r) > 0.5 || v100.g < 7.5);
+    let d010 = select(4.0, v010.g * 0.5, abs(v010.r) > 0.5 || v010.g < 7.5);
+    let d110 = select(4.0, v110.g * 0.5, abs(v110.r) > 0.5 || v110.g < 7.5);
+    let d001 = select(4.0, v001.g * 0.5, abs(v001.r) > 0.5 || v001.g < 7.5);
+    let d101 = select(4.0, v101.g * 0.5, abs(v101.r) > 0.5 || v101.g < 7.5);
+    let d011 = select(4.0, v011.g * 0.5, abs(v011.r) > 0.5 || v011.g < 7.5);
+    let d111 = select(4.0, v111.g * 0.5, abs(v111.r) > 0.5 || v111.g < 7.5);
+    let dx00 = mix(d000, d100, f.x);
+    let dx10 = mix(d010, d110, f.x);
+    let dx01 = mix(d001, d101, f.x);
+    let dx11 = mix(d011, d111, f.x);
+    return mix(mix(dx00, dx10, f.y), mix(dx01, dx11, f.y), f.z);
+}
+
+fn get_sdf_normal(pos: vec3<f32>) -> vec3<f32> {
+    if (pos.y <= -191.8) { return vec3<f32>(0.0, 1.0, 0.0); }
+    let e = 0.35;
+    let k1 = vec3<f32>( 1.0, -1.0, -1.0);
+    let k2 = vec3<f32>(-1.0, -1.0,  1.0);
+    let k3 = vec3<f32>(-1.0,  1.0, -1.0);
+    let k4 = vec3<f32>( 1.0,  1.0,  1.0);
+    let g = k1 * sample_sdf_world(pos + k1 * e)
+          + k2 * sample_sdf_world(pos + k2 * e)
+          + k3 * sample_sdf_world(pos + k3 * e)
+          + k4 * sample_sdf_world(pos + k4 * e);
+    let gl = length(g);
+    if (gl < 0.001) { return vec3<f32>(0.0, 1.0, 0.0); }
+    return g / gl;
+}
+
 fn sample_wind_vel(pos: vec3<f32>, cam_pos: vec3<f32>) -> vec4<f32> {
     if (any(abs(pos - cam_pos) > vec3<f32>(77.0))) {
         return vec4<f32>(0.0);
@@ -212,49 +328,157 @@ fn sample_wind_vel(pos: vec3<f32>, cam_pos: vec3<f32>) -> vec4<f32> {
     let cx10 = mix(c010, c110, f.x);
     let cx01 = mix(c001, c101, f.x);
     let cx11 = mix(c011, c111, f.x);
-    let cxy0 = mix(cx00, cx10, f.y);
-    let cxy1 = mix(cx01, cx11, f.y);
-    return mix(cxy0, cxy1, f.z);
+    return mix(mix(cx00, cx10, f.y), mix(cx01, cx11, f.y), f.z);
 }
 
-// True if position is inside solid voxel or below true bedrock floor
 fn check_collision(pos: vec3<f32>) -> bool {
     if (pos.y <= -192.0) { return true; }
     let vox = get_voxel(pos);
     return abs(vox.r) > 0.5 && vox.g <= 0.0;
 }
 
-// Estimate collision normal using neighboring voxel samples
 fn get_normal(pos: vec3<f32>) -> vec3<f32> {
     if (pos.y <= -191.8) { return vec3<f32>(0.0, 1.0, 0.0); }
     let eps = 0.5;
-    let s_xp = check_collision(pos + vec3<f32>(eps, 0.0, 0.0));
-    let s_xm = check_collision(pos - vec3<f32>(eps, 0.0, 0.0));
-    let s_yp = check_collision(pos + vec3<f32>(0.0, eps, 0.0));
-    let s_ym = check_collision(pos - vec3<f32>(0.0, eps, 0.0));
-    let s_zp = check_collision(pos + vec3<f32>(0.0, 0.0, eps));
-    let s_zm = check_collision(pos - vec3<f32>(0.0, 0.0, eps));
-
     var n = vec3<f32>(
-        f32(i32(s_xm) - i32(s_xp)),
-        f32(i32(s_ym) - i32(s_yp)),
-        f32(i32(s_zm) - i32(s_zp))
+        f32(i32(check_collision(pos - vec3<f32>(eps, 0.0, 0.0))) - i32(check_collision(pos + vec3<f32>(eps, 0.0, 0.0)))),
+        f32(i32(check_collision(pos - vec3<f32>(0.0, eps, 0.0))) - i32(check_collision(pos + vec3<f32>(0.0, eps, 0.0)))),
+        f32(i32(check_collision(pos - vec3<f32>(0.0, 0.0, eps))) - i32(check_collision(pos + vec3<f32>(0.0, 0.0, eps))))
     );
     let len = length(n);
-    if (len < 0.1) {
-        return vec3<f32>(0.0, 1.0, 0.0);
-    }
+    if (len < 0.1) { return vec3<f32>(0.0, 1.0, 0.0); }
     return n / len;
+}
+
+fn quat_from_dir_roll(dir: vec3<f32>, roll: f32) -> vec4<f32> {
+    var qa = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    if (dir.z < -0.9995) {
+        qa = vec4<f32>(1.0, 0.0, 0.0, 0.0);
+    } else {
+        qa = normalize(vec4<f32>(-dir.y, dir.x, 0.0, 1.0 + dir.z));
+    }
+    let hr = roll * 0.5;
+    let sr = sin(hr);
+    let cr = cos(hr);
+    return vec4<f32>(
+        qa.x * cr - qa.y * sr,
+        qa.y * cr + qa.x * sr,
+        qa.w * sr + qa.z * cr,
+        qa.w * cr - qa.z * sr
+    );
+}
+
+fn quat_axis_angle(axis: vec3<f32>, ang: f32) -> vec4<f32> {
+    let ha = ang * 0.5;
+    return vec4<f32>(axis * sin(ha), cos(ha));
+}
+
+fn push_raster_instance(
+    pos: vec3<f32>,
+    mesh_id: u32,
+    mat_id: u32,
+    quat: vec4<f32>,
+    scale: vec3<f32>,
+    emissive: f32,
+    prim_rgba: vec4<f32>,
+    trim_rgba: vec4<f32>
+) {
+    let cpu_cnt = u32(max(0.0, u_sim.p2.z + 0.5));
+    let max_inst = u32(max(1.0, u_sim.p2.w + 0.5));
+    let gi = atomicAdd(&raster_gpu_count[0], 1u);
+    let dst = cpu_cnt + gi;
+    if (dst < max_inst) {
+        let ids = (mesh_id & 0xFFFFu) | ((mat_id & 0xFFFFu) << 16u);
+        var ri: RasterInstance;
+        ri.pos_ids = vec4<f32>(pos, bitcast<f32>(ids));
+        ri.quat = quat;
+        ri.scale_col = vec4<u32>(
+            pack2x16float(vec2<f32>(scale.x, scale.y)),
+            pack2x16float(vec2<f32>(scale.z, emissive)),
+            pack4x8unorm(clamp(prim_rgba, vec4<f32>(0.0), vec4<f32>(1.0))),
+            pack4x8unorm(clamp(trim_rgba, vec4<f32>(0.0), vec4<f32>(1.0)))
+        );
+        raster_instances[dst] = ri;
+    }
+}
+
+fn emit_gpu_fx_burst(origin: vec3<f32>, nrm: vec3<f32>, n_sparks: u32, n_shards: u32, shard_mat: u32, seed_base: u32) {
+    let total = n_sparks + n_shards;
+    if (total == 0u) { return; }
+    let base = atomicAdd(&proj_hits[1], total);
+    for (var k = 0u; k < total; k = k + 1u) {
+        let slot = PROJ_PARTICLE_SLOTS + ((base + k) % FX_PARTICLE_RING);
+        let sd = seed_base + k * 97u + base * 13u;
+        let jit = random_in_sphere(sd);
+        var np: Particle;
+        np.pos = origin + nrm * 0.14 + jit * 0.08;
+        if (k < n_sparks) {
+            np.vel = nrm * 8.5 + jit * 6.2 + vec3<f32>(0.0, 2.2, 0.0);
+            np.life = 0.55 + hash(sd + 17u) * 0.45;
+            np.max_life_type = bitcast<f32>(pack2x16float(vec2<f32>(np.life, 0.0)));
+        } else {
+            let ptype_s = f32(600u + clamp(shard_mat, 1u, 255u));
+            np.vel = nrm * 6.8 + jit * 5.4 + vec3<f32>(0.0, 3.4, 0.0);
+            np.life = 1.65 + hash(sd + 43u) * 0.95;
+            np.max_life_type = bitcast<f32>(pack2x16float(vec2<f32>(np.life, ptype_s)));
+        }
+        particles[slot] = np;
+    }
+}
+
+fn push_proj_hit(slot: u32, evt: u32, wall_hit: u32, gen: u32, pos: vec3<f32>, vel: vec3<f32>, target_code: u32, dist_m: f32) {
+    let hi = atomicAdd(&proj_hits[0], 1u);
+    if (hi < PROJ_HIT_CAP) {
+        let b = 4u + hi * 8u;
+        let pack0 = (slot & 0x1FFFu)
+                  | ((evt & 0x7u) << 13u)
+                  | ((wall_hit & 0x1u) << 16u)
+                  | ((gen & 0x7FFFu) << 17u);
+        let dm = min(u32(max(0.0, dist_m * 10.0 + 0.5)), 65535u);
+        let pack1 = (target_code & 0xFFFFu) | (dm << 16u);
+        atomicStore(&proj_hits[b + 0u], bitcast<u32>(pos.x));
+        atomicStore(&proj_hits[b + 1u], bitcast<u32>(pos.y));
+        atomicStore(&proj_hits[b + 2u], bitcast<u32>(pos.z));
+        atomicStore(&proj_hits[b + 3u], pack0);
+        atomicStore(&proj_hits[b + 4u], bitcast<u32>(vel.x));
+        atomicStore(&proj_hits[b + 5u], bitcast<u32>(vel.y));
+        atomicStore(&proj_hits[b + 6u], bitcast<u32>(vel.z));
+        atomicStore(&proj_hits[b + 7u], pack1);
+    }
+}
+
+fn sample_near_wall_mat(pos: vec3<f32>) -> u32 {
+    let v0 = get_voxel(pos);
+    if (abs(v0.r) > 0.5 && abs(v0.r) < 250.0) {
+        return clamp(u32(round(abs(v0.r))), 1u, 31u);
+    }
+    let offs = array<vec3<f32>, 6>(
+        vec3<f32>( 0.6, 0.0, 0.0), vec3<f32>(-0.6, 0.0, 0.0),
+        vec3<f32>( 0.0, 0.6, 0.0), vec3<f32>( 0.0,-0.6, 0.0),
+        vec3<f32>( 0.0, 0.0, 0.6), vec3<f32>( 0.0, 0.0,-0.6)
+    );
+    for (var k = 0u; k < 6u; k = k + 1u) {
+        let vk = get_voxel(pos + offs[k]);
+        if (abs(vk.r) > 0.5 && abs(vk.r) < 250.0) {
+            return clamp(u32(round(abs(vk.r))), 1u, 31u);
+        }
+    }
+    return 1u;
 }
 
 @compute @workgroup_size(64)
 fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let i = global_id.x;
 
-    // Keep @binding(3) vel_texture & @binding(4) curl_texture live in pipeline layout even when particles are dead
+    // Keep all 12 bindings unconditionally live in WebGPU auto-layout even when idle
     if (i == 0u && (textureLoad(vel_texture, vec3<i32>(0), 0).x < -999999.0
-                 || textureLoad(curl_texture, vec3<i32>(0), 0).x < -999999.0)) {
+                 || textureLoad(curl_texture, vec3<i32>(0), 0).x < -999999.0
+                 || s_entities[0].pos_type.x < -999999.0
+                 || proj_meta[0].phys.x < -999999.0)) {
         atomicAdd(&indirect_args[5], 0u);
+        atomicAdd(&proj_hits[0], 0u);
+        atomicAdd(&raster_gpu_count[0], 0u);
+        raster_instances[0].pos_ids = vec4<f32>(0.0);
     }
 
     if (i >= MAX_PARTICLES) { return; }
@@ -262,76 +486,405 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     var p = particles[i];
     if (p.life <= 0.0) { return; }
 
-    let dt = time_params[0];
-    let cam_pos = vec3<f32>(time_params[1], time_params[2], time_params[3]);
+    let dt = clamp(u_sim.p0.x, 0.001, 0.05);
+    let cam_pos = u_sim.p0.yzw;
+    let time_sec = u_sim.p1.x;
+    let frame_u = u32(max(0.0, u_sim.p1.w));
+    let ent_cnt = min(u32(max(0.0, u_sim.p2.x + 0.5)), 256u);
+    let bh_c = u_sim.p3.xyz;
+    let bh_r_signed = u_sim.p3.w;
 
-    // Unpack max_life and ptype
+    // =========================================================================
+    // PARTITION A: Wave64 Workgroups [0 .. 127] (`i < 8192u`) — GPU Projectiles!
+    // =========================================================================
+    if (i < PROJ_PARTICLE_SLOTS) {
+        var pmeta = proj_meta[i];
+        let rad = max(pmeta.phys.x, 0.05);
+        let grav = pmeta.phys.y;
+        let restit = pmeta.phys.z;
+        let homing = pmeta.phys.w;
+
+        let mesh_id = pmeta.ctrl.x & 0xFFu;
+        let mat_id = (pmeta.ctrl.x >> 8u) & 0x3FFu;
+        let faction = (pmeta.ctrl.x >> 18u) & 0x3u;
+        let flags = pmeta.ctrl.x >> 20u;
+
+        var bounces = i32(pmeta.ctrl.y & 0xFFu);
+        var pierce = i32((pmeta.ctrl.y >> 8u) & 0xFFu);
+        let gen = (pmeta.ctrl.y >> 16u) & 0x7FFFu;
+        var is_mine = (pmeta.ctrl.y >> 31u) != 0u;
+
+        let dt_tm = unpack2x16float(pmeta.ctrl.w);
+        var dist_m = dt_tm.x;
+        var ttimer = dt_tm.y;
+
+        // Black Hole Keplerian whirlpool & Event-Horizon swallow!
+        if (bh_r_signed > 50.0) {
+            let star_r = bh_r_signed - 100.0;
+            let rel_s = p.pos - bh_c;
+            let dp_s = length(rel_s);
+            let r_gale = star_r * 30.0 + 12.5;
+            if (dp_s > 0.12 && dp_s < r_gale && !is_mine) {
+                let fall_s = clamp(1.0 - dp_s / r_gale, 0.0, 1.0);
+                p.vel += (rel_s / dp_s) * ((28.0 + 78.0 * star_r / max(dp_s, 0.75)) * fall_s * dt);
+            }
+        } else if (abs(bh_r_signed) > 0.02) {
+            let rs_p = abs(bh_r_signed);
+            let rel_bh = p.pos - bh_c;
+            let dp_bh = length(rel_bh);
+            if (dp_bh <= rs_p * 1.04) {
+                p.life = 0.0;
+                particles[i] = p;
+                return;
+            }
+            let r_reach = rs_p * 34.0 + 13.5;
+            if (dp_bh < r_reach) {
+                is_mine = false;
+                let az_p = time_sec * 0.14;
+                let n_disk = normalize(vec3<f32>(cos(az_p) * 0.268, 0.963, sin(az_p) * 0.268));
+                let h_dp = dot(rel_bh, n_disk);
+                let q_pl = rel_bh - n_disk * h_dp;
+                let tang_p = normalize(cross(n_disk, q_pl + vec3<f32>(0.0005, 0.0, 0.0005)));
+                let fall_p = clamp(1.0 - dp_bh / r_reach, 0.0, 1.0);
+                let grav_p = (36.0 + 115.0 * rs_p / max(dp_bh, 0.55)) * fall_p;
+                let swirl_p = (28.0 + 54.0 * sqrt(rs_p / max(dp_bh, 0.55))) * fall_p;
+                let plane_push = -n_disk * clamp(h_dp * 16.0, -28.0, 28.0) * fall_p;
+                p.vel += ((-rel_bh / dp_bh) * grav_p + tang_p * swirl_p + plane_push) * dt;
+            }
+        }
+
+        if (is_mine) {
+            // Armed Caltrop Floor Mine: proximity trip against hostile creatures!
+            for (var ei = 0u; ei < ent_cnt; ei = ei + 1u) {
+                let e = s_entities[ei];
+                if (e.pos_type.w >= 3.5) {
+                    let pl = p.pos - e.pos_type.xyz;
+                    let er = e.extents_rad.w + rad + 0.95;
+                    if (dot(pl, pl) <= er * er) {
+                        push_proj_hit(i, 1u, 0u, gen, p.pos, vec3<f32>(0.0, 8.0, 0.0), ei, dist_m);
+                        emit_gpu_fx_burst(p.pos, vec3<f32>(0.0, 1.0, 0.0), 10u, 4u, max(mat_id, 1u), i * 31u + frame_u);
+                        p.life = 0.0;
+                        particles[i] = p;
+                        return;
+                    }
+                }
+            }
+        } else {
+            // Aerodynamic slipstream + gravity + modifiers
+            let wind_p = sample_wind_vel(p.pos, cam_pos);
+            if (dot(wind_p.xyz, wind_p.xyz) > 0.01) {
+                p.vel = mix(p.vel, wind_p.xyz * 15.5, clamp(0.42 * dt, 0.0, 0.15));
+            }
+            p.vel.y -= grav * dt;
+
+            if ((flags & FLAG_HOVER) != 0u) {
+                p.vel *= 1.0 / (1.0 + 4.8 * dt);
+            }
+            if ((flags & FLAG_BOOMERANG) != 0u) {
+                let to_cam = (cam_pos - vec3<f32>(0.0, 0.25, 0.0)) - p.pos;
+                let clen = length(to_cam);
+                if (clen > 0.35) {
+                    p.vel = p.vel * (1.0 / (1.0 + 1.15 * dt)) + (to_cam / clen) * (88.0 * dt);
+                }
+            } else if (mesh_id == 7u) {
+                let max_l_chk = max(unpack2x16float(bitcast<u32>(p.max_life_type)).x, 0.05);
+                if ((max_l_chk - p.life) > 0.50 || bounces <= 0) {
+                    let to_cam = (cam_pos - vec3<f32>(0.0, 0.18, 0.0)) - p.pos;
+                    let clen = length(to_cam);
+                    if (clen < 1.35 && (max_l_chk - p.life) > 0.28) {
+                        push_proj_hit(i, 4u, 0u, gen, p.pos, p.vel, 0xFFFCu, dist_m);
+                        p.life = 0.0;
+                        particles[i] = p;
+                        return;
+                    }
+                    if (clen > 0.25) {
+                        let cspd = max(length(p.vel), 32.0);
+                        p.vel = normalize(mix(p.vel / max(length(p.vel), 0.01), to_cam / clen, clamp(4.6 * dt, 0.0, 0.45))) * cspd;
+                    }
+                }
+            }
+            if ((flags & FLAG_HELIX_SINE) != 0u) {
+                let spd_h = length(p.vel);
+                if (spd_h > 1.0) {
+                    let fwd = p.vel / spd_h;
+                    let side = normalize(cross(fwd, vec3<f32>(0.0, 1.0, 0.01)) + vec3<f32>(0.001, 0.0, 0.0));
+                    let up_h = cross(side, fwd);
+                    let ph = time_sec * 18.0 + f32(i & 7u) * 1.57;
+                    p.vel += (side * cos(ph) + up_h * sin(ph)) * (26.0 * dt);
+                }
+            }
+
+            // GPU Homing toward hostile creatures (`s_entities[ei].pos_type.w >= 3.5`)
+            if (abs(homing) > 0.05 && faction == 0u && ent_cnt > 0u) {
+                let spd_0 = length(p.vel);
+                if (spd_0 > 0.2) {
+                    let fwd0 = p.vel / spd_0;
+                    let repel = homing < 0.0;
+                    let abs_h = abs(homing);
+                    var best_sc: f32 = 999.0;
+                    var best_dir = fwd0;
+                    var found_h = false;
+                    for (var ei = 0u; ei < ent_cnt; ei = ei + 1u) {
+                        let e = s_entities[ei];
+                        if (e.pos_type.w < 3.5) { continue; }
+                        let dv = (e.pos_type.xyz + vec3<f32>(0.0, 0.2, 0.0)) - p.pos;
+                        let dd = length(dv);
+                        if (dd > 0.25 && dd < 34.0) {
+                            let ud = dv / dd;
+                            let al = dot(ud, fwd0);
+                            let sc_h = dd * (1.15 - 0.35 * al);
+                            if (al > select(-0.35, -1.01, abs_h > 7.5) && sc_h < best_sc) {
+                                best_sc = sc_h;
+                                best_dir = select(ud, -ud + vec3<f32>(0.0, 0.16, 0.0), repel);
+                                found_h = true;
+                            }
+                        }
+                    }
+                    if (found_h) {
+                        let bl = clamp(abs_h * dt, 0.0, 0.56);
+                        p.vel = normalize(mix(fwd0, normalize(best_dir), bl)) * spd_0;
+                    }
+                }
+            }
+
+            // 4-Substep Swept Entity & Trilinear SDF Wall Collision!
+            let sub_dt = dt * 0.25;
+            let hit_r = clamp(rad, 0.06, 0.78);
+            for (var s = 0u; s < 4u; s = s + 1u) {
+                let nx_p = p.pos + p.vel * sub_dt;
+                dist_m += length(nx_p - p.pos);
+
+                var ent_hit = false;
+                var hit_target: u32 = 0xFFFFu;
+
+                if (faction == 1u) {
+                    // Enemy shot -> test Player capsule!
+                    let cp_top = cam_pos;
+                    let cp_bot = cam_pos - vec3<f32>(0.0, 1.10, 0.0);
+                    let seg = cp_top - cp_bot;
+                    let h_t = clamp(dot(nx_p - cp_bot, seg) / max(dot(seg, seg), 0.001), 0.0, 1.0);
+                    if (length(nx_p - (cp_bot + seg * h_t)) <= (0.46 + rad)) {
+                        ent_hit = true;
+                        hit_target = 0xFFFEu;
+                    }
+                }
+
+                if (!ent_hit && ent_cnt > 0u) {
+                    for (var ei = 0u; ei < ent_cnt; ei = ei + 1u) {
+                        let e = s_entities[ei];
+                        let et = e.pos_type.w;
+                        let valid_t = (et >= 1.5) && ((faction == 0u) || (et < 3.5));
+                        if (!valid_t) { continue; }
+                        let pl = nx_p - e.pos_type.xyz;
+                        let rc = e.extents_rad.w * 1.85 + rad + 0.35;
+                        if (dot(pl, pl) > rc * rc) { continue; }
+                        var ed: f32 = 1000.0;
+                        if (et > 4.5) {
+                            ed = length(vec3<f32>(pl.x, pl.y * 0.56, pl.z)) - e.extents_rad.w;
+                        } else {
+                            ed = length(pl) - e.extents_rad.w;
+                        }
+                        if (ed <= rad) {
+                            ent_hit = true;
+                            hit_target = ei;
+                            break;
+                        }
+                    }
+                }
+
+                let d_sdf = sample_sdf_world(nx_p);
+                let wall_hit = (nx_p.y <= -192.0) || (d_sdf <= hit_r);
+
+                if (ent_hit || wall_hit) {
+                    let spd_c = max(length(p.vel), 0.01);
+                    let dir_c = p.vel / spd_c;
+
+                    // 1. Cleaving Chakram (`FLAG_CLEAVE`) through creature
+                    if (((flags & FLAG_CLEAVE) != 0u) && ent_hit && !wall_hit) {
+                        push_proj_hit(i, 2u, 0u, gen, nx_p, p.vel, hit_target, dist_m);
+                        emit_gpu_fx_burst(nx_p, -dir_c, 8u, 2u, max(mat_id, 14u), i * 53u + frame_u);
+                        p.pos = nx_p + dir_c * (rad * 1.5 + 0.92);
+                        // Smart-bank Chakram toward nearest other enemy within 14.5m!
+                        var best_d: f32 = 14.5;
+                        var bank_d = dir_c;
+                        for (var bi = 0u; bi < ent_cnt; bi = bi + 1u) {
+                            if (bi == hit_target) { continue; }
+                            let be = s_entities[bi];
+                            if (be.pos_type.w < 3.5) { continue; }
+                            let bv = be.pos_type.xyz - p.pos;
+                            let bd = length(bv);
+                            if (bd > 0.4 && bd < best_d) {
+                                best_d = bd;
+                                bank_d = bv / bd;
+                            }
+                        }
+                        p.vel = normalize(mix(dir_c, bank_d, 0.85)) * spd_c;
+                        break;
+                    }
+
+                    // 2. Pierce-through
+                    if (pierce > 0) {
+                        pierce -= 1;
+                        push_proj_hit(i, 2u, select(0u, 1u, wall_hit && !ent_hit), gen, nx_p, p.vel, hit_target, dist_m);
+                        emit_gpu_fx_burst(nx_p, -dir_c, 5u, 2u, select(max(mat_id, 14u), sample_near_wall_mat(nx_p), wall_hit), i * 67u + frame_u);
+                        p.pos = nx_p + dir_c * (rad * 1.4 + 0.62);
+                        break;
+                    }
+
+                    // 3. Smooth SDF Wall Ricochet (`bounces > 0`)
+                    if (wall_hit && !ent_hit && bounces > 0) {
+                        let wn = get_sdf_normal(nx_p);
+                        let vn = dot(p.vel, wn);
+                        if (vn < 0.0) {
+                            p.vel = (p.vel - 2.0 * vn * wn) * restit;
+                        }
+                        if ((flags & FLAG_CLEAVE) != 0u) {
+                            p.vel.y *= 0.24;
+                            let nspd = clamp(spd_c * 1.01, 32.0, 145.0);
+                            p.vel = normalize(p.vel + vec3<f32>(0.0001, 0.0, 0.0)) * nspd;
+                        }
+                        p.pos = nx_p + wn * (hit_r + 0.14);
+                        bounces -= 1;
+                        let wmat = sample_near_wall_mat(nx_p);
+                        emit_gpu_fx_burst(p.pos, wn, 7u, 2u, wmat, i * 79u + frame_u + u32(bounces));
+                        if ((flags & FLAG_REPORT_BOUNCE) != 0u) {
+                            push_proj_hit(i, 3u, 1u, gen, p.pos, p.vel, 0xFFFFu, dist_m);
+                        }
+                        break;
+                    }
+
+                    // 4. Caltrop Proximity Mine Arming on Floor/Wall (`bounces == 0`)
+                    if (((flags & FLAG_CALTROP) != 0u) && wall_hit && !ent_hit) {
+                        let wn = get_sdf_normal(nx_p);
+                        p.pos = nx_p + wn * (rad * 0.62 + 0.05);
+                        p.vel = vec3<f32>(0.0);
+                        is_mine = true;
+                        emit_gpu_fx_burst(p.pos, wn, 5u, 0u, 1u, i * 89u + frame_u);
+                        break;
+                    }
+
+                    // 5. Final Impact!
+                    let out_n = select(-dir_c, get_sdf_normal(nx_p), wall_hit);
+                    let sh_mat = select(select(14u, mat_id, mat_id >= 1u && mat_id < 256u), sample_near_wall_mat(nx_p), wall_hit);
+                    push_proj_hit(i, 1u, select(0u, 1u, wall_hit && !ent_hit), gen, nx_p, p.vel, hit_target, dist_m);
+                    emit_gpu_fx_burst(nx_p, out_n, 8u, 4u, sh_mat, i * 101u + frame_u);
+                    p.life = 0.0;
+                    particles[i] = p;
+                    return;
+                } else {
+                    p.pos = nx_p;
+                }
+            }
+        }
+
+        // Mid-air Timer Trigger & Lifetime Expiration
+        if (ttimer > 0.0) {
+            ttimer -= dt;
+            if (ttimer <= 0.0) {
+                ttimer = 0.0;
+                push_proj_hit(i, 4u, 0u, gen, p.pos, p.vel, 0xFFFFu, dist_m);
+            }
+        }
+
+        p.life -= dt;
+        if (p.life <= 0.0 || p.pos.y < -240.0) {
+            if ((flags & FLAG_REPORT_EXPIRE) != 0u) {
+                push_proj_hit(i, 4u, 0u, gen, p.pos, p.vel, 0xFFFDu, dist_m);
+            }
+            p.life = 0.0;
+            particles[i] = p;
+            return;
+        }
+
+        // Optional GPU spark trail
+        if (((flags & FLAG_TRAIL_SPARKS) != 0u) && !is_mine && ((frame_u + i) & 3u) == 0u) {
+            let tslot = PROJ_PARTICLE_SLOTS + (atomicAdd(&proj_hits[1], 1u) % FX_PARTICLE_RING);
+            var tp: Particle;
+            tp.pos = p.pos;
+            tp.vel = -p.vel * 0.06 + vec3<f32>(0.0, 0.55, 0.0);
+            tp.life = 0.42;
+            tp.max_life_type = bitcast<f32>(pack2x16float(vec2<f32>(0.42, 4.0)));
+            particles[tslot] = tp;
+        }
+
+        // Save updated projectile metadata
+        let mine_bit = select(0u, 0x80000000u, is_mine);
+        pmeta.ctrl.y = (u32(max(0, bounces)) & 0xFFu)
+                     | ((u32(max(0, pierce)) & 0xFFu) << 8u)
+                     | (gen << 16u)
+                     | mine_bit;
+        pmeta.ctrl.w = pack2x16float(vec2<f32>(min(dist_m, 6500.0), max(0.0, ttimer)));
+        proj_meta[i] = pmeta;
+        particles[i] = p;
+
+        // Emit 48B Opaque 3D Mesh Instance into `carp-wgpu-raster`!
+        let spd_vis = length(p.vel);
+        let dir_vis = select(vec3<f32>(0.0, 0.0, 1.0), p.vel / max(spd_vis, 0.001), spd_vis > 0.05);
+        let c_unp = unpack4x8unorm(pmeta.ctrl.z);
+        let emissive = c_unp.a * 3.5;
+        let prim_col = vec4<f32>(c_unp.rgb, 1.0);
+        let trim_col = vec4<f32>(mix(c_unp.rgb * 1.35, vec3<f32>(1.0, 0.96, 0.88), 0.55), 0.25);
+
+        var q_vis = quat_from_dir_roll(dir_vis, time_sec * 14.0 + f32(i));
+        var s_vis = vec3<f32>(rad * 1.18, rad * 1.18, rad * clamp(1.35 + spd_vis * 0.024, 1.35, 3.85));
+        if (mesh_id == 7u) {
+            // SAW-RING Chakram: flat XZ razor wheel spinning at high RPM!
+            q_vis = quat_axis_angle(vec3<f32>(0.0, 1.0, 0.0), time_sec * 24.0 + f32(i));
+            s_vis = vec3<f32>(rad * 1.35, rad * 1.15, rad * 1.35);
+        } else if (mesh_id == 8u) {
+            // CALTROP-JACK: tumbles in flight, rests cleanly when armed!
+            let spin_t = select(time_sec * 9.0 + f32(i), f32(i) * 1.7, is_mine);
+            let ax_j = normalize(vec3<f32>(sin(f32(i) * 1.3), 0.8, cos(f32(i) * 2.1)));
+            q_vis = quat_axis_angle(ax_j, spin_t);
+            s_vis = vec3<f32>(rad * 1.32);
+        } else if (mesh_id >= 1u && mesh_id <= 4u) {
+            // Faceted Slug / Buckshot / Mortar Icosahedron or Rock Shard!
+            let ax_s = normalize(vec3<f32>(cos(f32(i) * 1.7), sin(f32(i) * 2.3), 0.65));
+            q_vis = quat_axis_angle(ax_s, time_sec * 11.0 + f32(i));
+            s_vis = vec3<f32>(rad * 1.12);
+        }
+        push_raster_instance(p.pos, mesh_id, mat_id, q_vis, s_vis, emissive, prim_col, trim_col);
+        return;
+    }
+
+    // =========================================================================
+    // PARTITION B: Wave64 Workgroups [128 .. 4095] (`i >= 8192u`) — FX & 3D Shrapnel!
+    // =========================================================================
     let unpacked = unpack2x16float(bitcast<u32>(p.max_life_type));
+    let max_life = max(unpacked.x, 0.01);
     let ptype = u32(unpacked.y + 0.5);
+    let is_shrapnel_3d = ptype >= 600u;
 
-    // Physical properties + aerodynamic vel_texture coupling tailored per particle type
-    var grav = -9.8;
+    var grav_fx = -9.8;
     var drag = 0.98;
     var bounciness = 0.55;
     var wind_couple = 4.0;
 
-    if (ptype == 0u) {
-        // 0: Sparks - energetic, bouncy, ballistic + turbulent eddy swirl!
-        grav = -11.0;
-        drag = 0.975;
-        bounciness = 0.55;
-        wind_couple = 5.4;
+    if (is_shrapnel_3d) {
+        grav_fx = -17.5;
+        drag = 0.988;
+        bounciness = 0.36;
+        wind_couple = 1.65;
+    } else if (ptype == 0u) {
+        grav_fx = -11.0; drag = 0.975; bounciness = 0.55; wind_couple = 5.4;
     } else if (ptype == 1u) {
-        // 1: Dust - light, floats, high air drag, swept & re-suspended by gusts!
-        grav = -1.8;
-        drag = 0.88;
-        bounciness = 0.0;
-        wind_couple = 9.8;
+        grav_fx = -1.8;  drag = 0.88;  bounciness = 0.0;  wind_couple = 9.8;
     } else if (ptype == 2u) {
-        // 2: Debris - heavy rock chunks, resists gentle breeze, launched by shockwaves!
-        grav = -15.0;
-        drag = 0.985;
-        bounciness = 0.30;
-        wind_couple = 1.75;
+        grav_fx = -15.0; drag = 0.985; bounciness = 0.30; wind_couple = 1.75;
     } else if (ptype == 3u) {
-        // 3: Smoke - buoyant plumes sculpted into mushroom clouds & slipstream rings!
-        grav = 2.0;
-        drag = 0.86;
-        bounciness = 0.0;
-        wind_couple = 9.5;
+        grav_fx = 2.0;   drag = 0.86;  bounciness = 0.0;  wind_couple = 9.5;
     } else if (ptype >= 101u && ptype <= 132u) {
-        // 101..132: Pressurized Flask Liquid Stream - matches parabolic raycast arc!
-        grav = -18.0;
-        drag = 0.996;
-        bounciness = 0.25;
-        wind_couple = 1.25;
+        grav_fx = -18.0; drag = 0.996; bounciness = 0.25; wind_couple = 1.25;
     } else if (ptype >= 201u && ptype <= 232u) {
-        // 201..232: Pressurized Gas Bellows Gust / Flamethrower - fast blast that billows upward
-        grav = 1.6;
-        drag = 0.945;
-        bounciness = 0.12;
-        wind_couple = 4.2;
+        grav_fx = 1.6;   drag = 0.945; bounciness = 0.12; wind_couple = 4.2;
     } else if ((ptype >= 301u && ptype <= 390u) || (ptype >= 501u && ptype <= 532u)) {
-        // 301..390 & 501..532: Big Succ / Bellows / Solid Sack Vacuum Streaks into nozzle
-        grav = 0.0;
-        drag = 0.995;
-        bounciness = 0.0;
-        wind_couple = 0.0;
+        grav_fx = 0.0;   drag = 0.995; bounciness = 0.0;  wind_couple = 0.0;
     } else if (ptype >= 401u && ptype <= 432u) {
-        // 401..432: Solid Sack Heavy Chunk Lob / Granular Pour - matches grav -22 raycast arc!
-        grav = -22.0;
-        drag = 0.994;
-        bounciness = 0.28;
-        wind_couple = 1.15;
+        grav_fx = -22.0; drag = 0.994; bounciness = 0.28; wind_couple = 1.15;
     } else {
-        // 4: Magic / Arcane - floaty, low gravity, high ricochet + wake swirl
-        grav = -0.5;
-        drag = 0.97;
-        bounciness = 0.75;
-        wind_couple = 5.8;
+        grav_fx = -0.5;  drag = 0.97;  bounciness = 0.75; wind_couple = 5.8;
     }
 
-    // Sample 3D GPU Velocity + Dynamic Pressure Field (vel_texture)
     let wind = sample_wind_vel(p.pos, cam_pos);
     let wind_spd2 = dot(wind.xyz, wind.xyz);
     let air_vel = wind.xyz * 15.5;
@@ -339,9 +892,7 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     if (wind_couple > 0.01 && (wind_spd2 > 0.0004 || abs(wind.w) > 0.08)) {
         let w_blend = clamp(wind_couple * dt, 0.0, 0.65);
         p.vel = mix(p.vel, air_vel, w_blend);
-
         if (ptype == 0u || ptype == 4u) {
-            // Turbulent eddy swirl on sparks & arcane glints!
             let phase = f32(i % 1024u) * 0.173 + p.life * 11.0;
             let swirl_axis = vec3<f32>(sin(phase), cos(phase * 1.3), cos(phase * 0.7));
             p.vel += cross(wind.xyz, swirl_axis) * (10.5 * dt);
@@ -354,30 +905,21 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         }
     }
 
-    // Exact k-space divergence-free Kolmogorov 3D curl thermals (never clumps into sinks; preserves ballistic liquid/chunk arcs!)
     var eddy_gain: f32 = 0.0;
-    if (ptype == 0u) {
-        eddy_gain = 5.2 + min(sqrt(wind_spd2) * 4.0, 6.0);
-    } else if (ptype == 1u) {
-        eddy_gain = 2.8 + min(sqrt(wind_spd2) * 3.2, 4.5);
-    } else if (ptype == 3u) {
-        eddy_gain = 4.6 + min(sqrt(wind_spd2) * 3.5, 5.0);
-    } else if (ptype >= 201u && ptype <= 232u) {
-        eddy_gain = 3.8;
-    } else if (ptype == 4u) {
-        eddy_gain = 4.2;
+    if (!is_shrapnel_3d) {
+        if (ptype == 0u) { eddy_gain = 5.2 + min(sqrt(wind_spd2) * 4.0, 6.0); }
+        else if (ptype == 1u) { eddy_gain = 2.8 + min(sqrt(wind_spd2) * 3.2, 4.5); }
+        else if (ptype == 3u) { eddy_gain = 4.6 + min(sqrt(wind_spd2) * 3.5, 5.0); }
+        else if (ptype >= 201u && ptype <= 232u) { eddy_gain = 3.8; }
+        else if (ptype == 4u) { eddy_gain = 4.2; }
     }
     if (eddy_gain > 0.01) {
-        let time_sec = time_params[4];
         let c0 = sample_curl_p64(p.pos * 1.35 - vec3<f32>(time_sec * 0.90, time_sec * 1.40, 0.0));
         let c1 = sample_curl_p64(p.pos * 3.70 + vec3<f32>(0.0, -time_sec * 2.10, time_sec * 1.20));
         p.vel += (c0 * 0.72 + c1 * 0.36) * (eddy_gain * dt);
     }
 
-    // Gargantua Black Hole Keplerian accretion spiral OR Solar Supernova radial radiation-pressure gale!
-    let bh_r_signed = time_params[15];
     if (bh_r_signed > 50.0) {
-        let bh_c = vec3<f32>(time_params[12], time_params[13], time_params[14]);
         let star_r = bh_r_signed - 100.0;
         let rel_p = p.pos - bh_c;
         let dp_s = length(rel_p);
@@ -388,7 +930,6 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             p.vel += ((rel_p / dp_s) * gale_m + vec3<f32>(0.0, 12.0 * fall_s, 0.0)) * dt;
         }
     } else if (abs(bh_r_signed) > 0.02) {
-        let bh_c = vec3<f32>(time_params[12], time_params[13], time_params[14]);
         let rs_p = abs(bh_r_signed);
         let rel_p = p.pos - bh_c;
         let dp_bh = length(rel_p);
@@ -399,7 +940,7 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         }
         let r_reach = rs_p * 34.0 + 13.5;
         if (dp_bh < r_reach) {
-            let az_p = time_params[4] * 0.14;
+            let az_p = time_sec * 0.14;
             let n_disk = normalize(vec3<f32>(cos(az_p) * 0.268, 0.963, sin(az_p) * 0.268));
             let h_dp = dot(rel_p, n_disk);
             let q_pl = rel_p - n_disk * h_dp;
@@ -409,22 +950,37 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             let swirl_p = (28.0 + 54.0 * sqrt(rs_p / max(dp_bh, 0.55))) * fall_p;
             let plane_push = -n_disk * clamp(h_dp * 16.0, -28.0, 28.0) * fall_p;
             p.vel += ((-rel_p / dp_bh) * grav_p + tang_p * swirl_p + plane_push) * dt;
-            grav *= (1.0 - fall_p * 0.94);
+            grav_fx *= (1.0 - fall_p * 0.94);
         }
     }
 
-    // Apply gravity & air resistance
-    p.vel.y += grav * dt;
+    p.vel.y += grav_fx * dt;
     p.vel *= pow(drag, dt * 60.0);
 
-    // Predict next position
     let next_pos = p.pos + p.vel * dt;
-
-    // Voxel world collision detection and response (skip for vacuumed siphon streaks)
     let is_vacuum = (ptype >= 300u && ptype < 400u) || (ptype >= 500u && ptype < 600u);
     if (!is_vacuum && check_collision(next_pos)) {
-        let n = get_normal(next_pos);
-        if (bounciness > 0.05) {
+        let n = select(get_normal(next_pos), get_sdf_normal(next_pos), is_shrapnel_3d);
+        if (is_shrapnel_3d) {
+            let vn = dot(p.vel, n);
+            if (wind_spd2 > 0.18 || abs(wind.w) > 0.55) {
+                p.vel = air_vel * 0.65 + n * (3.2 + sqrt(wind_spd2) * 2.2);
+                p.pos = p.pos + n * 0.12;
+            } else if (vn < 0.0) {
+                let v_n = vn * n;
+                let v_t = p.vel - v_n;
+                let reb = (-v_n * bounciness) + (v_t * 0.68);
+                if (length(reb) < 1.35 && n.y > 0.52) {
+                    p.vel = vec3<f32>(0.0);
+                    p.pos = next_pos + n * 0.06;
+                } else {
+                    p.vel = reb;
+                    p.pos = p.pos + p.vel * dt + n * 0.06;
+                }
+            } else {
+                p.pos = next_pos;
+            }
+        } else if (bounciness > 0.05) {
             let vn = dot(p.vel, n);
             if (vn < 0.0) {
                 let v_normal = vn * n;
@@ -436,7 +992,6 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 p.pos = next_pos;
             }
         } else {
-            // Dust & Smoke: re-suspend off cave floors into swirling plumes when wind/shockwaves pass over!
             if (wind_spd2 > 0.20 || abs(wind.w) > 0.65) {
                 p.vel = air_vel * 0.55 + n * (2.2 + sqrt(wind_spd2) * 2.5);
                 p.pos = p.pos + n * 0.14;
@@ -449,12 +1004,26 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         p.pos = next_pos;
     }
 
-    // Decrement life
     p.life -= dt;
-
-    // Kill if expired or below true bedrock, otherwise compact into DrawIndirect active list!
     if (p.life <= 0.0 || p.pos.y < -240.0) {
         p.life = 0.0;
+    } else if (is_shrapnel_3d) {
+        let sh_mat = clamp(ptype - 600u, 1u, 525u);
+        let is_crys = (sh_mat == 8u || sh_mat == 9u || sh_mat == 14u || sh_mat == 15u || sh_mat == 17u);
+        let sh_mesh = select(2u + (i % 3u), 5u, is_crys);
+        let spd_s = length(p.vel);
+        let spin_ang = select(f32(i) * 1.13, f32(i) * 1.13 + p.life * (7.5 + f32(i & 7u) * 1.2), spd_s > 0.20);
+        let ax_sh = normalize(vec3<f32>(sin(f32(i) * 0.73), 0.65, cos(f32(i) * 1.37)));
+        let q_sh = quat_axis_angle(ax_sh, spin_ang);
+        let fade_s = clamp(p.life / min(max_life * 0.35, 0.40), 0.0, 1.0);
+        let base_sz = (0.075 + hash(i * 19u) * 0.085) * fade_s;
+        let glow_sh = select(0.0, 1.15, sh_mat == 14u || sh_mat == 15u || sh_mat == 17u || sh_mat == 25u || sh_mat == 258u || sh_mat == 259u);
+        push_raster_instance(
+            p.pos, sh_mesh, sh_mat, q_sh,
+            vec3<f32>(base_sz), glow_sh,
+            vec4<f32>(0.6, 0.6, 0.6, 1.0),
+            vec4<f32>(0.85, 0.85, 0.85, select(0.75, 0.18, is_crys))
+        );
     } else {
         let dst = atomicAdd(&indirect_args[5], 1u);
         if (dst < MAX_PARTICLES) {
@@ -465,4 +1034,3 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     particles[i] = p;
 }
 ")
-

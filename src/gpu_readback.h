@@ -162,3 +162,81 @@ static WGPUBuffer gpu_readback_create_chunk_map_buffer(WGPUContext* ctx) {
     };
     return wgpuDeviceCreateBuffer(ctx->device, &desc);
 }
+
+// --- Async GPU Particle-Projectile Hit Ringbuffer Readback (64 hits * 32B + 16B header = 2,064B, padded to 2,080B) ---
+#define PROJ_HIT_MAX_EVENTS 64
+#define PROJ_HIT_FLOATS 520
+#define PROJ_HIT_BYTES (PROJ_HIT_FLOATS * sizeof(float))
+
+static bool is_mapping_proj_hits = false;
+static bool proj_hits_ready = false;
+static union {
+    float    f[PROJ_HIT_FLOATS];
+    uint32_t u[PROJ_HIT_FLOATS];
+} latest_proj_hits = {{0.0f}};
+
+static void proj_hits_map_callback(WGPUMapAsyncStatus status, WGPUStringView message, void* userdata1, void* userdata2) {
+    (void)message;
+    (void)userdata2;
+    is_mapping_proj_hits = false;
+    if (status == WGPUMapAsyncStatus_Success) {
+        WGPUBuffer buffer = (WGPUBuffer)userdata1;
+        const void* mapped = wgpuBufferGetConstMappedRange(buffer, 0, PROJ_HIT_BYTES);
+        if (mapped) {
+            memcpy(latest_proj_hits.f, mapped, PROJ_HIT_BYTES);
+            if (latest_proj_hits.u[0] > 0u) {
+                proj_hits_ready = true;
+            }
+        }
+        wgpuBufferUnmap(buffer);
+    }
+}
+
+static WGPUBuffer gpu_readback_create_proj_map_buffer(WGPUContext* ctx) {
+    WGPUBufferDescriptor desc = {
+        .nextInChain = NULL,
+        .usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst,
+        .size = PROJ_HIT_BYTES,
+        .mappedAtCreation = false
+    };
+    return wgpuDeviceCreateBuffer(ctx->device, &desc);
+}
+
+static bool gpu_readback_is_proj_mapping() {
+    return is_mapping_proj_hits;
+}
+
+static void gpu_readback_proj_hits_async(WGPUBuffer buffer) {
+    if (is_mapping_proj_hits || !buffer) return;
+    is_mapping_proj_hits = true;
+    WGPUBufferMapCallbackInfo cb_info = {
+        .nextInChain = NULL,
+        .mode = WGPUCallbackMode_AllowProcessEvents,
+        .callback = proj_hits_map_callback,
+        .userdata1 = (void*)buffer,
+        .userdata2 = NULL
+    };
+    wgpuBufferMapAsync(buffer, WGPUMapMode_Read, 0, PROJ_HIT_BYTES, cb_info);
+}
+
+static int gpu_readback_pop_proj_hit_count() {
+    if (!proj_hits_ready) return 0;
+    proj_hits_ready = false;
+    uint32_t cnt = latest_proj_hits.u[0];
+    if (cnt > PROJ_HIT_MAX_EVENTS) cnt = PROJ_HIT_MAX_EVENTS;
+    latest_proj_hits.u[0] = 0u;
+    return (int)cnt;
+}
+
+static float gpu_proj_hit_px(int k) { return latest_proj_hits.f[4 + k * 8 + 0]; }
+static float gpu_proj_hit_py(int k) { return latest_proj_hits.f[4 + k * 8 + 1]; }
+static float gpu_proj_hit_pz(int k) { return latest_proj_hits.f[4 + k * 8 + 2]; }
+static float gpu_proj_hit_vx(int k) { return latest_proj_hits.f[4 + k * 8 + 4]; }
+static float gpu_proj_hit_vy(int k) { return latest_proj_hits.f[4 + k * 8 + 5]; }
+static float gpu_proj_hit_vz(int k) { return latest_proj_hits.f[4 + k * 8 + 6]; }
+static int   gpu_proj_hit_slot(int k)    { return (int)(latest_proj_hits.u[4 + k * 8 + 3] & 0x1FFFu); }
+static int   gpu_proj_hit_evt(int k)     { return (int)((latest_proj_hits.u[4 + k * 8 + 3] >> 13u) & 0x7u); }
+static int   gpu_proj_hit_wall(int k)    { return (int)((latest_proj_hits.u[4 + k * 8 + 3] >> 16u) & 0x1u); }
+static int   gpu_proj_hit_gen(int k)     { return (int)((latest_proj_hits.u[4 + k * 8 + 3] >> 17u) & 0x7FFFu); }
+static int   gpu_proj_hit_target(int k)  { return (int)(latest_proj_hits.u[4 + k * 8 + 7] & 0xFFFFu); }
+static int   gpu_proj_hit_dist_dm(int k) { return (int)((latest_proj_hits.u[4 + k * 8 + 7] >> 16u) & 0xFFFFu); }

@@ -200,6 +200,8 @@
 ;; Constants
 (def PARTICLE-MAX 262144)
 (def PARTICLE-MAX-SPAWN-REQUESTS 4096)
+(def PROJ-PARTICLE-MAX 8192)
+(def PROJ-MAX-SPAWN-REQUESTS 1024)
 (def BOLT-RENDER-MAX 8192)
 (def FLORA-MAX 65536)
 
@@ -209,6 +211,39 @@
 (def PARTICLE-TYPE-DEBRIS 2.0f)
 (def PARTICLE-TYPE-SMOKE 3.0f)
 (def PARTICLE-TYPE-MAGIC 4.0f)
+
+(deftemplate particle-pack-proj-ctrl0 (Fn [Int Int Int Int] Float)
+  "float $NAME(int mesh_id, int mat_id, int faction, int flags)"
+  "$DECL {
+      uint32_t ctrl0 = ((uint32_t)mesh_id & 0xFFu)
+                     | (((uint32_t)mat_id & 0x3FFu) << 8u)
+                     | (((uint32_t)faction & 0x3u) << 18u)
+                     | (((uint32_t)flags & 0xFFFu) << 20u);
+      return raster_u32_as_f32(ctrl0);
+  }")
+
+(deftemplate particle-pack-proj-ctrl1 (Fn [Int Int Int] Float)
+  "float $NAME(int bounces, int pierce, int gen)"
+  "$DECL {
+      uint32_t bnc_u = bounces < 0 ? 0u : (bounces > 255 ? 255u : (uint32_t)bounces);
+      uint32_t prc_u = pierce < 0 ? 0u : (pierce > 255 ? 255u : (uint32_t)pierce);
+      uint32_t ctrl1 = bnc_u | (prc_u << 8u) | (((uint32_t)gen & 0x7FFFu) << 16u);
+      return raster_u32_as_f32(ctrl1);
+  }")
+
+(deftemplate particle-pack-proj-ctrl2 (Fn [Float Float Float Float] Float)
+  "float $NAME(float r, float g, float b, float emissive)"
+  "$DECL {
+      uint32_t ctrl2 = raster_pack4x8unorm(r, g, b, emissive / 3.5f);
+      return raster_u32_as_f32(ctrl2);
+  }")
+
+(deftemplate particle-pack-proj-ctrl3 (Fn [Float] Float)
+  "float $NAME(float ttimer)"
+  "$DECL {
+      uint32_t ctrl3 = raster_pack2x16f(0.0f, ttimer > 0.0f ? ttimer : 0.0f);
+      return raster_u32_as_f32(ctrl3);
+  }")
 
 (deftype ParticleSystem [
   spawn-pipeline WGPUComputePipeline
@@ -225,8 +260,13 @@
   indirect-buf WGPUBuffer                           ;; Indirect | Storage | CopyDst: 32 bytes (flora @ 0, particle @ 16)
   write-head-buf (Ptr WGPUVertexBufferWrapper)       ;; storage: atomic u32
   spawn-queue-buf (Ptr WGPUVertexBufferWrapper)      ;; storage: SpawnRequest array (4096 * 48 bytes)
-  spawn-count-buf (Ptr WGPUVertexBufferWrapper)      ;; storage: f32 (spawn count)
-  dt-buf (Ptr WGPUVertexBufferWrapper)               ;; storage: 16 x f32 (dt, cam_pos, env_time, player_vxz, frame, ent_cnt, awake, bh)
+  spawn-count-buf (Ptr WGPUVertexBufferWrapper)      ;; storage: 4 x f32 (fx_spawn_cnt, proj_spawn_cnt, 0, 0)
+  dt-buf (Ptr WGPUVertexBufferWrapper)               ;; storage: 16 x f32 for flora-compute
+  sim-ub-buf (Ptr WGPUUniformBufferWrapper)          ;; uniform: 64 bytes (16 x f32) for particle-compute
+  proj-meta-buf (Ptr WGPUVertexBufferWrapper)        ;; storage: 8192 * 32 bytes (ProjMeta)
+  proj-spawn-queue-buf (Ptr WGPUVertexBufferWrapper) ;; storage: 1024 * 64 bytes (ProjSpawnReq)
+  proj-hit-buf (Ptr WGPUVertexBufferWrapper)         ;; storage: 520 * 4 bytes (ProjHit ring + atomic header)
+  proj-map-buf WGPUBuffer                            ;; MapRead | CopyDst: 2080 bytes
   vp-buffer (Ptr WGPUUniformBufferWrapper)           ;; render: 112 bytes (view_proj + cam_right + cam_up + cam_pos)
   spawn-bg WGPUBindGroup
   compute-bg WGPUBindGroup
@@ -234,8 +274,10 @@
   bolt-bg WGPUBindGroup
   flora-compute-bg WGPUBindGroup
   flora-render-bg WGPUBindGroup
-  spawn-queue (Array Float)                          ;; CPU-side staging for spawn requests
+  spawn-queue (Array Float)                          ;; CPU-side staging for FX/shrapnel spawn requests
   spawn-count Int
+  proj-spawn-queue (Array Float)                     ;; CPU-side staging for GPU projectile spawn requests
+  proj-spawn-count Int
   active-frames Int                                  ;; frames remaining to simulate before sleep
   bolt-count Int
   bolt-time Float
@@ -254,9 +296,9 @@
 (defmodule ParticleSystem
 
   ;; -------------------------------------------------------------------------
-  ;; Create the particle + tethered flora system: allocates all GPU buffers, pipelines, bind groups
+  ;; Create the particle + GPU projectile + 3D shrapnel + tethered flora system
   ;; -------------------------------------------------------------------------
-  (defn create [ctx format solid-tex vel-tex light-tex liquid-tex gas-tex ent-buf curl-tex]
+  (defn create [ctx format solid-tex vel-tex light-tex liquid-tex gas-tex ent-buf curl-tex rk]
     (let [;; 1. Unmapped GPU-zeroed storage buffers (avoids temporary multi-MB CPU allocations)
           particle-buf-ptr (particle-create-zeroed-storage-buf ctx (* PARTICLE-MAX 32))
           bolt-buf-ptr (particle-create-zeroed-storage-buf ctx (* BOLT-RENDER-MAX 48))
@@ -267,42 +309,56 @@
           write-head-ptr (particle-create-zeroed-storage-buf ctx 16)
           spawn-queue-ptr (particle-create-zeroed-storage-buf ctx (* PARTICLE-MAX-SPAWN-REQUESTS 48))
           spawn-count-ptr (particle-create-zeroed-storage-buf ctx 16)
+          proj-meta-ptr (particle-create-zeroed-storage-buf ctx (* PROJ-PARTICLE-MAX 32))
+          proj-spawn-ptr (particle-create-zeroed-storage-buf ctx (* PROJ-MAX-SPAWN-REQUESTS 64))
+          proj-hit-ptr (particle-create-zeroed-storage-buf ctx 2080)
+          proj-map-buf (gpu-readback-create-proj-map-buffer ctx)
 
-          ;; 2. Delta-time + camera world origin + time + player velocity + entity count + Black Hole buffer (16 x f32 = 64 bytes)
+          ;; 2. Delta-time + camera world origin + time + player velocity + entity count + Black Hole buffers (64 bytes)
           dt-data (the (Array Float) [0.016f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f])
           dt-ptr (Result.unsafe-from-success (WGPURender.create-storage-vertex-buffer ctx &dt-data))
+          sim-ub-ptr (Result.unsafe-from-success (WGPURender.create-uniform-buffer ctx 64))
 
           ;; 3. VP + Camera basis + Camera pos uniform buffer (28 x f32 = 112 bytes)
           vp-ptr (Result.unsafe-from-success (WGPURender.create-uniform-buffer ctx 112))
 
-          ;; 4. Create compute pipelines (64-lane parallel spawn + compacted particle sim + compacted flora sim)
+          ;; 4. Create compute pipelines (64-lane parallel spawn + Wave64 partitioned sim + flora sim)
           spawn-pipe (Result.unsafe-from-success (WGPU.create-pipeline ctx particle-spawn-wgsl "compute_main"))
           compute-pipe (Result.unsafe-from-success (WGPU.create-pipeline ctx particle-compute-wgsl "compute_main"))
           flora-compute-pipe (Result.unsafe-from-success (WGPU.create-pipeline ctx flora-compute-wgsl "compute_main"))
 
-          ;; 5a. Build particle spawn bind group:
-          ;;     0=particles, 1=write_head, 2=spawn_queue, 3=spawn_params, 4=solid_texture
+          ;; 5a. Build particle+projectile spawn bind group:
+          ;;     0=particles, 1=write_head, 2=spawn_queue, 3=spawn_params, 4=solid_texture, 5=proj_meta, 6=proj_spawn_queue
           b-sp (builder-new)
           _sp (do
               (builder-add-buffer b-sp (particle-get-v-buffer particle-buf-ptr))
               (builder-add-buffer b-sp (particle-get-v-buffer write-head-ptr))
               (builder-add-buffer b-sp (particle-get-v-buffer spawn-queue-ptr))
               (builder-add-buffer b-sp (particle-get-v-buffer spawn-count-ptr))
-              (builder-add-texture b-sp solid-tex))
+              (builder-add-texture b-sp solid-tex)
+              (builder-add-buffer b-sp (particle-get-v-buffer proj-meta-ptr))
+              (builder-add-buffer b-sp (particle-get-v-buffer proj-spawn-ptr)))
           spawn-bg (builder-build-compute ctx spawn-pipe b-sp)
           _free-sp (builder-free b-sp)
 
-          ;; 5b. Build particle compute bind group:
-          ;;     0=particles, 1=time_params, 2=solid_texture, 3=vel_texture, 4=curl_texture, 5=particle_active_ids, 6=indirect_args
+          ;; 5b. Build particle+projectile compute bind group (8 storage + 1 uniform + 3 textures):
+          ;;     0=particles, 1=u_sim(uniform), 2=solid_tex, 3=vel_tex, 4=curl_tex,
+          ;;     5=particle_active_ids, 6=indirect_args, 7=proj_meta, 8=s_entities, 9=proj_hits,
+          ;;     10=raster_instances, 11=raster_gpu_count
           b (builder-new)
           _ (do
               (builder-add-buffer b (particle-get-v-buffer particle-buf-ptr))
-              (builder-add-buffer b (particle-get-v-buffer dt-ptr))
+              (builder-add-uniform-buffer b sim-ub-ptr)
               (builder-add-texture b solid-tex)
               (builder-add-texture b vel-tex)
               (builder-add-texture b curl-tex)
               (builder-add-buffer b (particle-get-v-buffer particle-active-ids-ptr))
-              (builder-add-buffer b indirect-buf))
+              (builder-add-buffer b indirect-buf)
+              (builder-add-buffer b (particle-get-v-buffer proj-meta-ptr))
+              (builder-add-buffer b (particle-get-v-buffer ent-buf))
+              (builder-add-buffer b (particle-get-v-buffer proj-hit-ptr))
+              (builder-add-buffer b (particle-get-v-buffer @(RasterKit.instances-buf rk)))
+              (builder-add-buffer b (particle-get-v-buffer @(RasterKit.gpu-count-buf rk))))
           compute-bg (builder-build-compute ctx compute-pipe b)
           _free (builder-free b)
 
@@ -360,8 +416,9 @@
           flora-render-bg (builder-build-render ctx flora-render-pipe b-fren)
           _free-fren (builder-free b-fren)
 
-          ;; 8. CPU-side spawn queue (pre-allocate)
-          cpu-spawn-queue (the (Array Float) [])]
+          ;; 8. CPU-side spawn queues (pre-allocate)
+          cpu-spawn-queue (the (Array Float) [])
+          cpu-proj-queue (the (Array Float) [])]
 
       (ParticleSystem.init
         spawn-pipe
@@ -380,6 +437,11 @@
         spawn-queue-ptr
         spawn-count-ptr
         dt-ptr
+        sim-ub-ptr
+        proj-meta-ptr
+        proj-spawn-ptr
+        proj-hit-ptr
+        proj-map-buf
         vp-ptr
         spawn-bg
         compute-bg
@@ -388,6 +450,8 @@
         flora-compute-bg
         flora-render-bg
         cpu-spawn-queue
+        0
+        cpu-proj-queue
         0
         0
         0
@@ -405,19 +469,11 @@
 
   ;; -------------------------------------------------------------------------
   ;; Queue a particle emission event (CPU side, flushed to GPU once per frame)
-  ;; pos: emission origin (world space)
-  ;; vel: base velocity vector
-  ;; lifetime: duration in seconds
-  ;; count: number of particles to spawn
-  ;; ptype: 0=sparks, 1=dust, 2=debris, 3=smoke, 4=magic
-  ;; spread: velocity cone dispersion factor
-  ;; restitution: surface bounce elasticity (0.0 = none, 1.0 = elastic)
   ;; -------------------------------------------------------------------------
   (defn emit! [ps pos-x pos-y pos-z vel-x vel-y vel-z lifetime count ptype spread restitution]
     (when (< @(ParticleSystem.spawn-count ps) PARTICLE-MAX-SPAWN-REQUESTS)
       (let [sq (ParticleSystem.spawn-queue ps)]
         (do
-          ;; SpawnRequest: 12 floats = 48 bytes
           (Array.push-back! sq pos-x)
           (Array.push-back! sq pos-y)
           (Array.push-back! sq pos-z)
@@ -431,12 +487,52 @@
           (Array.push-back! sq restitution)
           (Array.push-back! sq 0.0f)
           (ParticleSystem.set-spawn-count! ps (inc @(ParticleSystem.spawn-count ps)))
-          ;; Wake up simulation for at least 240 frames (~4 seconds)
-          (ParticleSystem.set-active-frames! ps 240)))))
+          (when (< @(ParticleSystem.active-frames ps) 240)
+            (ParticleSystem.set-active-frames! ps 240))))))
+
+  ;; Queue a GPU gameplay projectile into slot `slot-idx` (`0 .. 8191`)
+  (defn queue-projectile! [ps px py pz life vx vy vz slot-idx
+                           rad grav restit homing
+                           mesh-id mat-id faction flags
+                           bounces pierce gen ttimer
+                           r g b emissive]
+    (when (< @(ParticleSystem.proj-spawn-count ps) PROJ-MAX-SPAWN-REQUESTS)
+      (let [sq (ParticleSystem.proj-spawn-queue ps)
+            c0 (particle-pack-proj-ctrl0 mesh-id mat-id faction flags)
+            c1 (particle-pack-proj-ctrl1 bounces pierce gen)
+            c2 (particle-pack-proj-ctrl2 r g b emissive)
+            c3 (particle-pack-proj-ctrl3 ttimer)]
+        (do
+          (Array.push-back! sq px)
+          (Array.push-back! sq py)
+          (Array.push-back! sq pz)
+          (Array.push-back! sq life)
+          (Array.push-back! sq vx)
+          (Array.push-back! sq vy)
+          (Array.push-back! sq vz)
+          (Array.push-back! sq (Float.from-int slot-idx))
+          (Array.push-back! sq rad)
+          (Array.push-back! sq grav)
+          (Array.push-back! sq restit)
+          (Array.push-back! sq homing)
+          (Array.push-back! sq c0)
+          (Array.push-back! sq c1)
+          (Array.push-back! sq c2)
+          (Array.push-back! sq c3)
+          (ParticleSystem.set-proj-spawn-count! ps (inc @(ParticleSystem.proj-spawn-count ps)))
+          (let [need-frames (+ 60 (Float.to-int (* (Float.clamp 0.5f 12.0f life) 65.0f)))]
+            (when (< @(ParticleSystem.active-frames ps) need-frames)
+              (ParticleSystem.set-active-frames! ps need-frames)))))))
 
   ;; -------------------------------------------------------------------------
   ;; Convenience emitters
   ;; -------------------------------------------------------------------------
+
+  ;; 3D Solid Tumbling Shrapnel (`ptype = 600 + mat_id` -> `carp-wgpu-raster` Opaque 3D Mesh!)
+  (defn emit-shrapnel! [ps x y z vx vy vz life count mat-id spread]
+    (let [m-clamped (Int.clamp 1 525 mat-id)
+          pt (+ 600.0f (Float.from-int m-clamped))]
+      (ParticleSystem.emit! ps x y z vx vy vz life count pt spread 0.36f)))
 
   ;; 0: Sparks - fiery fast embers that ricochet off walls and ground
   (defn emit-sparks! [ps x y z nx ny nz count]
@@ -450,11 +546,19 @@
       0.0f 1.5f 0.0f
       2.0f count PARTICLE-TYPE-DUST 0.75f 0.0f))
 
-  ;; 2: Debris - heavy chipped stone chunks with tumbling ballistic bounce
+  ;; 2: Debris - heavy chipped stone chunks + 3D solid rock splinters!
   (defn emit-debris! [ps x y z nx ny nz count]
-    (ParticleSystem.emit! ps x y z
-      (* nx 6.0f) (+ (* ny 6.0f) 3.0f) (* nz 6.0f)
-      2.2f count PARTICLE-TYPE-DEBRIS 0.5f 0.35f))
+    (let [n-3d (/ (+ count 1) 2)
+          n-2d (- count n-3d)]
+      (do
+        (when (> n-3d 0)
+          (ParticleSystem.emit-shrapnel! ps x y z
+            (* nx 6.8f) (+ (* ny 6.8f) 3.4f) (* nz 6.8f)
+            2.4f n-3d 1 0.52f))
+        (when (> n-2d 0)
+          (ParticleSystem.emit! ps x y z
+            (* nx 6.0f) (+ (* ny 6.0f) 3.0f) (* nz 6.0f)
+            2.2f n-2d PARTICLE-TYPE-DEBRIS 0.5f 0.35f)))))
 
   ;; 3: Smoke - rising soft gray vapor that drifts upward
   (defn emit-smoke! [ps x y z count]
@@ -468,17 +572,19 @@
       0.0f 3.0f 0.0f
       2.0f count PARTICLE-TYPE-MAGIC 0.8f 0.75f))
 
-  ;; Unified Multi-Layer Explosion Burst (sparks + shrapnel debris + shockwave dust + mushroom smoke!)
+  ;; Unified Multi-Layer Explosion Burst (sparks + 3D rock/slag shrapnel + shockwave dust + mushroom smoke!)
   (defn emit-explosion! [ps x y z yld]
     (let [sc (Float.clamp 0.45f 1.35f yld)
           n-spk (Float.to-int (* 140.0f sc))
-          n-deb (Float.to-int (* 72.0f sc))
+          n-shr (Float.to-int (* 48.0f sc))
+          n-slg (Float.to-int (* 18.0f sc))
           n-dst (Float.to-int (* 85.0f sc))
           n-smk (Float.to-int (* 95.0f sc))
           v-up (* 5.5f sc)]
       (do
         (ParticleSystem.emit! ps x (+ y 0.15f) z 0.0f v-up 0.0f 1.25f n-spk PARTICLE-TYPE-SPARKS (* 3.4f sc) 0.62f)
-        (ParticleSystem.emit! ps x (+ y 0.20f) z 0.0f (* 6.5f sc) 0.0f 2.40f n-deb PARTICLE-TYPE-DEBRIS (* 2.2f sc) 0.35f)
+        (ParticleSystem.emit-shrapnel! ps x (+ y 0.22f) z 0.0f (* 7.2f sc) 0.0f 2.85f n-shr 1 (* 2.3f sc))
+        (ParticleSystem.emit-shrapnel! ps x (+ y 0.24f) z 0.0f (* 8.4f sc) 0.0f 2.20f n-slg 258 (* 2.6f sc))
         (ParticleSystem.emit! ps x (+ y 0.10f) z 0.0f (* 2.8f sc) 0.0f 2.60f n-dst PARTICLE-TYPE-DUST (* 2.6f sc) 0.0f)
         (ParticleSystem.emit! ps x (+ y 0.35f) z 0.0f (* 3.2f sc) 0.0f 3.60f n-smk PARTICLE-TYPE-SMOKE (* 1.6f sc) 0.0f))))
 
@@ -500,11 +606,13 @@
         (ParticleSystem.set-active-frames! ps 90))))
 
   ;; -------------------------------------------------------------------------
-  ;; Upload particle/flora params and record dispatches onto a shared encoder!
+  ;; Upload particle/projectile/flora params and record dispatches onto a shared encoder!
   ;; -------------------------------------------------------------------------
-  (defn record-compute! [ctx ps batch-encoder dt cam-pos]
+  (defn record-compute! [ctx ps batch-encoder dt cam-pos rk]
     (let [sc @(ParticleSystem.spawn-count ps)
+          psc @(ParticleSystem.proj-spawn-count ps)
           af @(ParticleSystem.active-frames ps)
+          any-awake? (or (> sc 0) (or (> psc 0) (> af 0)))
           fdt (Float.clamp 0.001f 0.05f (Double.to-float dt))
           cx (Double.to-float @(Vector3.x cam-pos))
           cy (Double.to-float @(Vector3.y cam-pos))
@@ -514,8 +622,11 @@
           old-cz @(ParticleSystem.prev-cz ps)
           pvx (if (= fstep 0) 0.0f (Float.clamp -18.0f 18.0f (/ (- cx old-cx) fdt)))
           pvz (if (= fstep 0) 0.0f (Float.clamp -18.0f 18.0f (/ (- cz old-cz) fdt)))
-          awake-f (if (or (> sc 0) (> af 0)) 1.0f 0.0f)
-          dt-arr [fdt cx cy cz @(ParticleSystem.env-time ps) pvx pvz (Float.from-int fstep) @(ParticleSystem.entity-count ps) awake-f 0.0f 0.0f
+          awake-f (if any-awake? 1.0f 0.0f)
+          r-cpu (Float.from-int @(RasterKit.cpu-count rk))
+          r-max (Float.from-int @(RasterKit.max-instances rk))
+          dt-arr [fdt cx cy cz @(ParticleSystem.env-time ps) pvx pvz (Float.from-int fstep)
+                  @(ParticleSystem.entity-count ps) awake-f r-cpu r-max
                   @(ParticleSystem.bh-x ps) @(ParticleSystem.bh-y ps) @(ParticleSystem.bh-z ps) @(ParticleSystem.bh-r ps)]]
       (do
         (ParticleSystem.set-prev-cx! ps cx)
@@ -525,27 +636,31 @@
         ;; Reset 32-byte DrawIndirect args ({54, 0, 0, 0, 6, 0, 0, 0}) before GPU atomic compaction
         (particle-reset-indirect-buffer! ctx @(ParticleSystem.indirect-buf ps))
 
-        ;; Upload 16-float time/camera/slipstream/entity-count/black-hole buffer (64 bytes)
+        ;; Upload 16-float params to both flora storage buffer & particle-compute uniform buffer (64 bytes)
         (WGPURender.update-vertex-buffer ctx @(ParticleSystem.dt-buf ps) &dt-arr)
+        (WGPURender.update-uniform-buffer ctx @(ParticleSystem.sim-ub-buf ps) &dt-arr)
 
-        ;; 1. Always dispatch lightweight 65,536-slot toroidal tethered flora compute (1,024 WGs -> compacts visible flora)
+        ;; 1. Always dispatch lightweight 65,536-slot toroidal tethered flora compute (1,024 WGs)
         (GPUBatcher.batch-dispatch batch-encoder
           @(ParticleSystem.flora-compute-pipeline ps)
           @(ParticleSystem.flora-compute-bg ps)
           (/ (+ FLORA-MAX 63) 64))
 
-        ;; 2. Dispatch 64-lane parallel particle spawn + 262,144-slot simulation only when active or spawning
-        (when (or (> sc 0) (> af 0))
+        ;; 2. Dispatch 64-lane parallel spawn + Wave64 partitioned 262,144-slot sim when active
+        (when any-awake?
           (do
-            (if (> af 0)
-              (ParticleSystem.set-active-frames! ps (dec af))
-              ())
-            (when (> sc 0)
-              (let [sc-arr [(Float.from-int sc) 0.0f 0.0f 0.0f]
-                    sq (ParticleSystem.spawn-queue ps)]
+            (when (> af 0)
+              (ParticleSystem.set-active-frames! ps (dec af)))
+            (when (or (> sc 0) (> psc 0))
+              (let [sc-arr [(Float.from-int sc) (Float.from-int psc) 0.0f 0.0f]
+                    sq (ParticleSystem.spawn-queue ps)
+                    psq (ParticleSystem.proj-spawn-queue ps)]
                 (do
                   (WGPURender.update-vertex-buffer ctx @(ParticleSystem.spawn-count-buf ps) &sc-arr)
-                  (WGPURender.update-vertex-buffer ctx @(ParticleSystem.spawn-queue-buf ps) sq)
+                  (when (> sc 0)
+                    (WGPURender.update-vertex-buffer ctx @(ParticleSystem.spawn-queue-buf ps) sq))
+                  (when (> psc 0)
+                    (WGPURender.update-vertex-buffer ctx @(ParticleSystem.proj-spawn-queue-buf ps) psq))
                   (GPUBatcher.batch-dispatch batch-encoder
                     @(ParticleSystem.spawn-pipeline ps)
                     @(ParticleSystem.spawn-bg ps)
@@ -560,12 +675,19 @@
             (let [sq (ParticleSystem.spawn-queue ps)]
               (while (not (Array.empty? sq))
                 (ignore (Array.pop-back! sq))))
-            (ParticleSystem.set-spawn-count! ps 0))))))
+            (ParticleSystem.set-spawn-count! ps 0)))
 
-  (defn flush-and-dispatch! [ctx ps dt cam-pos]
+        (when (> psc 0)
+          (do
+            (let [psq (ParticleSystem.proj-spawn-queue ps)]
+              (while (not (Array.empty? psq))
+                (ignore (Array.pop-back! psq))))
+            (ParticleSystem.set-proj-spawn-count! ps 0))))))
+
+  (defn flush-and-dispatch! [ctx ps dt cam-pos rk]
     (let [batch-encoder (GPUBatcher.begin-batch ctx)]
       (do
-        (ParticleSystem.record-compute! ctx ps batch-encoder dt cam-pos)
+        (ParticleSystem.record-compute! ctx ps batch-encoder dt cam-pos rk)
         (GPUBatcher.end-batch ctx batch-encoder))))
 
   ;; -------------------------------------------------------------------------

@@ -3,7 +3,6 @@
 (load "../../carp-wgpu-kit/line_pass.carp")
 (load "../../carp-wgpu-raster/wgpu_raster.carp")
 (load "shaders/raster_voxel_hook.carp")
-(load "particles.carp")
 (load "../../carp-spectral/spectral_detail.carp")
 (load "../../carp-diagnostics/diagnostics.carp")
 
@@ -43,6 +42,24 @@
 (register gpu-readback-chunk-async (Fn [WGPUBuffer] ()) "gpu_readback_chunk_async")
 (register gpu-readback-consume-chunk (Fn [(Ptr Float)] ()) "gpu_readback_consume_chunk")
 (register gpu-readback-consume-chunk-diff (Fn [(Ptr Float)] Bool) "gpu_readback_consume_chunk_diff")
+(register gpu-readback-create-proj-map-buffer (Fn [(Ptr WGPUContext)] WGPUBuffer) "gpu_readback_create_proj_map_buffer")
+(register gpu-readback-is-proj-mapping (Fn [] Bool) "gpu_readback_is_proj_mapping")
+(register gpu-readback-proj-hits-async (Fn [WGPUBuffer] ()) "gpu_readback_proj_hits_async")
+(register gpu-readback-pop-proj-hit-count (Fn [] Int) "gpu_readback_pop_proj_hit_count")
+(register gpu-proj-hit-px (Fn [Int] Float) "gpu_proj_hit_px")
+(register gpu-proj-hit-py (Fn [Int] Float) "gpu_proj_hit_py")
+(register gpu-proj-hit-pz (Fn [Int] Float) "gpu_proj_hit_pz")
+(register gpu-proj-hit-vx (Fn [Int] Float) "gpu_proj_hit_vx")
+(register gpu-proj-hit-vy (Fn [Int] Float) "gpu_proj_hit_vy")
+(register gpu-proj-hit-vz (Fn [Int] Float) "gpu_proj_hit_vz")
+(register gpu-proj-hit-slot (Fn [Int] Int) "gpu_proj_hit_slot")
+(register gpu-proj-hit-evt (Fn [Int] Int) "gpu_proj_hit_evt")
+(register gpu-proj-hit-wall (Fn [Int] Int) "gpu_proj_hit_wall")
+(register gpu-proj-hit-gen (Fn [Int] Int) "gpu_proj_hit_gen")
+(register gpu-proj-hit-target (Fn [Int] Int) "gpu_proj_hit_target")
+(register gpu-proj-hit-dist-dm (Fn [Int] Int) "gpu_proj_hit_dist_dm")
+
+(load "particles.carp")
 
 ;; WGSL shaders are loaded from shaders.carp
 
@@ -907,6 +924,10 @@
           rsz 0.30f
           slen (Float.sqrt (+ (+ (* rsx rsx) (* rsy rsy)) (* rsz rsz)))
           rk (Renderer.raster ren)
+          part-awake? (or (> @(ParticleSystem.spawn-count ps) 0)
+                          (or (> @(ParticleSystem.proj-spawn-count ps) 0)
+                              (> @(ParticleSystem.active-frames ps) 0)))
+          proj-mapping? (gpu-readback-is-proj-mapping)
           next-tick (+ @(Renderer.sim-tick ren) 1)
           even-step? (= (Int.bit-and next-tick 1) 0)
           dirty-cnt @(Renderer.solid-edt-dirty ren)
@@ -915,7 +936,7 @@
       (do
         (Renderer.set-sim-tick! ren next-tick)
         (gpu-readback-tick ctx)
-        (RasterKit.reset-for-frame! ctx rk false)
+        (RasterKit.reset-for-frame! ctx rk part-awake?)
         (RasterKit.set-lighting! rk (/ rsx slen) (/ rsy slen) (/ rsz slen) env-t @(ParticleSystem.lantern-on ps) 6.0f 87.5f)
         ;; Flush streamed/evicted chunk f16 mirrors into 3D textures on the main sim encoder (0 extra submits!)
         (when was-streamed-dirty?
@@ -1058,10 +1079,17 @@
           (do
             (GPUBatcher.batch-dispatch batch-encoder @(Renderer.raycast-pipeline ren) @(Renderer.raycast-bind-group ren) 1)
             (GPUBatcher.batch-copy-buffer batch-encoder (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p (Renderer.hit-buffer ren))) @(Renderer.map-buffer ren) 9984l)))
-        ;; Record Flora + Particle + RasterKit Cull onto the SAME command encoder (1 unified compute submit/frame!)
-        (ParticleSystem.record-compute! ctx ps batch-encoder dt cam-pos)
+        ;; Record Flora + Particle/Projectile + ProjHit Readback + RasterKit Cull onto the SAME command encoder!
+        (ParticleSystem.record-compute! ctx ps batch-encoder dt cam-pos rk)
+        (when (and part-awake? (not proj-mapping?))
+          (let [ph-raw (WGPUVertexBufferWrapper.get-buffer @(ParticleSystem.proj-hit-buf ps))]
+            (do
+              (GPUBatcher.batch-copy-buffer batch-encoder ph-raw @(ParticleSystem.proj-map-buf ps) 2080l)
+              (GPUBatcher.batch-clear-buffer batch-encoder ph-raw 0l 4l))))
         (RasterKit.record-cull! ctx rk batch-encoder vp-data cx cy cz)
         (GPUBatcher.end-batch ctx batch-encoder)
+        (when (and part-awake? (not proj-mapping?))
+          (gpu-readback-proj-hits-async @(ParticleSystem.proj-map-buf ps)))
         (if (gpu-readback-is-mapping)
           ()
           (gpu-readback-hit-pos-async @(Renderer.map-buffer ren))))))
