@@ -503,7 +503,9 @@
             (if (and (> fus 0)
                    (and (= stuck 0)
                         (and (if (>= emp 3) (= fis 0) true)
-                             (or (>= emp 3) (>= ctick (- ntick 2))))))
+                             (if (WandSystem.power-bolt-style? bsty)
+                               (>= ctick (- ntick 12))
+                               (or (>= emp 3) (>= ctick (- ntick 2)))))))
             (let [pull-r (if (= emp 4)
                            15.5f
                            (if (= emp 2)
@@ -541,8 +543,10 @@
                         dist (Float.sqrt best-d2)
                         brad @(Array.unsafe-nth b-rad bi)
                         rad-j @(Array.unsafe-nth b-rad best-j)
-                        merge-r (+ (+ brad rad-j)
-                                   (if (= emp 4) 0.78f (if (= emp 2) 0.64f (if (= emp 3) 0.54f 0.42f))))
+                        merge-r (if (= bsty 11)
+                                  (+ (* (+ brad rad-j) 0.24f) 0.52f)
+                                  (+ (+ brad rad-j)
+                                     (if (= emp 4) 0.78f (if (= emp 2) 0.64f (if (= emp 3) 0.54f 0.42f)))))
                         cvx-i (- @(Array.unsafe-nth b-vel b3) @(Array.unsafe-nth b-lat b3))
                         cvy-i (- @(Array.unsafe-nth b-vel (+ b3 1)) @(Array.unsafe-nth b-lat (+ b3 1)))
                         cvz-i (- @(Array.unsafe-nth b-vel (+ b3 2)) @(Array.unsafe-nth b-lat (+ b3 2)))
@@ -692,6 +696,9 @@
                           (Array.aset! b-col (+ jc4 2)
                             (Float.clamp 0.2f 1.98f (+ (* @(Array.unsafe-nth b-col (+ jc4 2)) 0.72f) (if (= emp 4) 0.85f (if (>= emp 2) 0.62f 0.16f)))))
                           (Array.aset! b-col (+ jc4 3) 1.0f)
+                          (when (= bsty 11)
+                            (let [cur-spl-j (WandSystem.clamp-int 100 262143 @(Array.unsafe-nth (WandBelt.bolt-split wb) best-j))]
+                              (Array.aset! (WandBelt.bolt-split wb) best-j (+ (Int.mod cur-spl-j 2048) (* 42 2048)))))
                           (Array.aset! b-fx2 best-j
                             (WandSystem.pack-live-fx2-full next-fis-j new-fus-j emp new-mrg next-tick-j new-szm-j new-szs-j))
                           (when (or (> new-mgm-j 0) (or (> new-mas-j 0) (> new-lsm-j 0)))
@@ -730,20 +737,31 @@
                               nx (* (- jx px) dinv)
                               ny (* (- jy py) dinv)
                               nz (* (- jz pz) dinv)
-                              base-acc (if (= emp 4) 108.0f (if (= emp 2) 78.0f (if (= emp 3) 56.0f 34.0f)))
-                              spd-k (if (= emp 4) 1.88f (if (= emp 2) 1.55f (if (= emp 3) 1.38f 0.95f)))
+                              is-bh-fus? (= bsty 11)
+                              tx-b (- 0.0f nz)
+                              tz-b nx
+                              base-acc (if is-bh-fus?
+                                         22.0f
+                                         (if (= emp 4) 108.0f (if (= emp 2) 78.0f (if (= emp 3) 56.0f 34.0f))))
+                              spd-k (if is-bh-fus?
+                                      0.55f
+                                      (if (= emp 4) 1.88f (if (= emp 2) 1.55f (if (= emp 3) 1.38f 0.95f))))
                               dv-i (* (+ base-acc (* spdi spd-k)) fdt)
-                              nvx-i (+ cvx-i (* nx dv-i))
+                              sw-i (if is-bh-fus? (* 14.0f fdt) 0.0f)
+                              nvx-i (+ (+ cvx-i (* nx dv-i)) (* tx-b sw-i))
                               nvy-i (+ cvy-i (* ny dv-i))
-                              nvz-i (+ cvz-i (* nz dv-i))
+                              nvz-i (+ (+ cvz-i (* nz dv-i)) (* tz-b sw-i))
                               nlen-i (Float.sqrt (+ (+ (* nvx-i nvx-i) (* nvy-i nvy-i)) (* nvz-i nvz-i)))
-                              iscale (if (and (> spdi 0.5f) (> nlen-i 0.05f)) (/ spdi nlen-i) 1.0f)
+                              cap-i (if is-bh-fus? (Float.clamp 4.5f 11.5f (+ spdi 1.2f)) spdi)
+                              iscale (if (and (> cap-i 0.5f) (> nlen-i 0.05f)) (/ cap-i nlen-i) 1.0f)
                               dv-j (* (+ base-acc (* spdj spd-k)) (* fdt 0.85f))
-                              nvx-j (- cvx-j (* nx dv-j))
+                              sw-j (if is-bh-fus? (* 12.0f fdt) 0.0f)
+                              nvx-j (- (- cvx-j (* nx dv-j)) (* tx-b sw-j))
                               nvy-j (- cvy-j (* ny dv-j))
-                              nvz-j (- cvz-j (* nz dv-j))
+                              nvz-j (- (- cvz-j (* nz dv-j)) (* tz-b sw-j))
                               nlen-j (Float.sqrt (+ (+ (* nvx-j nvx-j) (* nvy-j nvy-j)) (* nvz-j nvz-j)))
-                              jscale (if (and (> spdj 0.5f) (> nlen-j 0.05f)) (/ spdj nlen-j) 1.0f)]
+                              cap-j (if is-bh-fus? (Float.clamp 4.5f 11.5f (+ spdj 1.2f)) spdj)
+                              jscale (if (and (> cap-j 0.5f) (> nlen-j 0.05f)) (/ cap-j nlen-j) 1.0f)]
                           (do
                             (Array.aset! b-vel b3 (+ (* nvx-i iscale) @(Array.unsafe-nth b-lat b3)))
                             (Array.aset! b-vel (+ b3 1) (+ (* nvy-i iscale) @(Array.unsafe-nth b-lat (+ b3 1))))
@@ -828,7 +846,15 @@
                           false))
                       ;; 2. `◆` Power Spells (`Maelstrom / Aegis / Black Hole / Sun`): Binary Twin Cores OR 3-Core Kilonova Triplets!
                       (if (WandSystem.power-bolt-style? bsty)
-                        (let [p-fx2 (WandSystem.pack-live-fx2-full 0 fus emp merges (+ ctick (if (= emp 4) 22 60)) szm szs)
+                        (let [p-fx2 (WandSystem.pack-live-fx2-full 0 fus emp merges (+ ctick (if (= emp 4) (if (= bsty 11) 42 22) 60)) szm szs)
+                              is-snova? (or (= bsty 10) (= bsty 11))
+                              bspl-s (WandSystem.clamp-int 100 262143 bspl)
+                              spl-d1 (if is-snova?
+                                       (+ (Int.mod bspl-s 256) (* (Int.mod (+ (/ bspl-s 256) 2) 8) 256))
+                                       bspl)
+                              spl-d2 (if is-snova?
+                                       (+ (Int.mod bspl-s 256) (* (Int.mod (+ (/ bspl-s 256) 5) 8) 256))
+                                       bspl)
                               vx @(Array.unsafe-nth b-vel b3)
                               vy @(Array.unsafe-nth b-vel (+ b3 1))
                               vz @(Array.unsafe-nth b-vel (+ b3 2))
@@ -849,12 +875,12 @@
                                 (WandSystem.spawn-bolt-trig2! state
                                   (+ px (* rx 0.72f)) py (+ pz (* rz 0.72f))
                                   (+ vx (* rx 6.4f)) vy (+ vz (* rz 6.4f)) wid bmat biw bim
-                                  nrad bgrav rem-life bbnc bprc bspl 3 bsty ndmg bblast bhom
+                                  nrad bgrav rem-life bbnc bprc spl-d1 3 bsty ndmg bblast bhom
                                   fxp p-fx2 tkind ttimer tpack tfx tfx2)
                                 (WandSystem.spawn-bolt-trig2! state
                                   (- px (* rx 0.72f)) py (- pz (* rz 0.72f))
                                   (- vx (* rx 6.4f)) vy (- vz (* rz 6.4f)) wid bmat biw bim
-                                  nrad bgrav rem-life bbnc bprc bspl 3 bsty ndmg bblast bhom
+                                  nrad bgrav rem-life bbnc bprc spl-d2 3 bsty ndmg bblast bhom
                                   fxp p-fx2 tkind ttimer tpack tfx tfx2)
                                 (WandSystem.apply-impact-forces-and-reactions-scaled! state world ps ecs
                                   px py pz 0.0f 1.0f 0.0f (if (= emp 4) -22.0f 18.0f) (+ nrad 4.2f) 5 wid bmat (* bdmg 0.75f)))
@@ -866,7 +892,7 @@
                                 (WandSystem.spawn-bolt-trig2! state
                                   (+ px (* rx 0.45f)) py (+ pz (* rz 0.45f))
                                   (+ vx (* rx 4.2f)) vy (+ vz (* rz 4.2f)) wid bmat biw bim
-                                  nrad bgrav rem-life bbnc bprc bspl 2 bsty ndmg bblast bhom
+                                  nrad bgrav rem-life bbnc bprc spl-d1 2 bsty ndmg bblast bhom
                                   fxp p-fx2 tkind ttimer tpack tfx tfx2)))
                             (WandBelt.set-pending-fx3! wb 0)
                             (when (< cnt0 @(WandBelt.bolt-count wb))

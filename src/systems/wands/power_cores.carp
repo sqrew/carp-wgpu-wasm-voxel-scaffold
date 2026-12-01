@@ -280,9 +280,49 @@
                 bmat2 10 72.0f sh-dmg sh-bls sh-fx (+ fc 7))))))))
 
 
-  ;; Step `108 = ◆ Supernova` Solar Corona Gravity & `🔄 Invert` Gargantua Black-Hole Accretion + Boulder/Orb Devouring!
-  ;; Returns the number of Boulders / Mancer Orbs swallowed this frame so the Star / Black Hole grows in mass & damage!
-  (defn step-supernova-well! [state world ps ecs px py pz brad is-bh? pinch? inv-m imp-w player-id fdt fc]
+  ;; Exact tilted Kerr spin azimuth matching `u.bh_col[bk].w + u.time * 0.14` on the GPU!
+  (defn bh-az-angle [state az-idx]
+    (let [utime @(Array.unsafe-nth (EngineState.uniforms state) UniformOffsets.TIME)]
+      (+ (* (Float.from-int (Int.mod (WandSystem.clamp-int 0 63 az-idx) 8)) 0.78539816f)
+         (* utime 0.14f))))
+
+  ;; Erupt twin relativistic North/South polar quasar jets of `MAT_BLOOD` marinara (or absorbed Slime fluid)
+  ;; along Gargantua's tilted Kerr spin axis when a spaghettified creature or merged star/BH snaps across the Event Horizon!
+  (defn emit-bh-marinara-jets! [state ps px py pz brad fluid-mat scale az-idx]
+    (let [az (WandSystem.bh-az-angle state az-idx)
+          jx (* (WandSystem.fcos az) 0.26811f)
+          jy 0.96339f
+          jz (* (WandSystem.fsin az) 0.26811f)
+          noz (Float.clamp 0.72f 1.85f (+ (* brad 0.26f) 0.48f))
+          reach (* (+ 5.8f (* brad 1.35f)) scale)
+          jrad (Float.clamp 1.15f 2.65f (* (+ 1.05f (* brad 0.28f)) scale))
+          ptype (if (= (Float.round fluid-mat) 261) 105.0f (Materials.jet-ptype fluid-mat))
+          pcnt (WandSystem.clamp-int 12 44 (Float.round (* 20.0f scale)))
+          nx (+ px (* jx noz))
+          ny (+ py (* jy noz))
+          nz (+ pz (* jz noz))
+          sx (- px (* jx noz))
+          sy (- py (* jy noz))
+          sz (- pz (* jz noz))]
+      (do
+        (when (and (> fluid-mat 255.5f) (< fluid-mat 511.5f))
+          (do
+            (WandSystem.inject-gpu-reagent! state nx ny nz jrad fluid-mat 0.92f)
+            (WandSystem.inject-gpu-reagent! state sx sy sz jrad fluid-mat 0.92f)))
+        (EngineState.push-wake-capsule! state
+          nx ny nz (+ px (* jx reach)) (+ py (* jy reach)) (+ pz (* jz reach))
+          2.65f 0.45f (* (* jx 32.0f) scale) (* (* jy 32.0f) scale) (* (* jz 32.0f) scale) 1.25f)
+        (EngineState.push-wake-capsule! state
+          sx sy sz (- px (* jx reach)) (- py (* jy reach)) (- pz (* jz reach))
+          2.65f 0.45f (* (* jx -32.0f) scale) (* (* jy -32.0f) scale) (* (* jz -32.0f) scale) 1.25f)
+        (ParticleSystem.emit! ps nx ny nz (* jx 28.0f) (* jy 28.0f) (* jz 28.0f) 2.4f pcnt ptype 0.42f 0.85f)
+        (ParticleSystem.emit! ps sx sy sz (* jx -28.0f) (* jy -28.0f) (* jz -28.0f) 2.4f pcnt ptype 0.42f 0.85f)
+        (ParticleSystem.emit-sparks! ps px py pz jx jy jz 18))))
+
+
+  ;; Step `108 = ◆ Supernova` Solar Corona Gravity & `🔄 Invert` Gargantua Black-Hole Accretion + Boulder/Creature Devouring!
+  ;; Returns the number of Boulders / Creatures / Orbs swallowed this frame so the Star / Black Hole grows in mass & damage!
+  (defn step-supernova-well! [state world ps ecs px py pz brad is-bh? pinch? inv-m imp-w az-idx player-id fdt fc]
     (let [dpx (Double.from-float px)
           dpy (Double.from-float py)
           dpz (Double.from-float pz)
@@ -291,7 +331,7 @@
                    (Physics.clamp 18.5 35.0 (+ 15.0 (* brad-d 4.25)))
                    (Physics.clamp 16.5 32.0 (+ 13.5 (* brad-d 3.85))))
           r-eat (if is-bh?
-                  (+ (* brad-d 0.44) 0.52)
+                  (+ (* brad-d 0.25) 0.38)
                   (+ (* brad-d 0.72) 0.95))
           mbk (EngineState.mancers state)
           o-state (MancerBank.orb-state mbk)
@@ -400,10 +440,14 @@
                               (RigidBody.set-body! orb @ob)
                               (ECS.add-component! ecs &oent (CompBody.init @orb))))))))))))
 
-        ;; C. Accretion Spiral (`is-bh?`) OR Radial Outward Solar Radiation-Pressure Gale (`not is-bh?`) on `CompBody`!
+        ;; C. Tilted `15.5-deg` Kerr Accretion Spiral (`is-bh?`) OR Radial Outward Solar Radiation-Pressure Gale (`not is-bh?`) on `CompBody`!
         (let [k-bl (Physics.clamp 0.0 0.58 (Double.from-float (* (if (or is-bh? pinch?) 12.5f 11.2f) fdt)))
               imp-d (Double.from-float imp-w)
-              invm-d (Double.from-float (if (> inv-m 0.1f) inv-m 1.0f))]
+              invm-d (Double.from-float (if (> inv-m 0.1f) inv-m 1.0f))
+              az-k (WandSystem.bh-az-angle state az-idx)
+              nxd (Double.from-float (* (WandSystem.fcos az-k) 0.26811f))
+              nyd 0.96339
+              nzd (Double.from-float (* (WandSystem.fsin az-k) 0.26811f))]
           (query ecs (e (cb CompBody))
             (let [e-idx (ECS.Entity.index &e)
                   eid (Long.to-int (Uint64.to-long e-idx))]
@@ -453,32 +497,44 @@
                                       (set! eat4-y (Double.to-float @(Vector3.y &epos)))
                                       (set! eat4-z (Double.to-float @(Vector3.z &epos))))))))
                             (let [inv-g (/ 1.0 gd)
+                                  rx (- 0.0 gx)
+                                  ry (- 0.0 gy)
+                                  rz (- 0.0 gz)
+                                  h-d (+ (+ (* rx nxd) (* ry nyd)) (* rz nzd))
+                                  qx (- rx (* nxd h-d))
+                                  qy (- ry (* nyd h-d))
+                                  qz (- rz (* nzd h-d))
+                                  qlen (Double.sqrt (+ (+ (* qx qx) (* qy qy)) (* qz qz)))
+                                  inv-q (if (> qlen 0.06) (/ 1.0 qlen) 0.0)
                                   gh (Double.sqrt (+ (* gx gx) (* gz gz)))
                                   inv-h (if (> gh 0.08) (/ 1.0 gh) 0.0)
-                                  tx-s (* (- 0.0 gz) inv-h)
-                                  tz-s (* gx inv-h)
-                                  in-plunge? (< gd (* r-eat 2.45))
+                                  tx-s (if is-bh? (* (- (* nyd qz) (* nzd qy)) inv-q) (* (- 0.0 gz) inv-h))
+                                  ty-s (if is-bh? (* (- (* nzd qx) (* nxd qz)) inv-q) 0.0)
+                                  tz-s (if is-bh? (* (- (* nxd qy) (* nyd qx)) inv-q) (* gx inv-h))
+                                  eq-pinch (* (- 0.0 h-d) (Physics.clamp 3.8 11.8 (* 5.4 invm-d)))
+                                  in-plunge? (< gd (* r-eat 2.65))
+                                  isco-w (if is-bh? (Physics.clamp 0.34 1.0 (/ gd (* r-eat 2.35))) 1.0)
                                   fall-w (- 1.0 (/ gd r-well))
                                   pull-m (if pinch?
                                            (* (* (+ 32.0 (* 22.0 fall-w)) invm-d) imp-d)
                                            (if is-bh?
-                                             ;; Black Hole: brisk spiral infall pulls boulders from 35m into a fast Keplerian ring before plunging in!
-                                             (* (* (if in-plunge? 32.0 (+ 13.5 (* 14.5 fall-w))) invm-d) imp-d)
+                                             ;; Black Hole: brisk spiral infall pulls boulders & creatures into the tilted Kerr ring before plunging across the ISCO!
+                                             (* (* (if in-plunge? 38.0 (+ 14.5 (* 15.5 fall-w))) invm-d) imp-d)
                                              ;; Active Solar Star: fierce negative `pull-m` blasts boulders & enemies RADIALLY OUTWARD away from the swelling sun!
                                              (- 0.0 (* (+ 19.5 (* 18.5 fall-w)) imp-d))))
                                   swirl-m (if is-bh?
-                                            (* (* (+ 28.0 (* 12.0 (Double.sqrt (/ (Physics.clamp 0.5 4.0 r-eat) (if (> gd 0.4) gd 0.4))))) invm-d) imp-d)
+                                            (* (* (* (+ 28.0 (* 12.0 (Double.sqrt (/ (Physics.clamp 0.5 4.0 r-eat) (if (> gd 0.4) gd 0.4))))) isco-w) invm-d) imp-d)
                                             (* 3.2 imp-d))
                                   old-v @(Body.velocity b)
-                                  tvx (+ (* (* gx inv-g) pull-m) (* tx-s swirl-m))
+                                  tvx (+ (+ (* (* gx inv-g) pull-m) (* tx-s swirl-m)) (if is-bh? (* nxd eq-pinch) 0.0))
                                   tvy (if is-bh?
-                                        ;; Pinch vertically into the flattened equatorial Accretion Disk plane!
-                                        (+ (* gy (Physics.clamp 3.0 10.5 (* 4.8 invm-d))) 2.1)
+                                        ;; Lock vertically & tangentially inside Gargantua's tilted `15.5-deg` Kerr Accretion Disk!
+                                        (+ (+ (+ (* (* gy inv-g) pull-m) (* ty-s swirl-m)) (* nyd eq-pinch)) 1.65)
                                         (if pinch?
                                           (+ (* (* gy inv-g) (* pull-m 1.20)) 4.2)
                                           ;; Outward upward ballistic launch arc away from the star!
                                           (+ (* (* gy inv-g) pull-m) (+ 6.8 (* 5.2 fall-w)))))
-                                  tvz (+ (* (* gz inv-g) pull-m) (* tz-s swirl-m))
+                                  tvz (+ (+ (* (* gz inv-g) pull-m) (* tz-s swirl-m)) (if is-bh? (* nzd eq-pinch) 0.0))
                                   nv (Vector3.init
                                        (Physics.clamp -52.0 52.0 (+ @(Vector3.x &old-v) (* (- tvx @(Vector3.x &old-v)) k-bl)))
                                        (Physics.clamp -40.0 44.0 (+ @(Vector3.y &old-v) (* (- tvy @(Vector3.y &old-v)) k-bl)))
@@ -519,6 +575,102 @@
               (GameWorld.destroy-entity! ecs &sent4)
               (ParticleSystem.emit-sparks! ps eat4-x eat4-y eat4-z 0.0f 1.0f 0.0f 14)
               (set! eaten (+ eaten 1)))))
+
+        ;; D. Event-Horizon Creature Spaghettification Climax + Relativistic `MAT_BLOOD` Marinara Polar Jets!
+        (when (or is-bh? pinch?)
+          (let [az-j (WandSystem.bh-az-angle state az-idx)
+                jx (* (WandSystem.fcos az-j) 0.26811f)
+                jy 0.96339f
+                jz (* (WandSystem.fsin az-j) 0.26811f)
+                h-alive (EnemyBank.alive eb)
+                h-idx (EnemyBank.idx eb)
+                h-gen (EnemyBank.gen eb)
+                m-alive (MancerBank.alive mbk)
+                m-idx (MancerBank.idx mbk)
+                m-gen (MancerBank.gen mbk)
+                m-mat (MancerBank.mat mbk)
+                cbank (EngineState.critters state)
+                c-alive (CritterBank.alive cbank)
+                c-idx (CritterBank.idx cbank)
+                c-gen (CritterBank.gen cbank)
+                c-mat (CritterBank.mat cbank)]
+            (do
+              ;; 1. Cave Hoppers: squirt tidal-shear blood while stretching, then snap across the horizon into polar marinara jets!
+              (for [hk 0 16]
+                (when @(Array.unsafe-nth h-alive hk)
+                  (let [hent (ECS.Entity.init (Handle.init @(Array.unsafe-nth h-idx hk) @(Array.unsafe-nth h-gen hk)))
+                        hcb-opt (the (Maybe CompBody) (get-component ecs &hent))]
+                    (match hcb-opt
+                      (Maybe.Nothing) ()
+                      (Maybe.Just hcb)
+                        (let [hrb (CompBody.rb &hcb)
+                              hpos @(RigidBody.position hrb)
+                              hdx (- dpx @(Vector3.x &hpos))
+                              hdy (- dpy @(Vector3.y &hpos))
+                              hdz (- dpz @(Vector3.z &hpos))
+                              hd (Double.sqrt (+ (+ (* hdx hdx) (* hdy hdy)) (* hdz hdz)))]
+                          (if (< hd (+ r-eat 0.24))
+                            (do
+                              (WandSystem.emit-bh-marinara-jets! state ps px py pz brad 261.0f 1.05f az-idx)
+                              (EnemySystem.kill-hopper! state hk &hpos jx jy jz)
+                              (set! eaten (+ eaten 2)))
+                            (when (and (< hd (* r-eat 3.8)) (= (Int.mod (+ fc hk) 7) 0))
+                              (EnemySystem.squirt-blood! state ps
+                                (Double.to-float @(Vector3.x &hpos))
+                                (Double.to-float @(Vector3.y &hpos))
+                                (Double.to-float @(Vector3.z &hpos))
+                                jx jy jz 0.55f))))))))
+
+              ;; 2. Phase-Bender Warlocks & Geometric Lawmancers: jumbo marinara / arcane quasar eruption on horizon crossing!
+              (for [mk 0 4]
+                (when @(Array.unsafe-nth m-alive mk)
+                  (let [ment (ECS.Entity.init (Handle.init @(Array.unsafe-nth m-idx mk) @(Array.unsafe-nth m-gen mk)))
+                        mcb-opt (the (Maybe CompBody) (get-component ecs &ment))]
+                    (match mcb-opt
+                      (Maybe.Nothing) ()
+                      (Maybe.Just mcb)
+                        (let [mrb (CompBody.rb &mcb)
+                              mpos @(RigidBody.position mrb)
+                              mdx (- dpx @(Vector3.x &mpos))
+                              mdy (- dpy @(Vector3.y &mpos))
+                              mdz (- dpz @(Vector3.z &mpos))
+                              md (Double.sqrt (+ (+ (* mdx mdx) (* mdy mdy)) (* mdz mdz)))
+                              mmat @(Array.unsafe-nth m-mat mk)
+                              is-law? (MancerSystem.lawmancer? mmat)]
+                          (if (< md (+ r-eat 0.30))
+                            (do
+                              (WandSystem.emit-bh-marinara-jets! state ps px py pz brad
+                                (if is-law? 0.0f 261.0f) 1.45f az-idx)
+                              (MancerSystem.kill-mancer! state mk &mpos jx jy jz)
+                              (set! eaten (+ eaten 4)))
+                            (when (and (not is-law?) (and (< md (* r-eat 3.8)) (= (Int.mod (+ fc mk) 7) 0)))
+                              (EnemySystem.squirt-blood! state ps
+                                (Double.to-float @(Vector3.x &mpos))
+                                (Double.to-float @(Vector3.y &mpos))
+                                (Double.to-float @(Vector3.z &mpos))
+                                jx jy jz 0.65f))))))))
+
+              ;; 3. Ditto-Amoebas: slurp gummy-worm slime ribbon across the horizon & fountain its stomach reagent out the poles!
+              (for [ak 0 16]
+                (when @(Array.unsafe-nth c-alive ak)
+                  (let [aent (ECS.Entity.init (Handle.init @(Array.unsafe-nth c-idx ak) @(Array.unsafe-nth c-gen ak)))
+                        acb-opt (the (Maybe CompBody) (get-component ecs &aent))]
+                    (match acb-opt
+                      (Maybe.Nothing) ()
+                      (Maybe.Just acb)
+                        (let [arb (CompBody.rb &acb)
+                              apos @(RigidBody.position arb)
+                              adx (- dpx @(Vector3.x &apos))
+                              ady (- dpy @(Vector3.y &apos))
+                              adz (- dpz @(Vector3.z &apos))
+                              ad (Double.sqrt (+ (+ (* adx adx) (* ady ady)) (* adz adz)))
+                              amat @(Array.unsafe-nth c-mat ak)
+                              s-liq (if (and (> amat 256.5f) (< amat 511.5f)) amat 257.0f)]
+                          (when (< ad (+ r-eat 0.22))
+                            (do
+                              (WandSystem.emit-bh-marinara-jets! state ps px py pz brad s-liq 0.88f az-idx)
+                              (CritterSystem.destroy-amoeba-slot! state ak)
+                              (set! eaten (+ eaten 1))))))))))))
         eaten)))
 
 
@@ -537,11 +689,14 @@
           pop-x (+ px (* nx push-d))
           pop-y (+ py (* ny push-d))
           pop-z (+ pz (* nz push-d))
-          s-hvy? (>= bspl 110)
-          acc (Int.mod (WandSystem.clamp-int 0 9 (if s-hvy? (- bspl 110) (- bspl 100))) 8)
+          bspl-safe (WandSystem.clamp-int 100 262143 bspl)
+          bspl-low (Int.mod bspl-safe 256)
+          az-idx (Int.mod (/ bspl-safe 256) 8)
+          s-hvy? (>= bspl-low 110)
+          acc (Int.mod (WandSystem.clamp-int 0 9 (if s-hvy? (- bspl-low 110) (- bspl-low 100))) 8)
           hvy (if s-hvy? 1 0)
-          peak-rad (Float.clamp 1.85f 7.80f (* base-rad 3.85f))
-          m-sc (Float.clamp 0.90f 2.40f (/ base-rad 1.08f))
+          peak-rad (Float.clamp 1.85f 8.40f (* base-rad 3.85f))
+          m-sc (Float.clamp 0.90f 2.80f (/ base-rad 1.08f))
           trl (WandSystem.fx-trl fxp)
           glt (WandSystem.fx-glt fxp)
           exp (WandSystem.fx-exp fxp)
@@ -562,7 +717,7 @@
           pay-n (WandSystem.get-coupled-payload wid bmat biw bim)
           raw-tag @(SpellPayload.elem-tag &pay-n)
           stag (if (and (not is-bh?) (and (<= bmat 0.5f) (= raw-tag 0))) 2 raw-tag)
-          crad (Float.clamp 2.85f 6.40f (* peak-rad (if s-hvy? 0.92f 0.76f)))
+          crad (Float.clamp 2.85f 6.80f (* peak-rad (if s-hvy? 0.92f 0.76f)))
           near-m (CritterSystem.sample-solid-mat-near world &pvec)
           cmat (if (and (>= near-m 1.0f) (< near-m 250.0f)) near-m 1.0f)
           ospd0 (* 44.5f (WandSystem.mod-spd-mul acc 0))
@@ -590,16 +745,16 @@
           pop-x (- pop-y 1.8f) pop-z pop-x (+ pop-y 2.2f) pop-z
           (* 16.5f m-sc) 16.5f 0.0f 5.5f 0.0f 3.75f)
         (when is-bh?
-          ;; Relativistic Polar Quasar Jets: supersonic wake funnel + twin North/South Mach-3 Rail-Lances!
-          (let [q-az (+ (* (Float.from-int (Int.mod bi 16)) 0.785398f) (* (Float.from-int fc) 0.00367f))
-                jx (* (WandSystem.fcos q-az) 0.30f)
-                jy 0.954f
-                jz (* (WandSystem.fsin q-az) 0.30f)]
+          ;; Relativistic Polar Quasar Jets: supersonic wake funnel + twin North/South Mach-3 Rail-Lances along exact `n_disk`!
+          (let [q-az (WandSystem.bh-az-angle state az-idx)
+                jx (* (WandSystem.fcos q-az) 0.26811f)
+                jy 0.96339f
+                jz (* (WandSystem.fsin q-az) 0.26811f)]
             (do
               (EngineState.push-wake-capsule! state
                 (- pop-x (* jx 12.0f)) (- pop-y (* jy 12.0f)) (- pop-z (* jz 12.0f))
                 (+ pop-x (* jx 12.0f)) (+ pop-y (* jy 12.0f)) (+ pop-z (* jz 12.0f))
-                6.25f 0.0f 0.0f 42.0f 0.0f 3.75f)
+                6.25f 0.0f (* jx 42.0f) (* jy 42.0f) (* jz 42.0f) 3.75f)
               (WandSystem.spawn-bolt-fx! state
                 (+ pop-x (* jx 0.85f)) (+ pop-y (* jy 0.85f)) (+ pop-z (* jz 0.85f))
                 (* jx 112.0f) (* jy 112.0f) (* jz 112.0f)
@@ -1834,7 +1989,13 @@
           frame-blinks frame-blinks-in]
       (do
       (let [is-bh? (= bsty 11)
-            s-hvy? (>= bspl 110)
+            bspl-safe (WandSystem.clamp-int 100 262143 bspl)
+            az-idx (Int.mod (/ bspl-safe 256) 8)
+            ring-ticks (/ bspl-safe 2048)
+            az-now (WandSystem.bh-az-angle state az-idx)
+            knx (* (WandSystem.fcos az-now) 0.26811f)
+            kny 0.96339f
+            knz (* (WandSystem.fsin az-now) 0.26811f)
             has-dual? (and (>= biw 0) (> bim 0.5f))
             imp-w (if (> imp 0) (+ 1.0f (* 0.90f imp-m)) 1.0f)
             pinch? (<= rem-life 0.36f)
@@ -1848,6 +2009,8 @@
                      (if (> trl 0) 1 0) 0 0 0 (if (> glt 0) 1 0) (if (> exp 0) 1 0)
                      inv imp pls srg hlx sin-m 0)]
         (do
+          (when (> ring-ticks 0)
+            (Array.aset! (WandBelt.bolt-split wb) bi (+ (Int.mod bspl-safe 2048) (* (- ring-ticks 1) 2048))))
           (when (= pls 0)
             (set! brad (Float.clamp 0.28f 6.50f (* base-rad swell))))
           (set! bdmg (* base-dmg (if pinch? 2.10f (+ 1.0f (* 0.85f grow-u)))))
@@ -1886,21 +2049,27 @@
               ;; ACTIVE GARGANTUA BLACK HOLE (`bsty == 11`, `🔄 Invert`): Geodesic Horizon Annihilation + Roche-Limit Wall Spallation!
               (do
                 (EngineState.push-wake-capsule! state
-                  px (- py (* 1.8f brad)) pz px (+ py (* 1.8f brad)) pz
+                  (- px (* knx (* 1.8f brad))) (- py (* kny (* 1.8f brad))) (- pz (* knz (* 1.8f brad)))
+                  (+ px (* knx (* 1.8f brad))) (+ py (* kny (* 1.8f brad))) (+ pz (* knz (* 1.8f brad)))
                   (- 0.0f (Float.clamp 14.0f 24.5f (+ 12.0f (* brad 2.6f))))
                   (* (* -14.5f inv-m) imp-w) 0.0f 1.1f 0.0f (* -4.15f inv-m))
                 (when (= (Int.mod (+ fc bi) 2) 0)
                   (let [da (+ (* (Float.from-int fc) 0.54f) (Float.from-int bi))
                         dr (* brad 1.45f)
-                        dcx (WandSystem.fcos da)
-                        dsz (WandSystem.fsin da)]
-                    (ParticleSystem.emit! ps (+ px (* dcx dr)) (+ py (* (* dsz dr) 0.22f)) (+ pz (* dsz dr))
-                      (* (- 0.0f dsz) 22.0f) (* (- 0.0f dcx) 2.2f) (* dcx 22.0f)
+                        rx0 (WandSystem.fcos da)
+                        rz0 (WandSystem.fsin da)
+                        hd0 (+ (* rx0 knx) (* rz0 knz))
+                        qpx (- rx0 (* knx hd0))
+                        qpy (* (- 0.0f kny) hd0)
+                        qpz (- rz0 (* knz hd0))
+                        tv0x (- (* kny qpz) (* knz qpy))
+                        tv0y (- (* knz qpx) (* knx qpz))
+                        tv0z (- (* knx qpy) (* kny qpx))]
+                    (ParticleSystem.emit! ps (+ px (* qpx dr)) (+ py (* qpy dr)) (+ pz (* qpz dr))
+                      (* tv0x 22.0f) (* tv0y 22.0f) (* tv0z 22.0f)
                       0.55f 3 PARTICLE-TYPE-MAGIC 0.32f 0.16f)))
                 (when (= (Int.mod (+ fc bi) 3) 0)
-                  (let [pay-bh (WandSystem.get-coupled-payload wid bmat biw bim)
-                        btag @(SpellPayload.elem-tag &pay-bh)
-                        hor-r (+ (* brad 1.45f) 1.15f)
+                  (let [hor-r (+ (* brad 0.28f) 0.45f)
                         cvec-bh (Vector3.init (Double.from-float px) (Double.from-float py) (Double.from-float pz))
                         d-core (Physics.sample-sdf-trilinear world &cvec-bh)
                         eat-core-r (Float.clamp 0.95f 3.15f (+ (* brad 0.62f) 0.52f))]
@@ -1914,10 +2083,10 @@
                                 (EngineState.push-voxel-action! state px py pz eat-core-r cm-ok -1.0f 2.0f)
                                 (MancerSystem.carve-blast-sdf-ex! world &cvec-bh (Double.from-float (* eat-core-r 0.92f)) (= (Int.mod (+ fc bi) 12) 0)))))))
                       (WandSystem.apply-impact-forces-and-reactions-scaled! state world ps ecs
-                        px py pz 0.0f -1.0f 0.0f (* -11.5f inv-m) hor-r 0 wid 0.0f (* bdmg 0.96f))
+                        px py pz 0.0f -1.0f 0.0f (* -11.5f inv-m) hor-r 0 wid 0.0f (* bdmg 0.18f))
                       (when has-dual?
                         (WandSystem.apply-impact-forces-and-reactions-scaled! state world ps ecs
-                          px py pz 0.0f 1.0f 0.0f (* -9.0f inv-m) (* hor-r 0.92f) 0 biw 0.0f (* bdmg 0.68f))))))
+                          px py pz 0.0f 1.0f 0.0f (* -9.0f inv-m) (* hor-r 0.92f) 0 biw 0.0f (* bdmg 0.14f))))))
                 ;; Cataclysmic 30Hz Dual-Ray Roche-Limit Tidal Wall Spallation (11.5m -> 23.5m sphere across walls, ceilings, pillars & floors!):
                 (when (= (Int.mod (+ fc bi) 2) 0)
                   (let [r-roche (Float.clamp 11.5f 23.5f (+ (* brad 3.65f) 8.2f))]
@@ -1950,10 +2119,14 @@
                                           by (+ wy (* wny 0.72f))
                                           bz (+ wz (* wnz 0.72f))
                                           bpos (Vector3.init (Double.from-float bx) (Double.from-float by) (Double.from-float bz))
-                                          ;; Rip slab off wall & hurl tangentially + inward into the Keplerian Accretion Ring!
-                                          tv-x (- (* (- 0.0f rz-d) 24.0f) (* rx-d 13.5f))
-                                          tv-y (* (- py by) 4.4f)
-                                          tv-z (- (* rx-d 24.0f) (* rz-d 13.5f))
+                                          ;; Rip slab off wall & hurl tangentially + inward onto the tilted `15.5-deg` Kerr Accretion Ring!
+                                          ktx (- (* kny rz-d) (* knz ry-d))
+                                          kty (- (* knz rx-d) (* knx rz-d))
+                                          ktz (- (* knx ry-d) (* kny rx-d))
+                                          kh (+ (+ (* (- bx px) knx) (* (- by py) kny)) (* (- bz pz) knz))
+                                          tv-x (- (* ktx 24.0f) (+ (* rx-d 13.5f) (* knx (* kh 4.4f))))
+                                          tv-y (- (* kty 24.0f) (+ (* ry-d 13.5f) (* kny (* kh 4.4f))))
+                                          tv-z (- (* ktz 24.0f) (+ (* rz-d 13.5f) (* knz (* kh 4.4f))))
                                           bvel (Vector3.init (Double.from-float tv-x) (Double.from-float tv-y) (Double.from-float tv-z))
                                           ptype-c (Float.from-int (+ 400 (WandSystem.clamp-int 1 31 (Float.to-int (+ wm 0.5f)))))]
                                       (do
@@ -1969,14 +2142,18 @@
                 (when (= (Int.mod (+ fc bi) 6) 0)
                   (let [m2 (if has-dual? bim bmat)
                         ang-r (* (Float.from-int fc) 0.41f)
-                        rx-r (+ px (* (* brad 1.55f) (WandSystem.fcos ang-r)))
-                        rz-r (+ pz (* (* brad 1.55f) (WandSystem.fsin ang-r)))]
+                        rcx (WandSystem.fcos ang-r)
+                        rsz (WandSystem.fsin ang-r)
+                        rhd (+ (* rcx knx) (* rsz knz))
+                        dx-r (* (* brad 1.55f) (- rcx (* knx rhd)))
+                        dy-r (* (* brad 1.55f) (* (- 0.0f kny) rhd))
+                        dz-r (* (* brad 1.55f) (- rsz (* knz rhd)))]
                     (do
-                      ;; Only feed non-gaseous liquid reagents (< 512) into the outer accretion ring—never spew opaque Steam/Smoke clouds!
+                      ;; Only feed non-gaseous liquid reagents (< 512) into the tilted outer accretion ring—never spew opaque Steam/Smoke clouds!
                       (when (and (> bmat 255.0f) (< bmat 511.5f))
-                        (WandSystem.inject-gpu-reagent! state rx-r py rz-r (Float.clamp 0.95f 1.75f (* brad 0.42f)) bmat 0.52f))
+                        (WandSystem.inject-gpu-reagent! state (+ px dx-r) (+ py dy-r) (+ pz dz-r) (Float.clamp 0.95f 1.75f (* brad 0.42f)) bmat 0.52f))
                       (when (and has-dual? (and (> m2 255.0f) (< m2 511.5f)))
-                        (WandSystem.inject-gpu-reagent! state (- (* 2.0f px) rx-r) py (- (* 2.0f pz) rz-r)
+                        (WandSystem.inject-gpu-reagent! state (- px dx-r) (- py dy-r) (- pz dz-r)
                           (Float.clamp 0.95f 1.75f (* brad 0.42f)) m2 0.52f))))))
               ;; ACTIVE ROILING SOLAR STAR (`bsty == 10`): Radial Radiation-Pressure Wall Shatter + Outward Boulder Cannonade + Prominence Flares!
               (let [ang-s (+ (* (Float.from-int fc) 0.52f) (Float.from-int bi))
@@ -2099,9 +2276,9 @@
             (do
               (WandSystem.blink-with-polarity! state world ps ecs px (+ py (* brad 0.65f)) pz 0.0f 1.0f 0.0f inv)
               (set! frame-blinks (+ frame-blinks 1))))
-          (let [eaten (WandSystem.step-supernova-well! state world ps ecs px py pz brad is-bh? pinch? inv-m imp-w player-id fdt fc)]
+          (let [eaten (WandSystem.step-supernova-well! state world ps ecs px py pz brad is-bh? pinch? inv-m imp-w az-idx player-id fdt fc)]
             (when (> eaten 0)
-              (let [next-b0 (Float.clamp 0.50f 2.45f (+ base-rad (* 0.15f (Float.from-int eaten))))
+              (let [next-b0 (Float.clamp 0.50f 3.45f (+ base-rad (* 0.15f (Float.from-int eaten))))
                     next-dm (+ base-dmg (* 0.24f (Float.from-int eaten)))]
                 (do
                   (Array.aset! b-brad0 bi next-b0)
@@ -2109,4 +2286,394 @@
         (Pair.init
           (Vector3.init (Double.from-float vx) (Double.from-float vy) (Double.from-float vz))
           (Pair.init (Vector3.init (Double.from-float brad) (Double.from-float bdmg) 0.0) frame-blinks)))))
+
+
+  ;; Binary Black-Hole Inspiral & Coalescence ("LIGO Chirp") + Black-Hole/Star Tidal Disruption Events (TDE)!
+  ;;   Runs once per frame after the projectile integration loop (`0` active loop-index hazards on `retire-bolt-swap!`).
+  ;;   - `11 + 11` (Binary Gargantuas): Mutual Keplerian + Peters-Mathews GW-radiation inspiral whipping faster as `r -> r_merge`,
+  ;;     coalescing into a single Supermassive Remnant (`A_new > A_1 + A_2`, reagent fusion, `54`-frame GW ringdown, polar quasar burst)!
+  ;;   - `11 + 10` (Black Hole + Solar Star): Tidal stellar plasma siphon across `L1` culminating in full stellar shredding & hyper-quasar ringdown!
+  (defn step-binary-black-holes! [state ps wb fc fdt]
+    (let [b-pos (WandBelt.bolt-pos wb)
+          b-vel (WandBelt.bolt-vel wb)
+          b-lat (WandBelt.bolt-lat wb)
+          b-col (WandBelt.bolt-col wb)
+          b-life (WandBelt.bolt-life wb)
+          b-phase (WandBelt.bolt-phase wb)
+          b-rad (WandBelt.bolt-rad wb)
+          b-brad0 (WandBelt.bolt-base-rad wb)
+          b-dmg (WandBelt.bolt-dmg wb)
+          b-blast (WandBelt.bolt-blast wb)
+          b-stuck (WandBelt.bolt-stuck wb)
+          b-style (WandBelt.bolt-style wb)
+          b-split (WandBelt.bolt-split wb)
+          b-wand (WandBelt.bolt-wand wb)
+          b-mat (WandBelt.bolt-mat wb)
+          b-inf-wand (WandBelt.bolt-inf-wand wb)
+          b-inf-mat (WandBelt.bolt-inf-mat wb)
+          b-homing (WandBelt.bolt-homing wb)
+          b-bounces (WandBelt.bolt-bounces wb)
+          b-pierce (WandBelt.bolt-pierce wb)
+          b-fx (WandBelt.bolt-fx wb)
+          b-fx2 (WandBelt.bolt-fx2 wb)
+          b-fx3 (WandBelt.bolt-fx3 wb)
+          b-fx4 (WandBelt.bolt-fx4 wb)
+          b-tkind (WandBelt.bolt-trig-kind wb)
+          b-ttimer (WandBelt.bolt-trig-timer wb)
+          b-tpack (WandBelt.bolt-trig-pack wb)
+          b-tfx (WandBelt.bolt-trig-fx wb)
+          b-tfx2 (WandBelt.bolt-trig-fx2 wb)
+          b-tfx3 (WandBelt.bolt-trig-fx3 wb)
+          b-tfx4 (WandBelt.bolt-trig-fx4 wb)
+          base-k (Float.clamp 0.0f 0.18f (* 3.8f fdt))
+          i 0]
+      (while (< i @(WandBelt.bolt-count wb))
+        (let [sty0 @(Array.unsafe-nth b-style i)
+              ph0 @(Array.unsafe-nth b-phase i)
+              age0 (if (>= ph0 500.0f) (- ph0 1000.0f) ph0)]
+          (do
+            ;; `0.95s` ballistic throw grace so newly cast or multicast Gargantuas fly cleanly out into the vault before engaging binary gravity!
+            (when (and (or (= sty0 10) (= sty0 11))
+                       (and (<= @(Array.unsafe-nth b-stuck i) 0)
+                            (and (> age0 0.95f)
+                                 (> @(Array.unsafe-nth b-life i) 0.16f))))
+              (let [j (+ i 1)]
+                (while (< j @(WandBelt.bolt-count wb))
+                  (let [styi @(Array.unsafe-nth b-style i)
+                        styj @(Array.unsafe-nth b-style j)
+                        phi @(Array.unsafe-nth b-phase i)
+                        phj @(Array.unsafe-nth b-phase j)
+                        agei (if (>= phi 500.0f) (- phi 1000.0f) phi)
+                        agej (if (>= phj 500.0f) (- phj 1000.0f) phj)
+                        min-age (if (< agei agej) agei agej)
+                        fx2i @(Array.unsafe-nth b-fx2 i)
+                        fx2j @(Array.unsafe-nth b-fx2 j)
+                        nuc-pair? (and (= styi styj)
+                                       (or (> (WandSystem.fx2-fis fx2i) 0)
+                                           (or (> (WandSystem.fx2-fus fx2i) 0)
+                                               (or (> (WandSystem.fx2-fis fx2j) 0)
+                                                   (> (WandSystem.fx2-fus fx2j) 0)))))]
+                    (if (or nuc-pair?
+                            (not (and (or (= styj 10) (= styj 11))
+                                      (and (<= @(Array.unsafe-nth b-stuck j) 0)
+                                           (and (> min-age 0.95f)
+                                                (> @(Array.unsafe-nth b-life j) 0.16f))))))
+                      (set! j (+ j 1))
+                      (let [i3 (* i 3)
+                            j3 (* j 3)
+                            xi @(Array.unsafe-nth b-pos i3)
+                            yi @(Array.unsafe-nth b-pos (+ i3 1))
+                            zi @(Array.unsafe-nth b-pos (+ i3 2))
+                            xj @(Array.unsafe-nth b-pos j3)
+                            yj @(Array.unsafe-nth b-pos (+ j3 1))
+                            zj @(Array.unsafe-nth b-pos (+ j3 2))
+                            dx (- xj xi)
+                            dy (- yj yi)
+                            dz (- zj zi)
+                            d2 (+ (+ (* dx dx) (* dy dy)) (* dz dz))]
+                        (if (or (<= d2 0.0004f) (>= d2 676.0f))
+                          (set! j (+ j 1))
+                          (let [d (Float.sqrt d2)
+                                inv-d (/ 1.0f d)
+                                ux (* dx inv-d)
+                                uy (* dy inv-d)
+                                uz (* dz inv-d)
+                                ramp (Float.clamp 0.0f 1.0f (/ (- min-age 0.95f) 0.65f))
+                                k-bin (* base-k ramp)
+                                ri @(Array.unsafe-nth b-rad i)
+                                rj @(Array.unsafe-nth b-rad j)
+                                lxi @(Array.unsafe-nth b-lat i3)
+                                lyi @(Array.unsafe-nth b-lat (+ i3 1))
+                                lzi @(Array.unsafe-nth b-lat (+ i3 2))
+                                lxj @(Array.unsafe-nth b-lat j3)
+                                lyj @(Array.unsafe-nth b-lat (+ j3 1))
+                                lzj @(Array.unsafe-nth b-lat (+ j3 2))
+                                vxi (- @(Array.unsafe-nth b-vel i3) lxi)
+                                vyi (- @(Array.unsafe-nth b-vel (+ i3 1)) lyi)
+                                vzi (- @(Array.unsafe-nth b-vel (+ i3 2)) lzi)
+                                vxj (- @(Array.unsafe-nth b-vel j3) lxj)
+                                vyj (- @(Array.unsafe-nth b-vel (+ j3 1)) lyj)
+                                vzj (- @(Array.unsafe-nth b-vel (+ j3 2)) lzj)]
+                            (if (and (= styi 10) (= styj 10))
+                              ;; 1. Binary Solar Stars: ponderous coronal swirl + radiation-pressure cushion!
+                              (do
+                                (when (< d 16.0f)
+                                  (let [cush (if (< d (+ (+ ri rj) 3.2f))
+                                               (* (- (+ (+ ri rj) 3.2f) d) 4.2f)
+                                               -1.2f)
+                                        tx (- 0.0f uz)
+                                        tz ux
+                                        tv1x (- (* tx -5.8f) (* ux cush))
+                                        tv1z (- (* tz -5.8f) (* uz cush))
+                                        tv2x (+ (* tx 5.8f) (* ux cush))
+                                        tv2z (+ (* tz 5.8f) (* uz cush))]
+                                    (do
+                                      (Array.aset! b-vel i3 (+ (+ vxi (* (- tv1x vxi) k-bin)) lxi))
+                                      (Array.aset! b-vel (+ i3 2) (+ (+ vzi (* (- tv1z vzi) k-bin)) lzi))
+                                      (Array.aset! b-vel j3 (+ (+ vxj (* (- tv2x vxj) k-bin)) lxj))
+                                      (Array.aset! b-vel (+ j3 2) (+ (+ vzj (* (- tv2z vzj) k-bin)) lzj)))))
+                                (set! j (+ j 1)))
+                              (if (and (= styi 11) (= styj 11))
+                                ;; 2. Binary Gargantua Black Holes: Ponderous Keplerian Inspiral + Exact Horizon-Kiss Merger!
+                                (let [m1 (* ri ri)
+                                      m2 (* rj rj)
+                                      inv-mt (/ 1.0f (Float.clamp 0.05f 250.0f (+ m1 m2)))
+                                      w1 (* m1 inv-mt)
+                                      w2 (* m2 inv-mt)
+                                      spli (WandSystem.clamp-int 100 262143 @(Array.unsafe-nth b-split i))
+                                      splj (WandSystem.clamp-int 100 262143 @(Array.unsafe-nth b-split j))
+                                      azi (Int.mod (/ spli 256) 8)
+                                      azj (Int.mod (/ splj 256) 8)
+                                      ringi (/ spli 2048)
+                                      ringj (/ splj 2048)
+                                      rs1 (Float.clamp 0.24f 1.38f (* ri 0.18f))
+                                      rs2 (Float.clamp 0.24f 1.38f (* rj 0.18f))
+                                      r-merge (* (+ rs1 rs2) 1.18f)]
+                                  (if (and (< d r-merge) (and (> min-age 1.55f) (and (<= ringi 8) (<= ringj 8))))
+                                    ;; EVENT HORIZON COALESCENCE! Merge `j` into `i` (`i < j` so `retire-bolt-swap! j` never moves `i`)!
+                                    (let [mx (+ (* xi w1) (* xj w2))
+                                          my (+ (* yi w1) (* yj w2))
+                                          mz (+ (* zi w1) (* zj w2))
+                                          mvx (* (+ (* vxi w1) (* vxj w2)) 0.42f)
+                                          mvy (* (+ (* vyi w1) (* vyj w2)) 0.42f)
+                                          mvz (* (+ (* vzi w1) (* vzj w2)) 0.42f)
+                                          b0i @(Array.unsafe-nth b-brad0 i)
+                                          b0j @(Array.unsafe-nth b-brad0 j)
+                                          new-b0 (Float.clamp 0.65f 3.45f (* (Float.sqrt (+ (* b0i b0i) (* b0j b0j))) 1.14f))
+                                          new-rad (Float.clamp 0.55f 6.50f (* (Float.sqrt (+ m1 m2)) 1.14f))
+                                          new-dmg (+ @(Array.unsafe-nth b-dmg i) (* @(Array.unsafe-nth b-dmg j) 0.72f))
+                                          blsi @(Array.unsafe-nth b-blast i)
+                                          blsj @(Array.unsafe-nth b-blast j)
+                                          new-bls (* (if (> blsi blsj) blsi blsj) 1.25f)
+                                          li @(Array.unsafe-nth b-life i)
+                                          lj @(Array.unsafe-nth b-life j)
+                                          new-life (Float.clamp 2.80f 9.50f (+ (if (> li lj) li lj) 2.25f))
+                                          dom-spl (if (> m2 m1) splj spli)
+                                          az-dom (if (> m2 m1) azj azi)
+                                          new-spl (+ (+ (Int.mod dom-spl 256) (* az-dom 256)) (* 54 2048))
+                                          mati @(Array.unsafe-nth b-mat i)
+                                          matj @(Array.unsafe-nth b-mat j)
+                                          j-liq (if (and (> mati 255.5f) (< mati 511.5f))
+                                                  mati
+                                                  (if (and (> matj 255.5f) (< matj 511.5f)) matj 0.0f))
+                                          i4 (* i 4)
+                                          j4 (* j 4)]
+                                      (do
+                                        (when (and (< @(Array.unsafe-nth b-inf-wand i) 0) (> matj 0.5f))
+                                          (do
+                                            (Array.aset! b-inf-wand i @(Array.unsafe-nth b-wand j))
+                                            (Array.aset! b-inf-mat i matj)))
+                                        (Array.aset! b-col i4 (+ (* @(Array.unsafe-nth b-col i4) w1) (* @(Array.unsafe-nth b-col j4) w2)))
+                                        (Array.aset! b-col (+ i4 1) (+ (* @(Array.unsafe-nth b-col (+ i4 1)) w1) (* @(Array.unsafe-nth b-col (+ j4 1)) w2)))
+                                        (Array.aset! b-col (+ i4 2) (+ (* @(Array.unsafe-nth b-col (+ i4 2)) w1) (* @(Array.unsafe-nth b-col (+ j4 2)) w2)))
+                                        (Array.aset! b-pos i3 mx)
+                                        (Array.aset! b-pos (+ i3 1) my)
+                                        (Array.aset! b-pos (+ i3 2) mz)
+                                        (Array.aset! b-vel i3 (+ mvx lxi))
+                                        (Array.aset! b-vel (+ i3 1) (+ mvy lyi))
+                                        (Array.aset! b-vel (+ i3 2) (+ mvz lzi))
+                                        (Array.aset! b-brad0 i new-b0)
+                                        (Array.aset! b-rad i new-rad)
+                                        (Array.aset! b-dmg i new-dmg)
+                                        (Array.aset! b-blast i new-bls)
+                                        (Array.aset! b-life i new-life)
+                                        (Array.aset! b-split i new-spl)
+                                        (WandSystem.emit-bh-marinara-jets! state ps mx my mz new-rad j-liq 1.75f az-dom)
+                                        (EngineState.enqueue-explosion! state mx my mz (Float.clamp 2.4f 4.8f (* new-rad 1.05f)) 1.25f -1)
+                                        (EngineState.push-wake-capsule! state
+                                          mx (- my 1.6f) mz mx (+ my 1.6f) mz
+                                          (Float.clamp 14.0f 24.0f (* new-rad 4.8f)) 16.5f 0.0f 3.2f 0.0f 3.45f)
+                                        (ParticleSystem.emit! ps mx my mz 0.0f 3.2f 0.0f 4.2f 32 PARTICLE-TYPE-MAGIC 0.56f 0.28f)
+                                        (ParticleSystem.emit-sparks! ps mx my mz 0.0f 1.0f 0.0f 36)
+                                        (WandSystem.retire-bolt-swap! wb j)))
+                                    ;; HEAVYWEIGHT KEPLERIAN + PETERS-MATHEWS GW-CHIRP INSPIRAL!
+                                    (let [a1 (WandSystem.bh-az-angle state azi)
+                                          a2 (WandSystem.bh-az-angle state azj)
+                                          n1x (* (WandSystem.fcos a1) 0.26811f)
+                                          n1z (* (WandSystem.fsin a1) 0.26811f)
+                                          n2x (* (WandSystem.fcos a2) 0.26811f)
+                                          n2z (* (WandSystem.fsin a2) 0.26811f)
+                                          nsx (+ n1x n2x)
+                                          nsy 1.92678f
+                                          nsz (+ n1z n2z)
+                                          inv-ns (/ 1.0f (Float.sqrt (+ (+ (* nsx nsx) (* nsy nsy)) (* nsz nsz))))
+                                          nox (* nsx inv-ns)
+                                          noy (* nsy inv-ns)
+                                          noz (* nsz inv-ns)
+                                          ho (+ (+ (* dx nox) (* dy noy)) (* dz noz))
+                                          tcx (- (* noy uz) (* noz uy))
+                                          tcy (- (* noz ux) (* nox uz))
+                                          tcz (- (* nox uy) (* noy ux))
+                                          tlen (Float.sqrt (+ (+ (* tcx tcx) (* tcy tcy)) (* tcz tcz)))
+                                          inv-tl (if (> tlen 0.04f) (/ 1.0f tlen) 0.0f)
+                                          tx (* tcx inv-tl)
+                                          ty (* tcy inv-tl)
+                                          tz (* tcz inv-tl)
+                                          v-kep (Float.clamp 3.8f 10.8f (+ 3.4f (* 4.8f (Float.sqrt (/ (+ ri rj) (if (> d 0.90f) d 0.90f))))))
+                                          v-in (Float.clamp 0.85f 6.4f (+ 0.80f (/ (* 5.5f (+ ri rj)) (+ (* (* d d) 0.35f) 1.40f))))
+                                          v-pin (Float.clamp -3.5f 3.5f (* ho 1.8f))
+                                          rvx (- (* tx v-kep) (+ (* ux v-in) (* nox v-pin)))
+                                          rvy (- (* ty v-kep) (+ (* uy v-in) (* noy v-pin)))
+                                          rvz (- (* tz v-kep) (+ (* uz v-in) (* noz v-pin)))
+                                          vcmx (* (+ (* vxi w1) (* vxj w2)) 0.96f)
+                                          vcmy (* (+ (* vyi w1) (* vyj w2)) 0.96f)
+                                          vcmz (* (+ (* vzi w1) (* vzj w2)) 0.96f)
+                                          t1x (- vcmx (* rvx w2))
+                                          t1y (- vcmy (* rvy w2))
+                                          t1z (- vcmz (* rvz w2))
+                                          t2x (+ vcmx (* rvx w1))
+                                          t2y (+ vcmy (* rvy w1))
+                                          t2z (+ vcmz (* rvz w1))]
+                                      (do
+                                        (Array.aset! b-vel i3 (+ (+ vxi (* (- t1x vxi) k-bin)) lxi))
+                                        (Array.aset! b-vel (+ i3 1) (+ (+ vyi (* (- t1y vyi) k-bin)) lyi))
+                                        (Array.aset! b-vel (+ i3 2) (+ (+ vzi (* (- t1z vzi) k-bin)) lzi))
+                                        (Array.aset! b-vel j3 (+ (+ vxj (* (- t2x vxj) k-bin)) lxj))
+                                        (Array.aset! b-vel (+ j3 1) (+ (+ vyj (* (- t2y vyj) k-bin)) lyj))
+                                        (Array.aset! b-vel (+ j3 2) (+ (+ vzj (* (- t2z vzj) k-bin)) lzj))
+                                        (when (and (< d 10.5f) (= (Int.mod (+ fc i) 3) 0))
+                                          (let [l1x (+ (* xi w2) (* xj w1))
+                                                l1y (+ (* yi w2) (* yj w1))
+                                                l1z (+ (* zi w2) (* zj w1))]
+                                            (ParticleSystem.emit! ps l1x l1y l1z (* tx 4.5f) (* ty 4.5f) (* tz 4.5f)
+                                              0.55f 2 PARTICLE-TYPE-MAGIC 0.28f 0.14f)))
+                                        (set! j (+ j 1))))))
+                                ;; 3. Black Hole + Solar Star (`11 + 10` or `10 + 11`): TIDAL DISRUPTION EVENT (TDE)!
+                                (let [i-bh? (= styi 11)
+                                      bhi (if i-bh? i j)
+                                      sti (if i-bh? j i)
+                                      rbh (if i-bh? ri rj)
+                                      rst (if i-bh? rj ri)
+                                      spl-bh (WandSystem.clamp-int 100 262143 @(Array.unsafe-nth b-split bhi))
+                                      az-bh (Int.mod (/ spl-bh 256) 8)
+                                      ring-bh (/ spl-bh 2048)
+                                      rs-bh (Float.clamp 0.24f 1.38f (* rbh 0.18f))
+                                      rs-st (Float.clamp 0.30f 1.25f (* rst 0.24f))
+                                      r-tde (* (+ rs-bh rs-st) 1.32f)]
+                                  (if (and (< d r-tde) (and (> min-age 1.45f) (<= ring-bh 8)))
+                                    ;; Black Hole tidally shreds & devours the Star into slot `i`, retiring `j`!
+                                    (let [bh3 (* bhi 3)
+                                          st3 (* sti 3)
+                                          bhx @(Array.unsafe-nth b-pos bh3)
+                                          bhy @(Array.unsafe-nth b-pos (+ bh3 1))
+                                          bhz @(Array.unsafe-nth b-pos (+ bh3 2))
+                                          bhvx (* @(Array.unsafe-nth b-vel bh3) 0.55f)
+                                          bhvy (* @(Array.unsafe-nth b-vel (+ bh3 1)) 0.55f)
+                                          bhvz (* @(Array.unsafe-nth b-vel (+ bh3 2)) 0.55f)
+                                          b0-bh @(Array.unsafe-nth b-brad0 bhi)
+                                          b0-st @(Array.unsafe-nth b-brad0 sti)
+                                          new-b0 (Float.clamp 0.70f 3.55f (* (Float.sqrt (+ (* b0-bh b0-bh) (* b0-st b0-st))) 1.18f))
+                                          new-rad (Float.clamp 0.60f 6.50f (* (Float.sqrt (+ (* rbh rbh) (* rst rst))) 1.18f))
+                                          new-dmg (+ @(Array.unsafe-nth b-dmg bhi) (* @(Array.unsafe-nth b-dmg sti) 0.80f))
+                                          bls-bh @(Array.unsafe-nth b-blast bhi)
+                                          bls-st @(Array.unsafe-nth b-blast sti)
+                                          new-bls (* (if (> bls-bh bls-st) bls-bh bls-st) 1.30f)
+                                          new-life (Float.clamp 3.00f 9.50f (+ @(Array.unsafe-nth b-life bhi) 2.85f))
+                                          st-wid @(Array.unsafe-nth b-wand sti)
+                                          st-mat @(Array.unsafe-nth b-mat sti)
+                                          jet-mat (if (and (> st-mat 255.5f) (< st-mat 511.5f)) st-mat 0.0f)
+                                          new-spl (+ (+ (Int.mod spl-bh 256) (* az-bh 256)) (* 54 2048))
+                                          i4 (* i 4)
+                                          bh4 (* bhi 4)]
+                                      (do
+                                        (when (not i-bh?)
+                                          (do
+                                            (Array.aset! b-style i 11)
+                                            (Array.aset! b-wand i @(Array.unsafe-nth b-wand j))
+                                            (Array.aset! b-mat i @(Array.unsafe-nth b-mat j))
+                                            (Array.aset! b-inf-wand i @(Array.unsafe-nth b-inf-wand j))
+                                            (Array.aset! b-inf-mat i @(Array.unsafe-nth b-inf-mat j))
+                                            (Array.aset! b-homing i @(Array.unsafe-nth b-homing j))
+                                            (Array.aset! b-bounces i @(Array.unsafe-nth b-bounces j))
+                                            (Array.aset! b-pierce i @(Array.unsafe-nth b-pierce j))
+                                            (Array.aset! b-fx i @(Array.unsafe-nth b-fx j))
+                                            (Array.aset! b-fx2 i @(Array.unsafe-nth b-fx2 j))
+                                            (Array.aset! b-fx3 i @(Array.unsafe-nth b-fx3 j))
+                                            (Array.aset! b-fx4 i @(Array.unsafe-nth b-fx4 j))
+                                            (Array.aset! b-tkind i @(Array.unsafe-nth b-tkind j))
+                                            (Array.aset! b-ttimer i @(Array.unsafe-nth b-ttimer j))
+                                            (Array.aset! b-tpack i @(Array.unsafe-nth b-tpack j))
+                                            (Array.aset! b-tfx i @(Array.unsafe-nth b-tfx j))
+                                            (Array.aset! b-tfx2 i @(Array.unsafe-nth b-tfx2 j))
+                                            (Array.aset! b-tfx3 i @(Array.unsafe-nth b-tfx3 j))
+                                            (Array.aset! b-tfx4 i @(Array.unsafe-nth b-tfx4 j))
+                                            (Array.aset! b-col i4 @(Array.unsafe-nth b-col bh4))
+                                            (Array.aset! b-col (+ i4 1) @(Array.unsafe-nth b-col (+ bh4 1)))
+                                            (Array.aset! b-col (+ i4 2) @(Array.unsafe-nth b-col (+ bh4 2)))
+                                            (Array.aset! b-col (+ i4 3) @(Array.unsafe-nth b-col (+ bh4 3)))))
+                                        (when (< @(Array.unsafe-nth b-inf-wand i) 0)
+                                          (do
+                                            (Array.aset! b-inf-wand i (if (> st-mat 0.5f) st-wid 2))
+                                            (Array.aset! b-inf-mat i (if (> st-mat 0.5f) st-mat 515.0f))))
+                                        (Array.aset! b-pos i3 bhx)
+                                        (Array.aset! b-pos (+ i3 1) bhy)
+                                        (Array.aset! b-pos (+ i3 2) bhz)
+                                        (Array.aset! b-vel i3 bhvx)
+                                        (Array.aset! b-vel (+ i3 1) bhvy)
+                                        (Array.aset! b-vel (+ i3 2) bhvz)
+                                        (Array.aset! b-brad0 i new-b0)
+                                        (Array.aset! b-rad i new-rad)
+                                        (Array.aset! b-dmg i new-dmg)
+                                        (Array.aset! b-blast i new-bls)
+                                        (Array.aset! b-life i new-life)
+                                        (Array.aset! b-split i new-spl)
+                                        (WandSystem.emit-bh-marinara-jets! state ps bhx bhy bhz new-rad jet-mat 2.05f az-bh)
+                                        (WandSystem.inject-gpu-reagent! state bhx (+ bhy 1.5f) bhz 2.2f 515.0f 0.85f)
+                                        (WandSystem.inject-gpu-reagent! state bhx (- bhy 1.5f) bhz 2.2f 515.0f 0.85f)
+                                        (EngineState.enqueue-explosion! state bhx bhy bhz (Float.clamp 2.8f 5.8f (* new-rad 1.25f)) 1.45f -1)
+                                        (ParticleSystem.emit! ps bhx bhy bhz 0.0f 4.0f 0.0f 4.6f 44 PARTICLE-TYPE-MAGIC 0.62f 0.32f)
+                                        (ParticleSystem.emit-sparks! ps bhx bhy bhz 0.0f 1.0f 0.0f 48)
+                                        (ignore st3)
+                                        (WandSystem.retire-bolt-swap! wb j)))
+                                    ;; Stellar Tidal Siphon + Inspiral around the Black Hole!
+                                    (let [abh (WandSystem.bh-az-angle state az-bh)
+                                          nbx (* (WandSystem.fcos abh) 0.26811f)
+                                          nby 0.96339f
+                                          nbz (* (WandSystem.fsin abh) 0.26811f)
+                                          sgn (if i-bh? 1.0f -1.0f)
+                                          sux (* ux sgn)
+                                          suy (* uy sgn)
+                                          suz (* uz sgn)
+                                          ho (+ (+ (* (* dx sgn) nbx) (* (* dy sgn) nby)) (* (* dz sgn) nbz))
+                                          tcx (- (* nby suz) (* nbz suy))
+                                          tcy (- (* nbz sux) (* nbx suz))
+                                          tcz (- (* nbx suy) (* nby sux))
+                                          tlen (Float.sqrt (+ (+ (* tcx tcx) (* tcy tcy)) (* tcz tcz)))
+                                          inv-tl (if (> tlen 0.04f) (/ 1.0f tlen) 0.0f)
+                                          tx (* tcx inv-tl)
+                                          ty (* tcy inv-tl)
+                                          tz (* tcz inv-tl)
+                                          v-kep (Float.clamp 5.5f 13.5f (+ 4.8f (* 6.8f (Float.sqrt (/ rbh (if (> d 0.90f) d 0.90f))))))
+                                          v-in (Float.clamp 1.5f 8.5f (+ 1.4f (/ (* 9.5f rbh) (+ (* (* d d) 0.30f) 1.35f))))
+                                          v-pin (Float.clamp -4.2f 4.2f (* ho 2.2f))
+                                          st3 (* sti 3)
+                                          bh3 (* bhi 3)
+                                          st-lx @(Array.unsafe-nth b-lat st3)
+                                          st-ly @(Array.unsafe-nth b-lat (+ st3 1))
+                                          st-lz @(Array.unsafe-nth b-lat (+ st3 2))
+                                          stvx (- (* tx v-kep) (+ (* sux v-in) (* nbx v-pin)))
+                                          stvy (- (* ty v-kep) (+ (* suy v-in) (* nby v-pin)))
+                                          stvz (- (* tz v-kep) (+ (* suz v-in) (* nbz v-pin)))
+                                          cur-stvx (- @(Array.unsafe-nth b-vel st3) st-lx)
+                                          cur-stvy (- @(Array.unsafe-nth b-vel (+ st3 1)) st-ly)
+                                          cur-stvz (- @(Array.unsafe-nth b-vel (+ st3 2)) st-lz)]
+                                      (do
+                                        (Array.aset! b-vel st3 (+ (+ cur-stvx (* (- stvx cur-stvx) k-bin)) st-lx))
+                                        (Array.aset! b-vel (+ st3 1) (+ (+ cur-stvy (* (- stvy cur-stvy) k-bin)) st-ly))
+                                        (Array.aset! b-vel (+ st3 2) (+ (+ cur-stvz (* (- stvz cur-stvz) k-bin)) st-lz))
+                                        (when (and (< d 16.5f) (= (Int.mod (+ fc i) 2) 0))
+                                          (let [stx @(Array.unsafe-nth b-pos st3)
+                                                sty-p @(Array.unsafe-nth b-pos (+ st3 1))
+                                                stz @(Array.unsafe-nth b-pos (+ st3 2))]
+                                            (ParticleSystem.emit-sparks! ps
+                                              (- stx (* sux (* rst 0.85f)))
+                                              (- sty-p (* suy (* rst 0.85f)))
+                                              (- stz (* suz (* rst 0.85f)))
+                                              (- (* tx 0.55f) (* sux 0.85f))
+                                              (- (* ty 0.55f) (* suy 0.85f))
+                                              (- (* tz 0.55f) (* suz 0.85f))
+                                              5)))
+                                        (ignore bh3)
+                                        (set! j (+ j 1))))))))))))))))
+            (set! i (+ i 1)))))))
 )

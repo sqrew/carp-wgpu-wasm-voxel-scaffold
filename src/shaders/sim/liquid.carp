@@ -113,17 +113,29 @@ fn get_vel(base_ip: vec3<i32>, delta: vec3<i32>, win_min: vec3<i32>) -> vec4<f32
     return textureLoad(vel_texture, wrapped, 0);
 }
 
-fn has_law_tg_liq() -> bool {
-    if (abs(u.bh_pos[0].w) > 0.02) { return true; }
+fn has_law_tg_brick(brick_c: vec3<f32>) -> bool {
+    for (var bk: u32 = 0u; bk < 4u; bk = bk + 1u) {
+        let bp = u.bh_pos[bk];
+        let rs_b = abs(bp.w);
+        if (rs_b > 0.02 && distance(brick_c, bp.xyz) < rs_b * 28.0 + 14.8) {
+            return true;
+        }
+    }
     for (var mk: u32 = 0u; mk < 4u; mk = mk + 1u) {
-        if (u.mancer_pos[mk].w > 0.05 && u.mancer_mat[mk].x >= 768.5) {
-            let m_id = i32(round(u.mancer_mat[mk].x));
-            if (m_id == 771 || m_id == 772) { return true; }
+        let mp = u.mancer_pos[mk];
+        let mm = u.mancer_mat[mk];
+        if (mp.w > 0.05 && mm.x >= 768.5) {
+            let m_id = i32(round(mm.x));
+            var has_gc = (m_id == 771 || m_id == 772);
             if (m_id >= 780 && m_id <= 815) {
                 let pair = m_id - 780;
                 let l0 = pair / 6;
                 let l1 = pair % 6;
-                if (l0 == 2 || l0 == 3 || l1 == 2 || l1 == 3) { return true; }
+                if (l0 == 2 || l0 == 3 || l1 == 2 || l1 == 3) { has_gc = true; }
+            }
+            let dome_r = max(5.4, abs(mm.z) + 1.5) + 3.8;
+            if (has_gc && distance(brick_c, mp.xyz) < dome_r) {
+                return true;
             }
         }
     }
@@ -243,8 +255,34 @@ fn get_world_pos(ip: vec3<i32>, _cam_pos: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(f32(gx), f32(gy), f32(gz));
 }
 
-var<workgroup> wg_liq_vox_lo: atomic<u32>;
-var<workgroup> wg_liq_vox_hi: atomic<u32>;
+var<workgroup> wg_liq_vox_lo:  atomic<u32>;
+var<workgroup> wg_liq_vox_hi:  atomic<u32>;
+var<workgroup> wg_vel_calm_lo: atomic<u32>;
+var<workgroup> wg_vel_calm_hi: atomic<u32>;
+var<workgroup> wg_near_liq:    u32;
+var<workgroup> wg_brick_tg:    u32;
+var<workgroup> wg_liq_cache:   array<vec4<f32>, 64>;
+var<workgroup> wg_vel_cache:   array<vec4<f32>, 64>;
+
+fn get_liq_b(ip: vec3<i32>, lxyz: vec3<i32>, delta: vec3<i32>, win_min: vec3<i32>, cached: bool) -> vec4<f32> {
+    if (cached) {
+        let nlc = lxyz + delta;
+        if (all(nlc >= vec3<i32>(0)) && all(nlc <= vec3<i32>(3))) {
+            return wg_liq_cache[u32(nlc.x) + u32(nlc.y) * 4u + u32(nlc.z) * 16u];
+        }
+    }
+    return get_liquid(ip, delta, win_min);
+}
+
+fn get_vel_b(ip: vec3<i32>, lxyz: vec3<i32>, delta: vec3<i32>, win_min: vec3<i32>, cached: bool) -> vec4<f32> {
+    if (cached) {
+        let nlc = lxyz + delta;
+        if (all(nlc >= vec3<i32>(0)) && all(nlc <= vec3<i32>(3))) {
+            return wg_vel_cache[u32(nlc.x) + u32(nlc.y) * 4u + u32(nlc.z) * 16u];
+        }
+    }
+    return get_vel(ip, delta, win_min);
+}
 
 fn any_liq_vox_near(wp: vec3<f32>, lo_in: u32, hi_in: u32, pos_only: bool) -> bool {
     var m0 = lo_in;
@@ -275,19 +313,40 @@ fn main(
 ) {
     if (wg_id.x >= 64000u) { return; }
     let lane = local_id.x;
+    let lxyz = vec3<i32>(i32(lane & 3u), i32((lane >> 2u) & 3u), i32(lane >> 4u));
     let ip = brick4_ip(wg_id.x, lane);
     let idx = u32(ip.x) + u32(ip.y) * 160u + u32(ip.z) * 25600u;
     let base_ip = vec3<i32>(ip.x & ~3, ip.y & ~3, ip.z & ~3);
+    let win_min = get_win_min();
     let brick_wp0 = get_world_pos(base_ip, u.cam_pos.xyz);
     let brick_center = brick_wp0 + vec3<f32>(2.0);
-    let wp_self = brick_wp0 + vec3<f32>(f32(lane & 3u) + 0.5, f32((lane >> 2u) & 3u) + 0.5, f32(lane >> 4u) + 0.5);
+    let wp_self = brick_wp0 + vec3<f32>(f32(lxyz.x) + 0.5, f32(lxyz.y) + 0.5, f32(lxyz.z) + 0.5);
     let vox_cnt_l = min(u32(round(u.match_info.z)), 64u);
+    let unstreamed = is_slot_unstreamed_u(ip, u.solid_params, u.win_mask);
 
     if (lane == 0u) {
         atomicStore(&wg_liq_vox_lo, 0u);
         atomicStore(&wg_liq_vox_hi, 0u);
+        atomicStore(&wg_vel_calm_lo, 0u);
+        atomicStore(&wg_vel_calm_hi, 0u);
+        let lp_c = ((base_ip + vec3<i32>(2)) - win_min + vec3<i32>(160)) % 160;
+        let md_c = textureLoad(media_texture, (lp_c * 2) / 5, 0);
+        wg_near_liq = select(0u, 1u, !unstreamed && md_c.b <= 6.5);
+        wg_brick_tg = select(0u, 1u, has_law_tg_brick(brick_center));
     }
     workgroupBarrier();
+    let near_liq_cached = wg_near_liq != 0u;
+    let active_tg = wg_brick_tg != 0u;
+    if (near_liq_cached) {
+        let my_l = textureLoad(liquid_texture, ip, 0);
+        let my_v = textureLoad(vel_texture, ip, 0);
+        wg_liq_cache[lane] = my_l;
+        wg_vel_cache[lane] = my_v;
+        if (dot(my_v.xyz, my_v.xyz) < 0.0025) {
+            if (lane < 32u) { atomicOr(&wg_vel_calm_lo, 1u << lane); }
+            else            { atomicOr(&wg_vel_calm_hi, 1u << (lane - 32u)); }
+        }
+    }
     if (lane < vox_cnt_l) {
         let vp = u.vox_pos[lane];
         let va = u.vox_act[lane];
@@ -303,6 +362,8 @@ fn main(
     workgroupBarrier();
     let b_vox_lo = atomicLoad(&wg_liq_vox_lo);
     let b_vox_hi = atomicLoad(&wg_liq_vox_hi);
+    let b_calm_lo = atomicLoad(&wg_vel_calm_lo);
+    let b_calm_hi = atomicLoad(&wg_vel_calm_hi);
     let brick_has_vox = (b_vox_lo | b_vox_hi) != 0u;
 
     // Dummy reads to prevent compiler from optimizing out unused bindings
@@ -311,14 +372,13 @@ fn main(
         write_liq(idx, textureLoad(gas_texture, vec3<i32>(0), 0));
     }
 
-    if (is_slot_unstreamed_u(ip, u.solid_params, u.win_mask)) {
+    if (unstreamed) {
         let ul = textureLoad(liquid_texture, ip, 0);
         if (ul.w < 9.5 || ul.y > 0.0) {
             write_liq(idx, vec4<f32>(0.0, 0.0, 0.0, 10.0));
         }
         return;
     }
-    let win_min = get_win_min();
     let lp = (ip - win_min + vec3<i32>(160)) % 160;
     let zero_d = vec3<i32>(0, 0, 0);
 
@@ -388,7 +448,12 @@ fn main(
         return;
     }
 
-    let self_liq = textureLoad(liquid_texture, ip, 0);
+    var self_liq: vec4<f32>;
+    if (near_liq_cached) {
+        self_liq = wg_liq_cache[lane];
+    } else {
+        self_liq = textureLoad(liquid_texture, ip, 0);
+    }
     let self_vol = self_liq.y;
     let brush_liq = u.hit_pos.w > 0.5 && u.edit_params.x > 0.5 && distance(wp_self, u.hit_pos.xyz) <= (u.brush_radius + 1.5);
 
@@ -410,12 +475,12 @@ fn main(
         }
     }
 
-    let l1 = get_liquid(ip, vec3<i32>(-1,0,0), win_min);
-    let l2 = get_liquid(ip, vec3<i32>(1,0,0), win_min);
-    let l3 = get_liquid(ip, vec3<i32>(0,-1,0), win_min);
-    let l4 = get_liquid(ip, vec3<i32>(0,1,0), win_min);
-    let l5 = get_liquid(ip, vec3<i32>(0,0,-1), win_min);
-    let l6 = get_liquid(ip, vec3<i32>(0,0,1), win_min);
+    let l1 = get_liq_b(ip, lxyz, vec3<i32>(-1,0,0), win_min, near_liq_cached);
+    let l2 = get_liq_b(ip, lxyz, vec3<i32>(1,0,0),  win_min, near_liq_cached);
+    let l3 = get_liq_b(ip, lxyz, vec3<i32>(0,-1,0), win_min, near_liq_cached);
+    let l4 = get_liq_b(ip, lxyz, vec3<i32>(0,1,0),  win_min, near_liq_cached);
+    let l5 = get_liq_b(ip, lxyz, vec3<i32>(0,0,-1), win_min, near_liq_cached);
+    let l6 = get_liq_b(ip, lxyz, vec3<i32>(0,0,1),  win_min, near_liq_cached);
     let my_gas_v = get_gas(ip, zero_d, win_min);
     let max_nl_vol = max(max(l1.y, l2.y), max(max(l3.y, l4.y), max(l5.y, l6.y)));
 
@@ -430,9 +495,13 @@ fn main(
         }
     }
 
-    let self_vel = get_vel(ip, zero_d, win_min);
+    var self_vel: vec4<f32>;
+    if (near_liq_cached) {
+        self_vel = wg_vel_cache[lane];
+    } else {
+        self_vel = get_vel(ip, zero_d, win_min);
+    }
     let self_v2 = dot(self_vel.xyz, self_vel.xyz);
-    let active_tg = has_law_tg_liq();
     let tg_self = eval_law_tg_liq(wp_self, active_tg);
     var next_id = self_liq.x;
     var next_vol = self_vol;
@@ -456,14 +525,17 @@ fn main(
             if (!match_near) {
                 let sleep_grav_d = select(vec3<i32>(0, -1, 0), vec3<i32>(0, 1, 0), tg_self.y < 0.30);
                 let sleep_sup_liq = select(l3, l4, tg_self.y < 0.30);
-                let unsupported_sleep = self_vol > 0.01 && !is_solid(ip, sleep_grav_d, win_min) && sleep_sup_liq.y < 0.95;
+                let unsupported_sleep = self_vol > 0.01 && sleep_sup_liq.y < 0.95 && !is_solid(ip, sleep_grav_d, win_min);
                 if (!unsupported_sleep) {
-                    let nv1 = get_vel(ip, vec3<i32>(-1,0,0), win_min).xyz;
-                    let nv2 = get_vel(ip, vec3<i32>(1,0,0), win_min).xyz;
-                    let nv3 = get_vel(ip, vec3<i32>(0,-1,0), win_min).xyz;
-                    let nv4 = get_vel(ip, vec3<i32>(0,1,0), win_min).xyz;
-                    let nv5 = get_vel(ip, vec3<i32>(0,0,-1), win_min).xyz;
-                    let nv6 = get_vel(ip, vec3<i32>(0,0,1), win_min).xyz;
+                    if (near_liq_cached && all(lxyz >= vec3<i32>(1)) && all(lxyz <= vec3<i32>(2)) && (b_calm_lo & b_calm_hi) == 0xFFFFFFFFu) {
+                        return;
+                    }
+                    let nv1 = get_vel_b(ip, lxyz, vec3<i32>(-1,0,0), win_min, near_liq_cached).xyz;
+                    let nv2 = get_vel_b(ip, lxyz, vec3<i32>(1,0,0),  win_min, near_liq_cached).xyz;
+                    let nv3 = get_vel_b(ip, lxyz, vec3<i32>(0,-1,0), win_min, near_liq_cached).xyz;
+                    let nv4 = get_vel_b(ip, lxyz, vec3<i32>(0,1,0),  win_min, near_liq_cached).xyz;
+                    let nv5 = get_vel_b(ip, lxyz, vec3<i32>(0,0,-1), win_min, near_liq_cached).xyz;
+                    let nv6 = get_vel_b(ip, lxyz, vec3<i32>(0,0,1),  win_min, near_liq_cached).xyz;
                     let max_nv2 = max(max(dot(nv1, nv1), dot(nv2, nv2)), max(max(dot(nv3, nv3), dot(nv4, nv4)), max(dot(nv5, nv5), dot(nv6, nv6))));
                     if (max_nv2 < 0.0025) {
                         return;
@@ -484,12 +556,12 @@ fn main(
         get_solid(ip, vec3<i32>(0,0,1), win_min)
     );
     let v_nbrs = array<vec4<f32>, 6>(
-        get_vel(ip, vec3<i32>(-1,0,0), win_min),
-        get_vel(ip, vec3<i32>(1,0,0), win_min),
-        get_vel(ip, vec3<i32>(0,-1,0), win_min),
-        get_vel(ip, vec3<i32>(0,1,0), win_min),
-        get_vel(ip, vec3<i32>(0,0,-1), win_min),
-        get_vel(ip, vec3<i32>(0,0,1), win_min)
+        get_vel_b(ip, lxyz, vec3<i32>(-1,0,0), win_min, near_liq_cached),
+        get_vel_b(ip, lxyz, vec3<i32>(1,0,0),  win_min, near_liq_cached),
+        get_vel_b(ip, lxyz, vec3<i32>(0,-1,0), win_min, near_liq_cached),
+        get_vel_b(ip, lxyz, vec3<i32>(0,1,0),  win_min, near_liq_cached),
+        get_vel_b(ip, lxyz, vec3<i32>(0,0,-1), win_min, near_liq_cached),
+        get_vel_b(ip, lxyz, vec3<i32>(0,0,1),  win_min, near_liq_cached)
     );
     let sol_dn = s_nbrs[2].y * 0.5 < 0.008;
     let sol_up = s_nbrs[3].y * 0.5 < 0.008;

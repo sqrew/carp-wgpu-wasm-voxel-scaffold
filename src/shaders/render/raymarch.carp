@@ -532,8 +532,22 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                             let n_disk = normalize(vec3<f32>(cos(az) * 0.268, 0.963, sin(az) * 0.268));
                             let e1_d = normalize(vec3<f32>(n_disk.y, -n_disk.x, 0.0));
                             let e2_d = cross(n_disk, e1_d);
+                            let ring_k = select(0.0, floor(bc.w / 6.2831853), bc.w >= 6.28);
+                            let ring_env = clamp(ring_k / 54.0, 0.0, 1.0);
+                            if (ring_env > 0.005) {
+                                // Post-Merger $m=2$ Quadrupole Gravitational-Wave Ringdown Ripple!
+                                let r_gw = rs * 1.45 + (1.0 - ring_env) * (rs * 9.5 + 12.5);
+                                let gw_shell = exp(-pow((rb - r_gw) / 1.55, 2.0)) * ring_env;
+                                if (gw_shell > 0.015) {
+                                    let gw_phi = atan2(dot(rel_b, e2_d), dot(rel_b, e1_d));
+                                    let gw_quad = cos(2.0 * gw_phi - u.time * 26.0);
+                                    cur_rd = normalize(cur_rd + perp_in * (gw_shell * gw_quad * 0.075 * step_len * cam_safe));
+                                    let gw_tint = mix(vec3<f32>(0.72, 1.05, 1.95), vec3<f32>(1.85, 1.25, 0.65), 0.5 + 0.5 * gw_quad);
+                                    in_scatter_rgb += trans_rgb * gw_tint * (gw_shell * (0.55 + 0.45 * abs(gw_quad)) * 0.42 * step_len);
+                                }
+                            }
                             let disk_outer = rs * select(6.2, 8.5, is_pinch);
-                            let pinch_boost = select(1.0, 2.8, is_pinch);
+                            let pinch_boost = select(1.0 + ring_env * 1.65, 2.8, is_pinch);
                             let tint_arc = max(bc.rgb, vec3<f32>(0.55, 0.35, 0.92));
 
                             // 1. Watertight Analytical Geodesic-Plane Accretion Disk Crossing (0 step-aliasing, 0 Moire rings!)
@@ -610,9 +624,9 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                                 }
                             }
 
-                            // 3. Relativistic Polar Quasar Jets along +/- n_disk (subtle magnetic spine while feeding, blazing 5.5x during Pinch!)
+                            // 3. Relativistic Polar Quasar Jets along +/- n_disk (subtle magnetic spine while feeding, blazing during Ringdown & Pinch!)
                             let abs_h = abs(h0);
-                            let jet_reach = rs * select(5.2, 14.0, is_pinch);
+                            let jet_reach = rs * select(5.2 + ring_env * 6.5, 14.0, is_pinch);
                             if (abs_h > rs * 0.92 && abs_h < jet_reach) {
                                 let rho_j = length(rel_b - n_disk * h0);
                                 let jet_rad = rs * (0.14 + 0.055 * (abs_h / max(rs, 0.25)));
@@ -620,7 +634,7 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                                     let j_core = exp(-(rho_j * rho_j) / max(jet_rad * jet_rad, 0.0004));
                                     let j_len = smoothstep(jet_reach, rs * 1.25, abs_h) * smoothstep(rs * 0.88, rs * 1.40, abs_h);
                                     let j_curl = 0.65 + 0.45 * sample_curl_3d(p * 3.8 - n_disk * sign(h0) * (u.time * 9.5)).b;
-                                    let j_gain = select(0.26, 5.2, is_pinch);
+                                    let j_gain = select(0.26 + ring_env * 3.4, 5.2, is_pinch);
                                     let j_col = mix(tint_arc, vec3<f32>(0.82, 0.95, 1.58), 0.72);
                                     in_scatter_rgb += trans_rgb * j_col * (j_core * j_len * j_curl * j_gain * step_len / max(rs, 0.30));
                                 }
@@ -921,6 +935,16 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
             let refr_pad = select(0.0, 0.55, meniscus_t < voxel_hit_t);
             let has_bh_seg = (bh_mask != 0u) && (bh_lens_t < voxel_hit_t);
             let seg0_end = select(voxel_hit_t, min(voxel_hit_t, bh_lens_t + 0.65), has_bh_seg);
+            let has_bh_spag = has_active_bh_sink();
+            var bh_ndisk = array<vec3<f32>, 4>(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 1.0, 0.0));
+            if (has_bh_spag) {
+                for (var bk0: u32 = 0u; bk0 < 4u; bk0 = bk0 + 1u) {
+                    let bc0 = u.bh_col[bk0];
+                    let az0 = select(0.0, bc0.w, bc0.w >= -0.5) + u.time * 0.14;
+                    bh_ndisk[bk0] = normalize(vec3<f32>(cos(az0) * 0.268, 0.963, sin(az0) * 0.268));
+                }
+            }
+            var any_spag_hit = false;
             let ent_count = u32(u.entity_count);
             for (var ei: u32 = 0u; ei < ent_count; ei = ei + 1u) {
                 let e = s_entities[ei];
@@ -934,18 +958,78 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                 } else if (e.pos_type.w >= 0.5 && e.pos_type.w < 1.5) {
                     r_bound = length(e.extents_rad.xyz) + 0.10 + refr_pad;
                 }
+                let r_orig = r_bound;
+                var ent_is_spag = false;
+                var spag_bp = vec3<f32>(0.0);
+                var spag_n_orb = vec3<f32>(0.0, 1.0, 0.0);
+                var spag_slab_h: f32 = r_orig + 0.42;
+                if (has_bh_spag) {
+                    var best_ub: f32 = 0.0;
+                    var sec_ub: f32 = 0.0;
+                    for (var bk: u32 = 0u; bk < 4u; bk = bk + 1u) {
+                        let bp = u.bh_pos[bk];
+                        let bc = u.bh_col[bk];
+                        let rs_b = abs(bp.w);
+                        if (rs_b > 0.02 && (bc.w >= -0.5 || bc.w < -15.0)) {
+                            let r_st = rs_b * 12.0 + 4.2;
+                            let rel_eb = e.pos_type.xyz - bp.xyz;
+                            let d_eb = length(rel_eb);
+                            if (d_eb < r_st) {
+                                let u_b = clamp((r_st - d_eb) / max(r_st - rs_b * 1.04, 1.0), 0.0, 1.0);
+                                if (u_b > best_ub) {
+                                    sec_ub = best_ub;
+                                    best_ub = u_b;
+                                    let tau_b = u_b * u_b;
+                                    let rc_b = clamp(e.extents_rad.w, 0.32, 3.6);
+                                    let arc_b = max(rc_b * 2.2, max(d_eb, 0.28) * 1.85);
+                                    let mstr_b = clamp(min(7.2, arc_b) / rc_b, 2.6, 12.0);
+                                    let str_b = min(1.0 + 10.5 * tau_b * (1.0 + 1.35 * tau_b), mstr_b);
+                                    r_bound = max(r_orig, min(r_orig * str_b * 0.90 + 0.55, d_eb + rs_b * 4.2 + 5.2));
+                                    let u_re = select(vec3<f32>(1.0, 0.0, 0.0), rel_eb / max(d_eb, 0.001), d_eb > 0.002);
+                                    let tr_b = cross(bh_ndisk[bk], u_re);
+                                    let ta_b = cross(vec3<f32>(0.0, 0.0, 1.0), u_re);
+                                    let tp_b = select(select(vec3<f32>(0.0, 1.0, 0.0), ta_b, length(ta_b) > 0.10), tr_b, length(tr_b) > 0.08);
+                                    spag_bp = bp.xyz;
+                                    spag_n_orb = cross(u_re, normalize(tp_b));
+                                    spag_slab_h = r_orig + 0.42;
+                                    ent_is_spag = true;
+                                } else if (u_b > sec_ub) {
+                                    sec_ub = u_b;
+                                }
+                            }
+                        }
+                    }
+                    if (ent_is_spag && sec_ub > max(0.08, best_ub * 0.38)) {
+                        let l1_ub = clamp((sec_ub - best_ub * 0.38) / max(best_ub * 0.62, 0.04), 0.0, 1.0);
+                        spag_slab_h = spag_slab_h + r_bound * 0.68 * l1_ub;
+                        r_bound = r_bound * (1.0 + 0.28 * l1_ub);
+                    }
+                }
                 let r2 = r_bound * r_bound;
                 var hit_seg = false;
 
-                // Segment 0: Camera ray [t_start, seg0_end]
+                // Segment 0: Camera ray [t_start, seg0_end] (+ coin-thin orbital-slab clip for spaghettified noodles!)
                 let oc0 = e.pos_type.xyz - ro;
                 let proj0 = dot(oc0, rd);
                 if (proj0 + r_bound > t_start && proj0 - r_bound < seg0_end) {
                     let perp2_0 = dot(oc0, oc0) - proj0 * proj0;
                     if (perp2_0 < r2) {
                         let thc0 = sqrt(r2 - perp2_0);
-                        let t0 = max(t_start, proj0 - thc0);
-                        let t1 = min(seg0_end, proj0 + thc0);
+                        var t0 = max(t_start, proj0 - thc0);
+                        var t1 = min(seg0_end, proj0 + thc0);
+                        if (ent_is_spag && t0 <= t1) {
+                            let s_o0 = dot(ro - spag_bp, spag_n_orb);
+                            let s_d0 = dot(rd, spag_n_orb);
+                            if (abs(s_d0) > 0.0005) {
+                                let ts0 = (-spag_slab_h - s_o0) / s_d0;
+                                let ts1 = ( spag_slab_h - s_o0) / s_d0;
+                                t0 = max(t0, min(ts0, ts1));
+                                t1 = min(t1, max(ts0, ts1));
+                            } else if (abs(s_o0) > spag_slab_h) {
+                                t0 = 1.0;
+                                t1 = 0.0;
+                            }
+                        }
                         if (t0 <= t1) {
                             hit_seg = true;
                             min_ent_t = min(min_ent_t, t0);
@@ -965,8 +1049,21 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                         let perp2_1 = dot(oc1, oc1) - proj1 * proj1;
                         if (perp2_1 < r2_lens) {
                             let thc1 = sqrt(r2_lens - perp2_1);
-                            let t0_l = max(bh_lens_t, bh_lens_t + proj1 - thc1);
-                            let t1_l = min(voxel_hit_t, bh_lens_t + proj1 + thc1);
+                            var t0_l = max(bh_lens_t, bh_lens_t + proj1 - thc1);
+                            var t1_l = min(voxel_hit_t, bh_lens_t + proj1 + thc1);
+                            if (ent_is_spag && t0_l <= t1_l) {
+                                let s_o1 = dot(bh_lens_p - spag_bp, spag_n_orb);
+                                let s_d1 = dot(bh_lens_rd, spag_n_orb);
+                                if (abs(s_d1) > 0.0005) {
+                                    let tl0 = bh_lens_t + (-spag_slab_h - s_o1) / s_d1;
+                                    let tl1 = bh_lens_t + ( spag_slab_h - s_o1) / s_d1;
+                                    t0_l = max(t0_l, min(tl0, tl1));
+                                    t1_l = min(t1_l, max(tl0, tl1));
+                                } else if (abs(s_o1) > spag_slab_h) {
+                                    t0_l = 1.0;
+                                    t1_l = 0.0;
+                                }
+                            }
                             if (t0_l <= t1_l) {
                                 hit_seg = true;
                                 min_ent_t = min(min_ent_t, t0_l);
@@ -977,6 +1074,9 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                 }
 
                 if (hit_seg) {
+                    if (ent_is_spag) {
+                        any_spag_hit = true;
+                    }
                     if (ei < 32u) {
                         active_mask.x = active_mask.x | (1u << ei);
                     } else if (ei < 64u) {
@@ -997,9 +1097,10 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                 var final_ent_color = vec3<f32>(0.0);
                 var hit_ent_normal = vec3<f32>(0.0, 1.0, 0.0);
                 var hit_ent_gi_e: f32 = 0.0;
+                let max_ent_steps = select(48, 58, any_spag_hit);
 
-                for (var step = 0; step < 48; step = step + 1) {
-                    if (ent_t > max_ent_t) { break; }
+                for (var step = 0; step < 58; step = step + 1) {
+                    if (step >= max_ent_steps || ent_t > max_ent_t) { break; }
                     let p_base_e = select(ro + rd * ent_t, bh_lens_p + bh_lens_rd * (ent_t - bh_lens_t), bh_mask != 0u && ent_t > bh_lens_t);
                     let p = select(p_base_e, meniscus_p + meniscus_rd * (ent_t - meniscus_t), ent_t > meniscus_t);
 
@@ -1048,9 +1149,16 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                         }
                         let lit_env = direct + ambient + e_moon + e_gi + e_flash;
 
+                        var spag_lip: f32 = 1.0;
+                        var spag_clip: f32 = -10000.0;
+                        var spag_tidal = vec2<f32>(0.0);
+                        let p_spag_rel = select(p - ent_center, warp_bh_spaghetti(p, ent_center, ent_rad, &spag_lip, &spag_clip, &spag_tidal), any_spag_hit);
+                        let p_ent = ent_center + p_spag_rel;
+                        let spag_w = clamp(spag_tidal.x * 2.2, 0.0, 1.0);
+
                         if (ent_kind < -1.5) {
                             // 6-DOF Detached 3D Voxel Monolith: multi-material 2x2x2 brick resolve + body-locked spectral grain + local brick AO + soft sun shadow!
-                            let p_rel_m = p - ent_center;
+                            let p_rel_m = p_spag_rel;
                             let q2_m = clamp(dot(ent_pod, ent_pod), 0.0, 1.0);
                             let qw_m = sqrt(max(0.0, 1.0 - q2_m));
                             let t_pm = 2.0 * cross(-ent_pod, p_rel_m);
@@ -1088,7 +1196,7 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                             final_ent_color = mono_rgb;
                         } else if (ent_kind >= 7.5) {
                             // Geometric Lawmancer Shading (8.0..13.5): Inner Sphere (Law color) + Orbiting Torus & Crown +/- (Polarity color), split 50/50 for Dual Lawmancers!
-                            let p_rel = p - ent_center;
+                            let p_rel = p_spag_rel;
                             let s = max(ent_rad, 0.48);
                             let flen = length(vec2<f32>(ent_pod.x, ent_pod.z));
                             let m_fwd = select(normalize(vec3<f32>(ro.x - ent_center.x, 0.0, ro.z - ent_center.z) + vec3<f32>(0.001, 0.0, 0.001)),
@@ -1151,7 +1259,7 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                             final_ent_color = law_rgb;
                         } else if (ent_kind > 4.5) {
                             // Phase-Bender Warlock Shading (5.0 = Solidmancer, 6.0 = Liquidmancer, 7.0 = Gasmancer)
-                            let p_rel = p - ent_center;
+                            let p_rel = p_spag_rel;
                             let s = max(ent_rad, 0.48);
                             let flen = length(vec2<f32>(ent_pod.x, ent_pod.z));
                             let m_fwd = select(normalize(vec3<f32>(ro.x - ent_center.x, 0.0, ro.z - ent_center.z) + vec3<f32>(0.001, 0.0, 0.001)),
@@ -1202,16 +1310,19 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                             } else {
                                 // Deep recessed hood void + twin blazing elemental warlock eyes!
                                 let cav_c = ent_center + m_fwd * (0.30 * s) + vec3<f32>(0.0, 0.70 * s, 0.0);
-                                let in_hood = smoothstep(0.34 * s, 0.16 * s, length(p - cav_c));
+                                let in_hood = smoothstep(0.34 * s, 0.16 * s, length(p_ent - cav_c));
                                 warlock_rgb = mix(warlock_rgb, vec3<f32>(0.008, 0.006, 0.014), in_hood * 0.96);
 
                                 let eye_c = ent_center + m_fwd * (0.16 * s) + vec3<f32>(0.0, 0.72 * s, 0.0);
                                 let me1 = eye_c + m_side * (0.115 * s);
                                 let me2 = eye_c - m_side * (0.115 * s);
-                                let t_me1 = max(dot(me1 - p, rd), 0.0);
-                                let t_me2 = max(dot(me2 - p, rd), 0.0);
-                                let d_meye = min(length((me1 - p) - rd * t_me1), length((me2 - p) - rd * t_me2));
-                                let eye_glow = smoothstep(0.068 * s, 0.022 * s, d_meye) * smoothstep(-0.15, 0.25, dot(m_fwd, -rd));
+                                let t_me1 = max(dot(me1 - p_ent, rd), 0.0);
+                                let t_me2 = max(dot(me2 - p_ent, rd), 0.0);
+                                let d_meye_ray = min(length((me1 - p_ent) - rd * t_me1), length((me2 - p_ent) - rd * t_me2));
+                                let d_meye_loc = min(length(me1 - p_ent), length(me2 - p_ent)) * 0.42;
+                                let d_meye = mix(d_meye_ray, d_meye_loc, spag_w);
+                                let vis_m = mix(smoothstep(-0.15, 0.25, dot(m_fwd, -rd)), in_hood, spag_w);
+                                let eye_glow = smoothstep(0.068 * s, 0.022 * s, d_meye) * vis_m;
                                 warlock_rgb = warlock_rgb + (elem_hdr * (2.6 + 1.8 * cast_surge) + vec3<f32>(0.45, 0.42, 0.38)) * eye_glow;
                             }
 
@@ -1219,7 +1330,7 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                             final_ent_color = warlock_rgb;
                         } else if (ent_kind > 3.5) {
                             // Armored Subterranean Maw-Tick / Cave Hopper: mineral carapace + dorsal spikes + glowing maw + predator eyespots!
-                            let p_rel = p - ent_center;
+                            let p_rel = p_spag_rel;
                             let coil_f = clamp(-ent_fill, 0.0, 1.0);
                             let hit_f = clamp(ent_fill, 0.0, 1.0);
                             let grain = 0.82 + 0.32 * fract(sin(dot(floor(p_rel * 9.5), vec3<f32>(12.9898, 78.233, 37.719))) * 43758.5453);
@@ -1242,7 +1353,7 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
 
                             // Recessed predator maw cavity + glowing elemental/crimson gullet
                             let maw_c = ent_center + h_fwd * (ent_rad * 0.72) - h_up * (ent_rad * 0.16);
-                            let in_maw = smoothstep(ent_rad * 0.38, ent_rad * 0.16, length(p - maw_c));
+                            let in_maw = smoothstep(ent_rad * 0.38, ent_rad * 0.16, length(p_ent - maw_c));
                             let maw_glow = mix(ent_c * 0.65, vec3<f32>(2.20, 0.22, 0.08), 0.45 + 0.55 * coil_f);
                             hop_rgb = mix(hop_rgb, vec3<f32>(0.02, 0.01, 0.015) + maw_glow * (0.35 + 0.85 * coil_f), in_maw * 0.92);
 
@@ -1250,8 +1361,8 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                             let e_surf = ent_center + h_fwd * (ent_rad * 0.82) + h_up * (ent_rad * mix(0.22, 0.12, coil_f));
                             let he1 = e_surf + h_side * (ent_rad * 0.32);
                             let he2 = e_surf - h_side * (ent_rad * 0.32);
-                            let de = min(length(p - he1), length(p - he2));
-                            let front_vis = smoothstep(-0.05, 0.40, dot(normal, h_fwd));
+                            let de = min(length(p_ent - he1), length(p_ent - he2));
+                            let front_vis = mix(smoothstep(-0.05, 0.40, dot(normal, h_fwd)), 1.0, spag_w);
                             let socket_m = smoothstep(ent_rad * 0.20, ent_rad * 0.12, de) * front_vis;
                             let iris_m = smoothstep(ent_rad * 0.135, ent_rad * 0.05, de) * front_vis;
                             hop_rgb = mix(hop_rgb, vec3<f32>(0.03, 0.015, 0.02), socket_m * 0.90);
@@ -1278,9 +1389,9 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                             let fill_amt = select(clamp(ent_fill, 0.0, 1.0), 0.85, ent_kind >= 2.5);
 
                             let vac_center = ent_center + ent_pod * select(0.16, 0.0, ent_kind >= 2.5);
-                            let to_vac = vac_center - p;
+                            let to_vac = vac_center - p_ent;
                             let proj_t = max(dot(to_vac, rd), 0.0);
-                            let vac_d = length(to_vac - rd * proj_t);
+                            let vac_d = mix(length(to_vac - rd * proj_t), length(to_vac) * 0.68, spag_w);
                             let vac_r = ent_rad * mix(0.22, 0.66, fill_amt);
                             let vac_core = smoothstep(vac_r, vac_r * 0.18, vac_d) * mix(0.20, 0.94, fill_amt);
 
@@ -1291,9 +1402,11 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                             let eye_base = ent_center + raw_fwd * (ent_rad * 0.58) + up_ax * (ent_rad * 0.20);
                             let eye1 = eye_base + side_ax * (ent_rad * 0.23);
                             let eye2 = eye_base - side_ax * (ent_rad * 0.23);
-                            let t_e1 = max(dot(eye1 - p, rd), 0.0);
-                            let t_e2 = max(dot(eye2 - p, rd), 0.0);
-                            let d_eye = min(length((eye1 - p) - rd * t_e1), length((eye2 - p) - rd * t_e2));
+                            let t_e1 = max(dot(eye1 - p_ent, rd), 0.0);
+                            let t_e2 = max(dot(eye2 - p_ent, rd), 0.0);
+                            let d_eye_ray = min(length((eye1 - p_ent) - rd * t_e1), length((eye2 - p_ent) - rd * t_e2));
+                            let d_eye_loc = min(length(eye1 - p_ent), length(eye2 - p_ent)) * 0.55;
+                            let d_eye = mix(d_eye_ray, d_eye_loc, spag_w);
                             let eye_mask = smoothstep(ent_rad * 0.115, ent_rad * 0.045, d_eye) * select(1.0, 0.0, ent_kind >= 2.5);
 
                             let refracted_bg = bg_behind * mix(vec3<f32>(0.92, 0.96, 1.0), tint * 1.15 + vec3<f32>(0.12), 0.56);
@@ -1309,7 +1422,7 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                             final_ent_color = amoeba_rgb;
                         } else if (ent_fill >= 1.5) {
                             // Rotating Fractured SDF Chunk: body-locked 3D mineral grain + cleaved facet bevel highlights + rock-seam blend!
-                            let p_rel_c = p - ent_center;
+                            let p_rel_c = p_spag_rel;
                             let q2_c = clamp(dot(ent_pod, ent_pod), 0.0, 1.0);
                             let qw_c = sqrt(max(0.0, 1.0 - q2_c));
                             let t_qc = 2.0 * cross(-ent_pod, p_rel_c);
@@ -1338,6 +1451,18 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                             final_ent_color = ent_c * rim;
                         } else {
                             final_ent_color = ent_c * lit_env;
+                        }
+                        if (spag_tidal.x > 0.01 || spag_tidal.y > 0.005) {
+                            // Tidal-friction plasma striations along stretched pasketti flanks + gravitational redshift into the Event Horizon!
+                            let stria = 0.5 + 0.5 * sin(dot(p_spag_rel, vec3<f32>(16.0, 21.0, 17.0)) + u.time * 9.5);
+                            let shear_glow = pow(spag_tidal.x, 1.45) * (0.42 + 0.58 * stria);
+                            let hot_col = mix(vec3<f32>(2.15, 0.72, 0.18), vec3<f32>(1.45, 1.65, 2.55), smoothstep(0.45, 0.95, spag_tidal.x));
+                            final_ent_color = final_ent_color + hot_col * (shear_glow * 0.82);
+                            if (spag_tidal.y > 0.005) {
+                                let z_dim = clamp(1.0 - spag_tidal.y, 0.0, 1.0);
+                                let red_tint = mix(vec3<f32>(1.0), vec3<f32>(1.90, 0.16, 0.02), smoothstep(0.05, 0.72, spag_tidal.y));
+                                final_ent_color = final_ent_color * red_tint * (z_dim * z_dim);
+                            }
                         }
                         ent_hit = true;
                         break;

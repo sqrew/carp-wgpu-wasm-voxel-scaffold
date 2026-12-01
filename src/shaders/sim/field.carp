@@ -140,6 +140,9 @@ var<workgroup> wg_gi_lit_lo:   atomic<u32>;
 var<workgroup> wg_gi_lit_hi:   atomic<u32>;
 var<workgroup> wg_spell_mask:  atomic<u32>;
 var<workgroup> wg_emit_flags:  atomic<u32>;
+var<workgroup> wg_sol_tex:     array<vec4<f32>, 64>;
+var<workgroup> wg_field:       array<vec4<f32>, 64>;
+var<workgroup> wg_light:       array<vec4<f32>, 64>;
 
 fn test_brick_bit(lo: u32, hi: u32, bit_idx: u32) -> bool {
     if (bit_idx < 32u) {
@@ -204,14 +207,17 @@ fn main(
         }
     } else if (lane == 61u) {
         var f_bits = 0u;
-        if (is_bh_within_u(brick_center, u.bh_pos, 30.5, 17.0)) { f_bits = f_bits | 16u; }
-        if (is_bh_within_u(brick_center, u.bh_pos, 4.2, 6.3))   { f_bits = f_bits | 32u; }
+        if (is_bh_within_u(brick_center, u.bh_pos, 16.5, 8.5)) { f_bits = f_bits | 16u; }
+        if (is_bh_within_u(brick_center, u.bh_pos, 4.2, 6.3))  { f_bits = f_bits | 32u; }
         if (f_bits != 0u) { atomicOr(&wg_emit_flags, f_bits); }
     }
 
     let raw_sol = select(textureLoad(solid_texture, ip, 0), vec4<f32>(0.0, 96.0, 0.0, 10.0), unstreamed);
     let self_f = select(field_in[idx], vec4<f32>(819.0, 0.0, 2048.5, -1.0), unstreamed);
     let prev_entry = select(light_buffer[idx], vec4<f32>(0.0), unstreamed);
+    wg_sol_tex[lane] = raw_sol;
+    wg_field[lane]   = self_f;
+    wg_light[lane]   = prev_entry;
     let prev_pk = max(abs(prev_entry.r), max(abs(prev_entry.g), abs(prev_entry.b)));
 
     let self_at_rest = !unstreamed && abs(self_f.x - 819.0) < 1.5 && self_f.y < 0.02 && abs(self_f.z - 2048.5) < 1.5 && self_f.w > -1.5 && self_f.w <= -0.5;
@@ -249,7 +255,7 @@ fn main(
 
     // Wave64-Coherent Crust & Deep Buried Rock Stagger Exit (7/8 of 4x4x4 bricks skip all Z-strided GDDR5 reads when <= -1.75m inside inert rock!)
     let tick_f = u32(select(floor(u.time * 60.0), u.pad2, u.pad2 > 0.5));
-    if (((wg_id.x + tick_f) & 7u) != 0u && sol.y <= 0.0 && sol.x > 0.5 && raw_sol.g <= -1.75 && abs(raw_sol.b) < 0.01 && raw_vel.w < 4.0 && self_f.w >= 10.0 && (b_emit_flags & 16u) == 0u) {
+    if (((wg_id.x + tick_f) & 7u) != 0u && sol.y <= 0.0 && sol.x > 0.5 && raw_sol.g <= -1.75 && abs(raw_sol.b) < 0.01 && raw_vel.w < 4.0 && self_f.w >= 10.0) {
         let sid_f = clamp(u32(round(sol.x)), 0u, 255u);
         let tags_f = registry_data[sid_f * 8u + 7u];
         if ((tags_f & TAG_LUMINESCENT) == 0u && sid_f != 5u && sid_f != 7u && sid_f != 12u && sid_f != 16u) {
@@ -347,12 +353,24 @@ fn main(
             // Single fused pass over 6 neighbors: gather T, P, V, M, tau, G AND upwind Biochemical Receptors (.w)!
             for (var i = 0u; i < 6u; i++) {
                 let nd = dirs6[i];
-                if (!step_in_window(ip, nd, win_min)) { continue; }
+                let nlc = lxyz + nd;
+                let in_b = all(nlc >= vec3<i32>(0)) && all(nlc <= vec3<i32>(3));
+                if (!in_b && !step_in_window(ip, nd, win_min)) { continue; }
                 let nip = (ip + nd + vec3<i32>(160)) % 160;
-                let n_idx = u32(nip.x) + u32(nip.y) * 160u + u32(nip.z) * 25600u;
-                let n_sol_tex = textureLoad(solid_texture, nip, 0);
+                let nlane = u32(clamp(nlc.x, 0, 3)) + u32(clamp(nlc.y, 0, 3)) * 4u + u32(clamp(nlc.z, 0, 3)) * 16u;
+                var n_sol_tex: vec4<f32>;
+                if (in_b) {
+                    n_sol_tex = wg_sol_tex[nlane];
+                } else {
+                    n_sol_tex = textureLoad(solid_texture, nip, 0);
+                }
                 if (n_sol_tex.g > 0.0) {
-                    let nf = field_in[n_idx];
+                    var nf: vec4<f32>;
+                    if (in_b) {
+                        nf = wg_field[nlane];
+                    } else {
+                        nf = field_in[u32(nip.x) + u32(nip.y) * 160u + u32(nip.z) * 25600u];
+                    }
                     let ntp = unpack_air_tp(nf);
                     let nvm = unpack_air_vm(nf);
                     let ntg = unpack_air_tg(nf);
@@ -656,9 +674,12 @@ fn main(
 
             for (var i = 0u; i < 6u; i++) {
                 let nd = dirs6[i];
-                if (!step_in_window(ip, nd, win_min)) { continue; }
+                let nlc = lxyz + nd;
+                let in_b = all(nlc >= vec3<i32>(0)) && all(nlc <= vec3<i32>(3));
+                if (!in_b && !step_in_window(ip, nd, win_min)) { continue; }
                 let nip = (ip + nd + vec3<i32>(160)) % 160;
                 let n_idx = u32(nip.x) + u32(nip.y) * 160u + u32(nip.z) * 25600u;
+                let nlane = u32(clamp(nlc.x, 0, 3)) + u32(clamp(nlc.y, 0, 3)) * 4u + u32(clamp(nlc.z, 0, 3)) * 16u;
                 let n_sol = get_solid(nip);
                 if (!deep_inert_rock) {
                     let n_vel = textureLoad(vel_texture, nip, 0);
@@ -669,7 +690,8 @@ fn main(
                     }
                 }
                 if (n_sol.y <= 0.0 && (n_sol.x > 0.0 || (nd.y == -1 && abs(n_sol.x) > 0.5))) {
-                    let n_field = field_in[n_idx];
+                    var n_field: vec4<f32>;
+                    if (in_b) { n_field = wg_field[nlane]; } else { n_field = field_in[n_idx]; }
                     var decay = 1.0;
                     if (nd.y == -1) {
                         decay = 0.0;
@@ -702,7 +724,8 @@ fn main(
                             min_adj_T = min(min_adj_T, 0.06);
                             has_adj_T = true;
                         }
-                        let n_sol_tex = textureLoad(solid_texture, nip, 0);
+                        var n_sol_tex: vec4<f32>;
+                        if (in_b) { n_sol_tex = wg_sol_tex[nlane]; } else { n_sol_tex = textureLoad(solid_texture, nip, 0); }
                         if (n_sol_tex.g <= 0.0) {
                             if (n_sol_tex.b > 0.01 && n_sol_tex.b < 1.5) {
                                 let st = 0.20 + n_sol_tex.b * 0.92;
@@ -717,7 +740,8 @@ fn main(
                     }
                 } else {
                     has_air_face = true;
-                    let nf = field_in[n_idx];
+                    var nf: vec4<f32>;
+                    if (in_b) { nf = wg_field[nlane]; } else { nf = field_in[n_idx]; }
                     if (nf.w <= -0.5) {
                         let ntp = unpack_air_tp(nf);
                         let nvm = unpack_air_vm(nf);
@@ -1000,27 +1024,35 @@ fn main(
     var next_neg_light = min(vec3<f32>(0.0), current_light * 0.88 + vec3<f32>(0.008));
     var max_adj_solid_stress: f32 = 0.0;
 
-    // 1. 6-Face Neighbor Flood (* 0.895 - 0.008 -> ~22m smooth near reach) + 1-voxel surface stress dilation
+    // 1. 6-Face Neighbor Flood (* 0.895 - 0.008 -> ~22m smooth near reach, Wave64 LDS cached!) + 1-voxel surface stress dilation
     for (var i = 0u; i < 6u; i++) {
         let nd = dirs6[i];
-        if (!step_in_window(ip, nd, win_min)) { continue; }
+        let nlc = lxyz + nd;
+        let in_b = all(nlc >= vec3<i32>(0)) && all(nlc <= vec3<i32>(3));
+        if (!in_b && !step_in_window(ip, nd, win_min)) { continue; }
         let np = (ip + nd + vec3<i32>(160)) % 160;
-        let n_idx = u32(np.x) + u32(np.y) * 160u + u32(np.z) * 25600u;
-        let neighbor_entry = light_buffer[n_idx];
+        let nlane = u32(clamp(nlc.x, 0, 3)) + u32(clamp(nlc.y, 0, 3)) * 4u + u32(clamp(nlc.z, 0, 3)) * 16u;
+        var neighbor_entry: vec4<f32>;
+        if (in_b) {
+            neighbor_entry = wg_light[nlane];
+        } else {
+            neighbor_entry = light_buffer[u32(np.x) + u32(np.y) * 160u + u32(np.z) * 25600u];
+        }
         let n_light = neighbor_entry.rgb;
 
         next_pos_light = max(next_pos_light, max(vec3<f32>(0.0), n_light * 0.895 - vec3<f32>(0.008)));
         next_neg_light = min(next_neg_light, min(vec3<f32>(0.0), n_light * 0.895 + vec3<f32>(0.008)));
 
         if (sol.y > 0.0 && raw_sol.g < 1.8) {
-            let n_sol_tex = textureLoad(solid_texture, np, 0);
+            var n_sol_tex: vec4<f32>;
+            if (in_b) { n_sol_tex = wg_sol_tex[nlane]; } else { n_sol_tex = textureLoad(solid_texture, np, 0); }
             if (n_sol_tex.g <= 0.0 && abs(n_sol_tex.r) > 0.5) {
                 max_adj_solid_stress = max(max_adj_solid_stress, neighbor_entry.a);
             }
         }
     }
 
-    // 2. 2 Rotating Opposite Body-Diagonal Neighbors in Open Air (raw_sol.g > 0.75 skips all solid rock & prevents 1m corner leaks!)
+    // 2. 2 Rotating Opposite Body-Diagonal Neighbors in Open Air (Wave64 LDS cached for intra-brick diagonals!)
     if (raw_sol.g > 0.75) {
         let diag_axes = array<vec3<i32>, 4>(
             vec3<i32>(1, 1, 1),
@@ -1031,10 +1063,16 @@ fn main(
         let d_ax = diag_axes[u32(floor(u.time * 60.0)) & 3u];
         for (var ds: i32 = -1; ds <= 1; ds = ds + 2) {
             let dd = d_ax * ds;
-            if (!step_in_window(ip, dd, win_min)) { continue; }
-            let np_d = (ip + dd + vec3<i32>(160)) % 160;
-            let n_idx_d = u32(np_d.x) + u32(np_d.y) * 160u + u32(np_d.z) * 25600u;
-            let nl_d = light_buffer[n_idx_d].rgb;
+            let nlc_d = lxyz + dd;
+            let in_bd = all(nlc_d >= vec3<i32>(0)) && all(nlc_d <= vec3<i32>(3));
+            if (!in_bd && !step_in_window(ip, dd, win_min)) { continue; }
+            var nl_d: vec3<f32>;
+            if (in_bd) {
+                nl_d = wg_light[u32(nlc_d.x) + u32(nlc_d.y) * 4u + u32(nlc_d.z) * 16u].rgb;
+            } else {
+                let np_d = (ip + dd + vec3<i32>(160)) % 160;
+                nl_d = light_buffer[u32(np_d.x) + u32(np_d.y) * 160u + u32(np_d.z) * 25600u].rgb;
+            }
             next_pos_light = max(next_pos_light, max(vec3<f32>(0.0), nl_d * 0.825 - vec3<f32>(0.014)));
             next_neg_light = min(next_neg_light, min(vec3<f32>(0.0), nl_d * 0.825 + vec3<f32>(0.014)));
         }

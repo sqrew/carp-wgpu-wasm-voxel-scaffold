@@ -8,6 +8,224 @@ fn smin_poly(a: f32, b: f32, k: f32) -> f32 {
     return mix(b, a, h) - k * h * (1.0 - h);
 }
 
+fn has_active_bh_sink() -> bool {
+    for (var bk: u32 = 0u; bk < 4u; bk = bk + 1u) {
+        let bp = u.bh_pos[bk];
+        let bc = u.bh_col[bk];
+        if (abs(bp.w) > 0.02 && (bc.w >= -0.5 || bc.w < -15.0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Single-Horizon Relativistic Tidal Quadrupole + Kerr Frame-Dragging Spiral Helper:
+fn eval_single_bh_spag(
+    p: vec3<f32>,
+    e_pos: vec3<f32>,
+    d_cart: vec3<f32>,
+    r_core: f32,
+    bk: u32,
+    u_val: f32,
+    rs: f32,
+    r_e: f32,
+    out_lip: ptr<function, f32>,
+    out_clip: ptr<function, f32>,
+    out_tidal: ptr<function, vec2<f32>>
+) -> vec3<f32> {
+    let bp = u.bh_pos[bk];
+    let bc = u.bh_col[bk];
+    let az = select(0.0, bc.w, bc.w >= -0.5) + u.time * 0.14;
+    let n_disk = normalize(vec3<f32>(cos(az) * 0.268, 0.963, sin(az) * 0.268));
+
+    let rel_e = e_pos - bp.xyz;
+    let r_e_safe = max(r_e, max(rs * 0.85, 0.28));
+    let u_rad_e = select(vec3<f32>(1.0, 0.0, 0.0), rel_e / max(r_e, 0.001), r_e > 0.002);
+    let tan_raw = cross(n_disk, u_rad_e);
+    let tan_alt = cross(vec3<f32>(0.0, 0.0, 1.0), u_rad_e);
+    let tan_pick = select(select(vec3<f32>(0.0, 1.0, 0.0), tan_alt, length(tan_alt) > 0.10), tan_raw, length(tan_raw) > 0.08);
+    let u_phi_e = normalize(tan_pick);
+    let n_orb = cross(u_rad_e, u_phi_e);
+
+    let tau = u_val * u_val;
+    let arc_cap = max(r_core * 2.2, r_e_safe * 1.85);
+    let max_str = clamp(min(7.2, arc_cap) / r_core, 2.6, 12.0);
+    let stretch = min(1.0 + 10.5 * tau * (1.0 + 1.35 * tau), max_str);
+    let squeeze = sqrt(stretch);
+    let blend_w = smoothstep(0.0, 0.14, u_val);
+
+    let rel_p = p - bp.xyz;
+    let z_orb = dot(rel_p, n_orb);
+    let shell_lim = r_core * 2.25 + 0.52;
+    // Fast 0-atan2 / 0-trig vertical slab early-out whenever `p` is outside the flattened noodle plane!
+    if (abs(z_orb) * squeeze > shell_lim) {
+        *out_lip = mix(1.0, squeeze + 0.08, blend_w);
+        *out_clip = -10000.0;
+        *out_tidal = vec2<f32>(0.0);
+        return d_cart + n_orb * (z_orb * (squeeze - 1.0) * blend_w);
+    }
+
+    let x_orb = dot(rel_p, u_rad_e);
+    let y_orb = dot(rel_p, u_phi_e);
+    let rho_p = length(vec2<f32>(x_orb, y_orb));
+    let r_pt  = sqrt(rho_p * rho_p + z_orb * z_orb);
+    let theta_p = select(0.0, atan2(y_orb, x_orb), rho_p > 0.0005);
+
+    let dr = rho_p - r_e_safe;
+    let r_arc_eff = mix(r_e_safe, max(rho_p, rs * 0.90), 0.35);
+    let s_arc = r_arc_eff * theta_p;
+    let ca: f32 = 0.8544;
+    let sa: f32 = 0.5196;
+    let v_along = -sa * u_rad_e + ca * u_phi_e;
+    let v_perp1 =  ca * u_rad_e + sa * u_phi_e;
+
+    let s_along = -sa * dr + ca * s_arc;
+    let s_perp  =  ca * dr + sa * s_arc;
+    let c_along = dot(d_cart, v_along);
+    let c_p1    = dot(d_cart, v_perp1) * squeeze;
+    let c_p2    = z_orb * squeeze;
+
+    // Gate the 4x sin/cos fusilli torsion strictly to the tight 0.5m skin shell around the noodle!
+    var sp_p1 = s_perp * squeeze;
+    var sp_p2 = c_p2;
+    var qc_p1 = c_p1;
+    var qc_p2 = c_p2;
+    if (min(abs(sp_p1), abs(c_p1)) < shell_lim) {
+        let twist_s = s_along * (0.95 * tau);
+        let cts = cos(twist_s);
+        let sts = sin(twist_s);
+        let raw_sp1 = sp_p1;
+        sp_p1 = raw_sp1 * cts - c_p2 * sts;
+        sp_p2 = raw_sp1 * sts + c_p2 * cts;
+
+        let twist_c = c_along * (0.85 * tau);
+        let ctc = cos(twist_c);
+        let stc = sin(twist_c);
+        qc_p1 = c_p1 * ctc - c_p2 * stc;
+        qc_p2 = c_p1 * stc + c_p2 * ctc;
+    }
+
+    let p_spiral = v_along * (s_along / stretch) + v_perp1 * sp_p1 + n_orb * sp_p2;
+    let p_quad   = v_along * (c_along / stretch) + v_perp1 * qc_p1 + n_orb * qc_p2;
+
+    let polar_ok = smoothstep(r_core * 0.95, r_core * 1.65, r_e) * smoothstep(2.65, 1.95, abs(theta_p));
+    let p_warped = mix(p_quad, p_spiral, polar_ok);
+    let p_out = mix(d_cart, p_warped, blend_w);
+
+    let grad_theta = mix(1.0, clamp(r_arc_eff / max(rho_p, 0.24), 1.0, 4.2), polar_ok);
+    *out_lip = mix(1.0, squeeze * grad_theta * (1.0 + 0.32 * tau) + 0.08, blend_w);
+    *out_clip = (rs * 1.035) - r_pt;
+
+    let s_eff = mix(c_along, s_along, polar_ok);
+    let strain = clamp((stretch - 1.0) / 7.5, 0.0, 1.0) * (0.65 + 0.35 * smoothstep(-1.5, 2.5, s_eff));
+    let z_red  = smoothstep(rs * 2.35, rs * 1.05, r_pt) * blend_w;
+    *out_tidal = vec2<f32>(strain, z_red);
+    return p_out;
+}
+
+// Volume-Preserving Relativistic Tidal Quadrupole + Kerr Spiral + Binary `L1` Roche-Lobe Tug-of-War (`p` -> entity rest-frame `p_local`):
+// Smoothly blends the top two competing Black Hole horizons across the `L1` saddle (`w2 -> 0.5` with zero frame-flip seam!)
+// while stretching caught boulders & monoliths into a taut Roche-lobe taffy bridge between binary singularities!
+fn warp_bh_spaghetti(
+    p: vec3<f32>,
+    e_pos: vec3<f32>,
+    e_rad: f32,
+    out_lip_inv: ptr<function, f32>,
+    out_hor_clip: ptr<function, f32>,
+    out_tidal: ptr<function, vec2<f32>>
+) -> vec3<f32> {
+    *out_lip_inv = 1.0;
+    *out_hor_clip = -10000.0;
+    *out_tidal = vec2<f32>(0.0);
+
+    let d_cart = p - e_pos;
+    if (dot(d_cart, d_cart) > 225.0) {
+        return d_cart;
+    }
+
+    var best_k: i32 = -1;
+    var best_u: f32 = 0.0;
+    var best_rs: f32 = 0.0;
+    var best_re: f32 = 0.0;
+    var sec_k: i32 = -1;
+    var sec_u: f32 = 0.0;
+    var sec_rs: f32 = 0.0;
+    var sec_re: f32 = 0.0;
+    for (var bk: u32 = 0u; bk < 4u; bk = bk + 1u) {
+        let bp = u.bh_pos[bk];
+        let bc = u.bh_col[bk];
+        let rs = abs(bp.w);
+        if (rs > 0.02 && (bc.w >= -0.5 || bc.w < -15.0)) {
+            let r_start = rs * 12.0 + 4.2;
+            let d_eb = e_pos - bp.xyz;
+            let r_e2 = dot(d_eb, d_eb);
+            if (r_e2 < r_start * r_start) {
+                let r_e = sqrt(r_e2);
+                let u_p = clamp((r_start - r_e) / max(r_start - rs * 1.04, 1.0), 0.0, 1.0);
+                if (u_p > best_u) {
+                    sec_u = best_u;
+                    sec_k = best_k;
+                    sec_rs = best_rs;
+                    sec_re = best_re;
+                    best_u = u_p;
+                    best_k = i32(bk);
+                    best_rs = rs;
+                    best_re = r_e;
+                } else if (u_p > sec_u) {
+                    sec_u = u_p;
+                    sec_k = i32(bk);
+                    sec_rs = rs;
+                    sec_re = r_e;
+                }
+            }
+        }
+    }
+    if (best_k < 0 || best_u <= 0.001) {
+        return d_cart;
+    }
+
+    let r_core = clamp(e_rad, 0.32, 3.6);
+    var lip1: f32 = 1.0;
+    var clip1: f32 = -10000.0;
+    var tid1 = vec2<f32>(0.0);
+    let p1 = eval_single_bh_spag(p, e_pos, d_cart, r_core, u32(best_k), best_u, best_rs, best_re, &lip1, &clip1, &tid1);
+
+    if (sec_k < 0 || sec_u <= max(0.08, best_u * 0.38)) {
+        *out_lip_inv = 1.0 / lip1;
+        *out_hor_clip = clip1;
+        *out_tidal = tid1;
+        return p1;
+    }
+
+    var lip2: f32 = 1.0;
+    var clip2: f32 = -10000.0;
+    var tid2 = vec2<f32>(0.0);
+    let p2 = eval_single_bh_spag(p, e_pos, d_cart, r_core, u32(sec_k), sec_u, sec_rs, sec_re, &lip2, &clip2, &tid2);
+
+    // Symmetric C1-continuous `L1` Roche-lobe blend (`w2 -> 0.5` at `sec_u == best_u` with zero swap discontinuity!):
+    let l1_t = clamp((sec_u - best_u * 0.38) / max(best_u * 0.62, 0.04), 0.0, 1.0);
+    let w2 = 0.5 * smoothstep(0.0, 1.0, l1_t);
+    var p_blend = mix(p1, p2, w2);
+
+    let br_vec = u.bh_pos[u32(sec_k)].xyz - u.bh_pos[u32(best_k)].xyz;
+    let br_len = length(br_vec);
+    let l1_bridge = 4.0 * w2 * (1.0 - w2) * smoothstep(0.10, 0.45, best_u) * smoothstep(0.25, 1.25, br_len);
+    var br_sqz: f32 = 1.0;
+    if (l1_bridge > 0.002 && br_len > 0.05) {
+        let u_br = br_vec / br_len;
+        let s_br = dot(p_blend, u_br);
+        let p_perp = p_blend - u_br * s_br;
+        let br_str = 1.0 + 1.85 * l1_bridge;
+        br_sqz = sqrt(br_str);
+        p_blend = u_br * (s_br / br_str) + p_perp * br_sqz;
+    }
+
+    *out_lip_inv = 1.0 / (mix(lip1, lip2, w2) * br_sqz + 0.12 * l1_bridge);
+    *out_hor_clip = max(clip1, clip2);
+    *out_tidal = vec2<f32>(clamp(mix(tid1.x, tid2.x, w2) + 0.38 * l1_bridge, 0.0, 1.0), max(tid1.y, tid2.y));
+    return p_blend;
+}
+
 // 6 Lawmancer Color Sets:
 // 0 = Thermo (Molten Amber sphere | - Cryo Cyan / + Solar Orange torus)
 // 1 = Baro   (Abyssal Teal sphere | - Vacuum Indigo / + Shockwave Mint torus)
@@ -278,6 +496,7 @@ fn map_entities_dist(p: vec3<f32>, active_mask: vec4<u32>) -> f32 {
     var chunk_d = 10000.0;
     var amoeba_d = 10000.0;
     let count = u32(u.entity_count);
+    let has_bh_sink = has_active_bh_sink();
     var has_jiggle = false;
     var jiggle = 0.0;
     var m0: u32 = active_mask.x;
@@ -306,25 +525,33 @@ fn map_entities_dist(p: vec3<f32>, active_mask: vec4<u32>) -> f32 {
             break;
         }
         let e = s_entities[i];
-        let p_local = p - e.pos_type.xyz;
+        var lip_inv: f32 = 1.0;
+        var hor_clip: f32 = -10000.0;
+        var dummy_tidal = vec2<f32>(0.0);
+        let p_local = select(p - e.pos_type.xyz, warp_bh_spaghetti(p, e.pos_type.xyz, e.extents_rad.w, &lip_inv, &hor_clip, &dummy_tidal), has_bh_sink);
         if (e.pos_type.w < -1.5) {
-            let d = eval_monolith_sdf(p_local, e.extents_rad.xyz, e.extents_rad.w, e.color.xyz, e.color.a);
+            var d = eval_monolith_sdf(p_local, e.extents_rad.xyz, e.extents_rad.w, e.color.xyz, e.color.a) * lip_inv;
+            if (hor_clip > -0.5) { d = max(d, hor_clip); }
             if (d < rigid_d) { rigid_d = d; }
         } else if (e.pos_type.w < 0.5) {
-            let d = eval_chunk_sdf(p_local, e.extents_rad.xyz, e.extents_rad.w, e.color.a);
+            var d = eval_chunk_sdf(p_local, e.extents_rad.xyz, e.extents_rad.w, e.color.a) * lip_inv;
+            if (hor_clip > -0.5) { d = max(d, hor_clip); }
             if (d < rigid_d) { rigid_d = d; }
             if (e.color.a >= 1.5) {
                 chunk_d = smin_poly(chunk_d, d, 0.22);
             }
         } else if (e.pos_type.w < 1.5) {
             let q = abs(p_local) - e.extents_rad.xyz;
-            let d = length(max(q, vec3<f32>(0.0))) + min(max(q.x, max(q.y, q.z)), 0.0);
+            var d = (length(max(q, vec3<f32>(0.0))) + min(max(q.x, max(q.y, q.z)), 0.0)) * lip_inv;
+            if (hor_clip > -0.5) { d = max(d, hor_clip); }
             if (d < rigid_d) { rigid_d = d; }
         } else if (e.pos_type.w > 4.5) {
-            let d = eval_mancer_sdf(p_local, e.extents_rad.xyz, e.extents_rad.w, e.pos_type.w, u.time);
+            var d = eval_mancer_sdf(p_local, e.extents_rad.xyz, e.extents_rad.w, e.pos_type.w, u.time) * lip_inv;
+            if (hor_clip > -0.5) { d = max(d, hor_clip); }
             if (d < rigid_d) { rigid_d = d; }
         } else if (e.pos_type.w > 3.5) {
-            let d = eval_hopper_sdf(p_local, e.extents_rad.xyz, e.extents_rad.w, e.color.a, u.time);
+            var d = eval_hopper_sdf(p_local, e.extents_rad.xyz, e.extents_rad.w, e.color.a, u.time) * lip_inv;
+            if (hor_clip > -0.5) { d = max(d, hor_clip); }
             if (d < rigid_d) { rigid_d = d; }
         } else {
             if (!has_jiggle) {
@@ -338,15 +565,16 @@ fn map_entities_dist(p: vec3<f32>, active_mask: vec4<u32>) -> f32 {
                 let d0 = length(p_local) - r;
                 let d1 = length(p_local - pod * 0.52) - r * 0.66;
                 let d2 = length(p_local - pod) - r * 0.54;
-                d = smin_poly(d0, smin_poly(d1, d2, r * 0.58), r * 0.68) + jiggle;
+                d = (smin_poly(d0, smin_poly(d1, d2, r * 0.58), r * 0.68) + jiggle) * lip_inv;
             } else {
                 let split_t = clamp(e.color.a, 0.0, 1.0);
                 let lobe_r = r * mix(0.84, 0.68, split_t);
                 let k_pinch = r * mix(0.85, 0.14, split_t);
                 let dl = length(p_local + pod) - lobe_r;
                 let dr = length(p_local - pod) - lobe_r;
-                d = smin_poly(dl, dr, k_pinch) + jiggle * 1.35;
+                d = (smin_poly(dl, dr, k_pinch) + jiggle * 1.35) * lip_inv;
             }
+            if (hor_clip > -0.5) { d = max(d, hor_clip); }
             amoeba_d = smin_poly(amoeba_d, d, 0.34);
         }
     }
@@ -398,6 +626,7 @@ fn map_entities_full(
     var best_rad = 0.5;
 
     let count = u32(u.entity_count);
+    let has_bh_sink = has_active_bh_sink();
     var has_jiggle = false;
     var jiggle = 0.0;
     var m0: u32 = active_mask.x;
@@ -426,9 +655,13 @@ fn map_entities_full(
             break;
         }
         let e = s_entities[i];
-        let p_local = p - e.pos_type.xyz;
+        var lip_inv: f32 = 1.0;
+        var hor_clip: f32 = -10000.0;
+        var dummy_tidal = vec2<f32>(0.0);
+        let p_local = select(p - e.pos_type.xyz, warp_bh_spaghetti(p, e.pos_type.xyz, e.extents_rad.w, &lip_inv, &hor_clip, &dummy_tidal), has_bh_sink);
         if (e.pos_type.w < -1.5) {
-            let d = eval_monolith_sdf(p_local, e.extents_rad.xyz, e.extents_rad.w, e.color.xyz, e.color.a);
+            var d = eval_monolith_sdf(p_local, e.extents_rad.xyz, e.extents_rad.w, e.color.xyz, e.color.a) * lip_inv;
+            if (hor_clip > -0.5) { d = max(d, hor_clip); }
             if (d < rigid_d) {
                 rigid_d = d;
                 rigid_col = e.color.xyz;
@@ -439,7 +672,8 @@ fn map_entities_full(
                 rigid_rad = e.extents_rad.w;
             }
         } else if (e.pos_type.w < 0.5) {
-            let d = eval_chunk_sdf(p_local, e.extents_rad.xyz, e.extents_rad.w, e.color.a);
+            var d = eval_chunk_sdf(p_local, e.extents_rad.xyz, e.extents_rad.w, e.color.a) * lip_inv;
+            if (hor_clip > -0.5) { d = max(d, hor_clip); }
             if (e.color.a >= 1.5) {
                 chunk_d = smin_poly(chunk_d, d, 0.22);
             }
@@ -454,15 +688,19 @@ fn map_entities_full(
             }
         } else if (e.pos_type.w < 1.5) {
             let q = abs(p_local) - e.extents_rad.xyz;
-            let d = length(max(q, vec3<f32>(0.0))) + min(max(q.x, max(q.y, q.z)), 0.0);
+            var d = (length(max(q, vec3<f32>(0.0))) + min(max(q.x, max(q.y, q.z)), 0.0)) * lip_inv;
+            if (hor_clip > -0.5) { d = max(d, hor_clip); }
             if (d < rigid_d) {
                 rigid_d = d;
                 rigid_col = e.color.rgb;
                 rigid_kind = 1.0;
                 rigid_fill = 0.0;
+                rigid_center = e.pos_type.xyz;
+                rigid_rad = max(e.extents_rad.x, max(e.extents_rad.y, e.extents_rad.z));
             }
         } else if (e.pos_type.w > 4.5) {
-            let d = eval_mancer_sdf(p_local, e.extents_rad.xyz, e.extents_rad.w, e.pos_type.w, u.time);
+            var d = eval_mancer_sdf(p_local, e.extents_rad.xyz, e.extents_rad.w, e.pos_type.w, u.time) * lip_inv;
+            if (hor_clip > -0.5) { d = max(d, hor_clip); }
             if (d < rigid_d) {
                 rigid_d = d;
                 rigid_col = e.color.rgb;
@@ -473,7 +711,8 @@ fn map_entities_full(
                 rigid_rad = e.extents_rad.w;
             }
         } else if (e.pos_type.w > 3.5) {
-            let d = eval_hopper_sdf(p_local, e.extents_rad.xyz, e.extents_rad.w, e.color.a, u.time);
+            var d = eval_hopper_sdf(p_local, e.extents_rad.xyz, e.extents_rad.w, e.color.a, u.time) * lip_inv;
+            if (hor_clip > -0.5) { d = max(d, hor_clip); }
             if (d < rigid_d) {
                 rigid_d = d;
                 rigid_col = e.color.rgb;
@@ -495,15 +734,16 @@ fn map_entities_full(
                 let d0 = length(p_local) - r;
                 let d1 = length(p_local - pod * 0.52) - r * 0.66;
                 let d2 = length(p_local - pod) - r * 0.54;
-                d = smin_poly(d0, smin_poly(d1, d2, r * 0.58), r * 0.68) + jiggle;
+                d = (smin_poly(d0, smin_poly(d1, d2, r * 0.58), r * 0.68) + jiggle) * lip_inv;
             } else {
                 let split_t = clamp(e.color.a, 0.0, 1.0);
                 let lobe_r = r * mix(0.84, 0.68, split_t);
                 let k_pinch = r * mix(0.85, 0.14, split_t);
                 let dl = length(p_local + pod) - lobe_r;
                 let dr = length(p_local - pod) - lobe_r;
-                d = smin_poly(dl, dr, k_pinch) + jiggle * 1.35;
+                d = (smin_poly(dl, dr, k_pinch) + jiggle * 1.35) * lip_inv;
             }
+            if (hor_clip > -0.5) { d = max(d, hor_clip); }
             if (amoeba_d > 9000.0) {
                 amoeba_d = d;
                 amoeba_col = e.color.rgb;
