@@ -1,6 +1,8 @@
 (load "scaffold.carp")
 (load "camera.carp")
 (load "../../carp-wgpu-kit/line_pass.carp")
+(load "../../carp-wgpu-raster/wgpu_raster.carp")
+(load "shaders/raster_voxel_hook.carp")
 (load "particles.carp")
 (load "../../carp-spectral/spectral_detail.carp")
 (load "../../carp-diagnostics/diagnostics.carp")
@@ -121,85 +123,6 @@
       return wrap;
   }")
 
-(deftemplate run-unified-scene-pass
-  (Fn [(Ptr WGPUFrameState)
-       (Ptr WGPURenderPipelineWrapper) WGPUBindGroup
-       WGPURenderPipeline WGPUBindGroup
-       WGPURenderPipeline WGPUBindGroup Uint32
-       WGPURenderPipeline WGPUBindGroup Uint32
-       WGPUBuffer
-       (Ptr WGPUDepthTexture)] ())
-  "void $NAME(WGPUFrameState* frame, WGPURenderPipelineWrapper* voxel_pipe, WGPUBindGroup voxel_bg, WGPURenderPipeline flora_pipe, WGPUBindGroup flora_bg, WGPURenderPipeline bolt_pipe, WGPUBindGroup bolt_bg, uint32_t bolt_count, WGPURenderPipeline part_pipe, WGPUBindGroup part_bg, uint32_t part_awake, WGPUBuffer indirect_buf, WGPUDepthTexture* depth)"
-  "$DECL {
-      if (!frame || !voxel_pipe || !depth) return;
-      WGPUTextureView target_view = frame->swapchain_view;
-
-      WGPURenderPassColorAttachment color_att = {
-          .view = target_view,
-          .loadOp = WGPULoadOp_Clear,
-          .storeOp = WGPUStoreOp_Store,
-          .clearValue = { .r = 0.0, .g = 0.0, .b = 0.0, .a = 1.0 },
-          .depthSlice = WGPU_DEPTH_SLICE_UNDEFINED,
-      };
-
-      WGPURenderPassDepthStencilAttachment depth_att = {
-          .view = depth->view,
-          .depthLoadOp = WGPULoadOp_Clear,
-          .depthStoreOp = WGPUStoreOp_Discard,
-          .depthClearValue = 1.0f,
-          .stencilLoadOp = WGPULoadOp_Undefined,
-          .stencilStoreOp = WGPUStoreOp_Undefined,
-          .depthReadOnly = false,
-          .stencilReadOnly = false,
-      };
-
-      WGPURenderPassDescriptor pass_desc = {
-          .colorAttachmentCount = 1,
-          .colorAttachments = &color_att,
-          .depthStencilAttachment = &depth_att,
-      };
-
-      WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(frame->encoder, &pass_desc);
-      if (!pass) return;
-
-      /* 1. Primary Voxel + Fluid + Entity Raymarch (writes color + hardware frag_depth) */
-      wgpuRenderPassEncoderSetPipeline(pass, voxel_pipe->pipeline);
-      if (voxel_bg) {
-          wgpuRenderPassEncoderSetBindGroup(pass, 0, voxel_bg, 0, NULL);
-      }
-      wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
-
-      /* 2. Opaque 3-Blade Botanical Flora Ribbons (GPU-compacted DrawIndirect @ byte 0) */
-      if (flora_pipe && indirect_buf) {
-          wgpuRenderPassEncoderSetPipeline(pass, flora_pipe);
-          if (flora_bg) {
-              wgpuRenderPassEncoderSetBindGroup(pass, 0, flora_bg, 0, NULL);
-          }
-          wgpuRenderPassEncoderDrawIndirect(pass, indirect_buf, 0);
-      }
-
-      /* 3. Depth-Tested Analytical 3D Bolt / Lance / Gyre Impostors */
-      if (bolt_pipe && bolt_count > 0) {
-          wgpuRenderPassEncoderSetPipeline(pass, bolt_pipe);
-          if (bolt_bg) {
-              wgpuRenderPassEncoderSetBindGroup(pass, 0, bolt_bg, 0, NULL);
-          }
-          wgpuRenderPassEncoderDraw(pass, bolt_count * 6, 1, 0, 0);
-      }
-
-      /* 4. Depth-Tested Premultiplied-Alpha Particles (GPU-compacted DrawIndirect @ byte 16) */
-      if (part_pipe && part_awake > 0 && indirect_buf) {
-          wgpuRenderPassEncoderSetPipeline(pass, part_pipe);
-          if (part_bg) {
-              wgpuRenderPassEncoderSetBindGroup(pass, 0, part_bg, 0, NULL);
-          }
-          wgpuRenderPassEncoderDrawIndirect(pass, indirect_buf, 16);
-      }
-
-      wgpuRenderPassEncoderEnd(pass);
-      wgpuRenderPassEncoderRelease(pass);
-  }")
-
 
 (deftype M-RenderPipeline [p (Ptr WGPURenderPipelineWrapper)])
 (defmodule M-RenderPipeline
@@ -307,7 +230,6 @@
   detail-sampler WGPUSampler
   curl-texture M-RenderTexture
   far-voxel-texture M-RenderTexture
-  rigid-brick-texture M-RenderTexture
   media-texture M-RenderTexture
   media-half-buffer M-VertexBuffer
   edt-scratch-a M-VertexBuffer
@@ -337,6 +259,7 @@
   macro-gi-bg-ab WGPUBindGroup
   macro-gi-bg-ba WGPUBindGroup
   light-macro-pack-pipeline WGPUComputePipeline
+  raster RasterKit
 ])
 
 
@@ -393,9 +316,6 @@
 
          far-voxel-tex-ptr (WGPURender.create-3d-texture ctx 160 160 160 "rgba16float")
          far-voxel-tex (Result.Success (M-RenderTexture.init far-voxel-tex-ptr))
-
-         rigid-brick-tex-ptr (WGPURender.create-3d-texture ctx 32 32 512 "rgba16float")
-         rigid-brick-tex (Result.Success (M-RenderTexture.init rigid-brick-tex-ptr))
 
          media-tex-ptr (WGPURender.create-3d-texture ctx 64 64 64 "rgba16float")
          media-tex (Result.Success (M-RenderTexture.init media-tex-ptr))
@@ -466,7 +386,7 @@
          entities-buf (Result.Success (M-VertexBuffer.init entities-ptr))
          entities-raw (Result.Success (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p &entities-buf)))
 
-         bg (Engine.create-voxel-bind-group eng @(M-RenderPipeline.p &pipe) @(M-RenderTexture.p &voxel-tex) @(M-RenderTexture.p &liquid-tex) @(M-RenderTexture.p &gas-tex) @(M-RenderTexture.p &light-tex) @(M-RenderTexture.p &vel-tex) @&voxel-sampler @(M-UniformBuffer.p &ub) @(M-VertexBuffer.p &mat-buf) @(M-VertexBuffer.p &entities-buf) @(M-RenderTexture.p &detail-tex) @&detail-sampler @(M-RenderTexture.p &curl-tex) @(M-RenderTexture.p &far-voxel-tex) @(M-RenderTexture.p &rigid-brick-tex) @(M-RenderTexture.p &media-tex))
+         bg (Engine.create-voxel-bind-group eng @(M-RenderPipeline.p &pipe) @(M-RenderTexture.p &voxel-tex) @(M-RenderTexture.p &liquid-tex) @(M-RenderTexture.p &gas-tex) @(M-RenderTexture.p &light-tex) @(M-RenderTexture.p &vel-tex) @&voxel-sampler @(M-UniformBuffer.p &ub) @(M-VertexBuffer.p &mat-buf) @(M-VertexBuffer.p &entities-buf) @(M-RenderTexture.p &detail-tex) @&detail-sampler @(M-RenderTexture.p &curl-tex) @(M-RenderTexture.p &far-voxel-tex) @(M-RenderTexture.p &media-tex))
          
          copy-ub-ptr (WGPURender.create-uniform-buffer ctx 16)
          copy-ub (Result.Success (M-UniformBuffer.init copy-ub-ptr))
@@ -830,6 +750,10 @@
                                    (Result.Error @"Failed to create light-macro-pack bind group")
                                    (Result.Success lpbg))))))
          
+         mesh-bank (Result.Success (VoxelMeshes.build-bank))
+         raster-tex (Result.Success [@(M-RenderTexture.p &light-tex)])
+         raster-kit (Result.Success (RasterKit.create-with-hook ctx &format &mesh-bank 16384 4096 VoxelRasterHook.wgsl &raster-tex))
+
          ren (Result.Success (Renderer.init pipe bg ub voxel-tex liquid-tex gas-tex light-tex vel-tex voxel-sampler lp [] depth-tex w h
                                             read-buf write-buf half-buf pack-chunk-pipe pack-chunk-bg
                                             staging-buf copy-pipe copy-bg copy-ub
@@ -837,12 +761,13 @@
                                             field-read-buf field-write-buf field-sim-pipe field-sim-bg
                                             hit-buf entities-buf map-buf raycast-pipe raycast-bg chunk-map-buf sync-chunk-pipe sync-chunk-bg sync-chunk-ub mat-buf
                                             vel-gpu-buf vel-half-buf vel-sim-pipe vel-sim-bg
-                                            detail-tex detail-sampler curl-tex far-voxel-tex rigid-brick-tex
+                                            detail-tex detail-sampler curl-tex far-voxel-tex
                                             media-tex media-half-buf edt-scratch-a edt-scratch-b
                                             edt-ss-pipe edt-ss-bg edt-sx-pipe edt-sx-bg edt-sy-pipe edt-sy-bg edt-sz-pipe edt-sz-bg
                                             edt-ms-pipe edt-ms-bg edt-mx-pipe edt-mx-bg edt-my-pipe edt-my-bg edt-mz-pipe edt-mz-bg
                                             2 false 0
-                                            macro-gi-a macro-gi-b macro-gi-pipe macro-gi-bg-ab macro-gi-bg-ba light-macro-pack-pipe))]
+                                            macro-gi-a macro-gi-b macro-gi-pipe macro-gi-bg-ab macro-gi-bg-ba light-macro-pack-pipe
+                                            raster-kit))]
         (Result.Success ren))))
 
 (defn update-chunk-texture [eng ren qx qy qz chunk-data]
@@ -932,12 +857,6 @@
                                        160 160 160)
         (GPUBatcher.end-batch ctx batch-encoder))))
 
-  (defn upload-rigid-brick [eng ren slot-idx brick-data]
-    (let [ctx @(M-WGPUContext.p (Engine.ctx eng))
-          brick-tex @(M-RenderTexture.p (Renderer.rigid-brick-texture ren))
-          clamped-s (Int.clamp 0 15 slot-idx)]
-      (WGPURender.update-3d-texture-subregion-floats ctx brick-tex 0 0 (* clamped-s 32) 32 32 32 brick-data)))
-
   (defn update-far-chunk-texture [eng ren fqx fqy fqz chunk-data]
     (let [ctx @(M-WGPUContext.p (Engine.ctx eng))
           ftx (Int.positive-mod fqx 5)
@@ -973,8 +892,21 @@
                   (Renderer.set-width! ren curr-w)
                   (Renderer.set-height! ren curr-h))))))))
 
-(defn run-simulation-passes! [eng ren ps dt cam-pos]
+(defn run-simulation-passes! [eng ren ps dt cam]
     (let [ctx @(M-WGPUContext.p (Engine.ctx eng))
+          cam-pos (Camera.pos cam)
+          vp (Camera.view-projection cam)
+          vp-data (CameraMat4.data &vp)
+          cx (Double.to-float @(Vector3.x cam-pos))
+          cy (Double.to-float @(Vector3.y cam-pos))
+          cz (Double.to-float @(Vector3.z cam-pos))
+          env-t @(ParticleSystem.env-time ps)
+          sang (* env-t 0.15f)
+          rsx (Mesh.fcos sang)
+          rsy (Mesh.fsin sang)
+          rsz 0.30f
+          slen (Float.sqrt (+ (+ (* rsx rsx) (* rsy rsy)) (* rsz rsz)))
+          rk (Renderer.raster ren)
           next-tick (+ @(Renderer.sim-tick ren) 1)
           even-step? (= (Int.bit-and next-tick 1) 0)
           dirty-cnt @(Renderer.solid-edt-dirty ren)
@@ -983,6 +915,8 @@
       (do
         (Renderer.set-sim-tick! ren next-tick)
         (gpu-readback-tick ctx)
+        (RasterKit.reset-for-frame! ctx rk false)
+        (RasterKit.set-lighting! rk (/ rsx slen) (/ rsy slen) (/ rsz slen) env-t @(ParticleSystem.lantern-on ps) 6.0f 87.5f)
         ;; Flush streamed/evicted chunk f16 mirrors into 3D textures on the main sim encoder (0 extra submits!)
         (when was-streamed-dirty?
           (do
@@ -1124,8 +1058,9 @@
           (do
             (GPUBatcher.batch-dispatch batch-encoder @(Renderer.raycast-pipeline ren) @(Renderer.raycast-bind-group ren) 1)
             (GPUBatcher.batch-copy-buffer batch-encoder (WGPUVertexBufferWrapper.get-buffer @(M-VertexBuffer.p (Renderer.hit-buffer ren))) @(Renderer.map-buffer ren) 9984l)))
-        ;; Record Flora + Particle compute onto the SAME command encoder (1 unified compute submit/frame!)
+        ;; Record Flora + Particle + RasterKit Cull onto the SAME command encoder (1 unified compute submit/frame!)
         (ParticleSystem.record-compute! ctx ps batch-encoder dt cam-pos)
+        (RasterKit.record-cull! ctx rk batch-encoder vp-data cx cy cz)
         (GPUBatcher.end-batch ctx batch-encoder)
         (if (gpu-readback-is-mapping)
           ()
@@ -1196,7 +1131,7 @@
   (defn draw [eng ren cam diag ps dt]
     (do
       (Diagnostics.with-zone diag "Resize Check" (Renderer.handle-resize! eng ren))
-      (Diagnostics.with-zone diag "Compute Sim Passes" (Renderer.run-simulation-passes! eng ren ps dt (Camera.pos cam)))
+      (Diagnostics.with-zone diag "Compute Sim Passes" (Renderer.run-simulation-passes! eng ren ps dt cam))
       (match (Engine.begin-frame eng)
         (Maybe.Nothing) ()
         (Maybe.Just frame)
@@ -1206,26 +1141,52 @@
                 line-count (LinePass.update! ctx (Renderer.line-pass ren) vp-data (Renderer.lines ren))
                 depth @(M-DepthTexture.p (Renderer.depth-texture ren))
                 bc @(ParticleSystem.bolt-count ps)
-                p-awake (if (> @(ParticleSystem.active-frames ps) 0) 1 0)]
+                p-awake (if (> @(ParticleSystem.active-frames ps) 0) 1 0)
+                rk (Renderer.raster ren)]
             (do
               (ParticleSystem.prepare-render-uniforms! ctx ps cam)
-              ;; 1. Single Unified Render Pass: Voxel Raymarch + DrawIndirect Flora + Bolts + DrawIndirect Particles!
+              ;; 1. Composable Unified Render Pass:
+              ;;    Raymarch -> Opaque Flora -> Opaque 3D Meshes (`carp-wgpu-raster`) -> Bolts -> Alpha Particles!
               (Diagnostics.with-zone diag "WGPU Unified Scene Pass"
-                (run-unified-scene-pass
-                  frame
-                  @(M-RenderPipeline.p (Renderer.pipeline ren)) @(Renderer.bind-group ren)
-                  @(ParticleSystem.flora-render-pipeline ps) @(ParticleSystem.flora-render-bg ps)
-                  @(ParticleSystem.bolt-pipeline ps) @(ParticleSystem.bolt-bg ps) (Uint32.from-long (Long.from-int bc))
-                  @(ParticleSystem.render-pipeline ps) @(ParticleSystem.render-bg ps) (Uint32.from-long (Long.from-int p-awake))
-                  @(ParticleSystem.indirect-buf ps)
-                  depth))
+                (let [pass (RenderPass.begin frame depth true true (> line-count 0) 0.0f 0.0f 0.0f)]
+                  (when (not (RenderPass.null?- pass))
+                    (do
+                      ;; 1a. Primary Voxel + Fluid + Entity Raymarch (writes color + hardware frag_depth)
+                      (RenderPass.set-pipeline-wrapper! pass @(M-RenderPipeline.p (Renderer.pipeline ren)))
+                      (RenderPass.set-bind-group! pass (Uint32.from-long 0l) @(Renderer.bind-group ren))
+                      (RenderPass.draw! pass (Uint32.from-long 3l) (Uint32.from-long 1l) (Uint32.from-long 0l) (Uint32.from-long 0l))
+
+                      ;; 1b. Opaque 3-Blade Botanical Flora Ribbons (GPU-compacted DrawIndirect @ byte 0)
+                      (RenderPass.set-pipeline! pass @(ParticleSystem.flora-render-pipeline ps))
+                      (RenderPass.set-bind-group! pass (Uint32.from-long 0l) @(ParticleSystem.flora-render-bg ps))
+                      (RenderPass.draw-indirect! pass @(ParticleSystem.indirect-buf ps) (Uint64.from-long 0l))
+
+                      ;; 1c. Opaque 3D Indexed-Indirect Meshes (`carp-wgpu-raster`)
+                      (RasterKit.encode! pass rk)
+
+                      ;; 1d. Depth-Tested Analytical 3D Bolt / Lance / Gyre Impostors
+                      (when (> bc 0)
+                        (do
+                          (RenderPass.set-pipeline! pass @(ParticleSystem.bolt-pipeline ps))
+                          (RenderPass.set-bind-group! pass (Uint32.from-long 0l) @(ParticleSystem.bolt-bg ps))
+                          (RenderPass.draw! pass (Uint32.from-long (Long.from-int (* bc 6))) (Uint32.from-long 1l) (Uint32.from-long 0l) (Uint32.from-long 0l))))
+
+                      ;; 1e. Depth-Tested Premultiplied-Alpha Particles (GPU-compacted DrawIndirect @ byte 16)
+                      (when (> p-awake 0)
+                        (do
+                          (RenderPass.set-pipeline! pass @(ParticleSystem.render-pipeline ps))
+                          (RenderPass.set-bind-group! pass (Uint32.from-long 0l) @(ParticleSystem.render-bg ps))
+                          (RenderPass.draw-indirect! pass @(ParticleSystem.indirect-buf ps) (Uint64.from-long 16l))))
+
+                      (RenderPass.end! pass)))))
 
               ;; 2. Debug Wireframe Line Overlay (only opens a pass when `line-count > 0`)
               (when (> line-count 0)
                 (Diagnostics.with-zone diag "WGPU Line Pass"
                   (LinePass.render frame ctx (Renderer.line-pass ren) line-count depth (Maybe.Nothing))))
 
-              ;; 3. Clear lines & Present
+              ;; 3. Clear immediate-mode CPU queues & Present
+              (RasterKit.clear-cpu-instances! rk)
               (Renderer.clear-lines! ren)
               (Diagnostics.with-zone diag "Present Frame"
                 (Engine.end-frame eng frame)))))))
