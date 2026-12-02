@@ -1,51 +1,17 @@
 ;; =============================================================================
-;; shaders/sim/common.carp — Material Tag Bitflags, 32x32 Reaction Lookup & Helpers
+;; shaders/sim/common.carp — 32x32 Reaction Lookup, Torus Sim Window & Law Helpers
 ;; =============================================================================
 
 (def wgsl-sim-tags-and-reactions
   (String.append wgsl-mat-id-constants "
-const TAG_FLAMMABLE: u32 = 1u;
-const TAG_IGNITER: u32 = 2u;
-const TAG_EXPLOSIVE: u32 = 4u;
-const TAG_MELTABLE: u32 = 8u;
-const TAG_FREEZABLE: u32 = 16u;
-const TAG_EVAPORABLE: u32 = 32u;
-const TAG_CORRODIBLE: u32 = 64u;
-const TAG_ACIDIC: u32 = 128u;
-const TAG_SOLUBLE: u32 = 256u;
-const TAG_CONDUCTIVE: u32 = 512u;
-const TAG_SHOCKING: u32 = 1024u;
-const TAG_GRANULAR: u32 = 2048u;
-const TAG_LIGHT_FLUID: u32 = 4096u;
-const TAG_HEAVY_GAS: u32 = 8192u;
-const TAG_BRITTLE: u32 = 16384u;
-const TAG_TOXIC: u32 = 32768u;
-const TAG_HEALING: u32 = 65536u;
-const TAG_RADIOACTIVE: u32 = 131072u;
-const TAG_SLIPPERY: u32 = 262144u;
-const TAG_STICKY: u32 = 524288u;
-const TAG_BREATHABLE: u32 = 1048576u;
-const TAG_LUMINESCENT: u32 = 2097152u;
-const TAG_TRANSPARENT: u32 = 4194304u;
-const TAG_EXTINGUISHER: u32 = 8388608u;
-const TAG_INDESTRUCTIBLE: u32 = 16777216u;
-const TAG_ANTI_GRAVITY: u32 = 33554432u;
-const TAG_BOUNCY: u32 = 67108864u;
-const TAG_ABSORBENT: u32 = 134217728u;
-const TAG_DISSIPATES: u32 = 268435456u;
-const TAG_ORGANIC: u32 = 536870912u;
-const TAG_MAGNETIC: u32 = 1073741824u;
-const TAG_STAINABLE: u32 = 2147483648u;
-
-fn clamp_mat_u(id: f32) -> u32 {
-    if (abs(id) < 0.5) { return 0u; }
-    return clamp(u32(round(abs(id))), 0u, 31u);
-}
-
 fn get_mat_tags(id: f32, _unused_cat: u32) -> u32 {
     let mat_id = clamp_mat_u(id);
     if (mat_id == 0u) { return 0u; }
     return registry_data[mat_id * 16u + 7u];
+}
+
+fn get_tags(id: f32) -> u32 {
+    return get_mat_tags(id, 0u);
 }
 
 fn get_mat_density(id: f32) -> f32 {
@@ -110,22 +76,18 @@ fn get_reaction(id_A: f32, _cat_A: u32, id_B: f32, _cat_B: u32) -> vec2<f32> {
 }
 "))
 
-(def wgsl-sim-window-helpers "
-fn is_slot_unstreamed_u(ip: vec3<i32>, sp: vec4<f32>, wm: vec4<f32>) -> bool {
-    if (sp.y < 0.5) { return false; }
-    let slot = u32((ip.x / 32) + (ip.y / 32) * 5 + (ip.z / 32) * 25);
-    let w_idx = slot / 21u;
-    let b_idx = slot % 21u;
-    var wf: f32 = 0.0;
-    switch (w_idx) {
-        case 0u: { wf = sp.z; }
-        case 1u: { wf = sp.w; }
-        case 2u: { wf = wm.x; }
-        case 3u: { wf = wm.y; }
-        case 4u: { wf = wm.z; }
-        default: { wf = wm.w; }
-    }
-    return ((u32(round(wf)) >> b_idx) & 1u) != 0u;
+(def wgsl-sim-window-helpers
+  (String.append wgsl-torus-math "
+fn get_win_min() -> vec3<i32> {
+    return torus_win_min_u(u.cam_dir, u.cam_right, u.cam_up);
+}
+
+fn step_in_window(base_ip: vec3<i32>, delta: vec3<i32>, win_min: vec3<i32>) -> bool {
+    return torus_step_in_window_u(base_ip, delta, win_min, u.solid_params, u.win_mask);
+}
+
+fn get_world_pos(ip: vec3<i32>, _cam_pos: vec3<f32>) -> vec3<f32> {
+    return torus_world_pos_u(ip, u.cam_dir, u.cam_right, u.cam_up);
 }
 
 fn is_bh_within_u(wp: vec3<f32>, bh_pos: array<vec4<f32>, 4>, r_mul: f32, r_add: f32) -> bool {
@@ -142,6 +104,55 @@ fn is_bh_within_u(wp: vec3<f32>, bh_pos: array<vec4<f32>, 4>, r_mul: f32, r_add:
     return false;
 }
 
+fn has_mancer_law_tg_u() -> bool {
+    for (var mk: u32 = 0u; mk < 4u; mk = mk + 1u) {
+        if (u.mancer_pos[mk].w > 0.05 && u.mancer_mat[mk].x >= 768.5) {
+            let m_id = i32(round(u.mancer_mat[mk].x));
+            if (m_id == 771 || m_id == 772) { return true; }
+            if (m_id >= 780 && m_id <= 815) {
+                let pair = m_id - 780;
+                let l0 = pair / 6;
+                let l1 = pair % 6;
+                if (l0 == 2 || l0 == 3 || l1 == 2 || l1 == 3) { return true; }
+            }
+        }
+    }
+    return false;
+}
+
+fn eval_mancer_law_tg_u(world_p: vec3<f32>, tau_in: f32, g_in: f32) -> vec2<f32> {
+    var tau: f32 = tau_in;
+    var g_val: f32 = g_in;
+    for (var mk: u32 = 0u; mk < 4u; mk = mk + 1u) {
+        let mp = u.mancer_pos[mk];
+        let mm = u.mancer_mat[mk];
+        if (mp.w > 0.05 && mm.x >= 768.5) {
+            let m_id = i32(round(mm.x));
+            var l0: i32 = -1;
+            var l1: i32 = -1;
+            if (m_id >= 769 && m_id <= 774) { l0 = m_id - 769; }
+            else if (m_id >= 780 && m_id <= 815) {
+                let pair = m_id - 780;
+                l0 = pair / 6;
+                l1 = pair % 6;
+            }
+            let dome_r = max(5.4, abs(mm.z) + 1.5);
+            let dm = distance(world_p, mp.xyz);
+            if (dm < dome_r) {
+                let s_d = clamp(1.2 - dm / dome_r, 0.55, 1.0);
+                let pol = select(mm.w, sign(mm.z), abs(mm.z) > 0.15);
+                if (l0 == 2 || l1 == 2) {
+                    g_val = select(min(g_val, mix(0.50, 0.04, s_d)), max(g_val, mix(0.50, 0.96, s_d)), pol >= 0.0);
+                }
+                if (l0 == 3 || l1 == 3) {
+                    tau = select(min(tau, mix(0.50, 0.03, s_d)), max(tau, mix(0.50, 0.96, s_d)), pol >= 0.0);
+                }
+            }
+        }
+    }
+    return vec2<f32>(tau, g_val);
+}
+
 fn brick4_ip(wg_x: u32, lane: u32) -> vec3<i32> {
     let bx = wg_x % 40u;
     let by = (wg_x / 40u) % 40u;
@@ -152,8 +163,8 @@ fn brick4_ip(wg_x: u32, lane: u32) -> vec3<i32> {
         i32(bz * 4u + (lane >> 4u))
     );
 }
-")
+"))
 
 (def wgsl-tag-constants
   (let [s0 (String.append &wgsl-sim-tags-and-reactions wgsl-uniforms-struct)]
-    (String.append &s0 wgsl-sim-window-helpers)))
+    (String.append &s0 &wgsl-sim-window-helpers)))

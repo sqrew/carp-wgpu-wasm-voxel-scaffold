@@ -7,7 +7,10 @@
 ;;   - Detached falling & burning 3D ribbons (+ particle sparks when awake) on sever!
 ;; ---------------------------------------------------------------------------
 (def flora-compute-wgsl
-  "const FLORA_MAX: u32 = 65536u;
+  (let [h0 (String.append wgsl-torus-math wgsl-particle-struct)
+        h1 (String.append &h0 wgsl-entity-struct)]
+    (String.append &h1 "
+const FLORA_MAX: u32 = 65536u;
 const MAX_PARTICLES: u32 = 262144u;
 
 struct FloraStrand {
@@ -17,19 +20,6 @@ struct FloraStrand {
     vel_xz: u32,
     cell_hash: u32,
     mat_packed: u32,
-}
-
-struct Particle {
-    pos: vec3<f32>,
-    life: f32,
-    vel: vec3<f32>,
-    max_life_type: f32,
-}
-
-struct Entity {
-    pos_type: vec4<f32>,
-    extents_rad: vec4<f32>,
-    color: vec4<f32>,
 }
 
 @group(0) @binding(0) var<storage, read_write> flora: array<FloraStrand>;
@@ -92,15 +82,6 @@ fn hash01(h: u32) -> f32 {
     return f32(h & 0xFFFFu) / 65535.0;
 }
 
-fn wrap_i160(v: vec3<i32>) -> vec3<i32> {
-    return ((v % vec3<i32>(160)) + vec3<i32>(160)) % vec3<i32>(160);
-}
-
-fn wrap_f160(p: vec3<f32>) -> vec3<i32> {
-    let w = p - floor(p / 160.0) * 160.0;
-    return vec3<i32>(clamp(w, vec3<f32>(0.0), vec3<f32>(159.0)));
-}
-
 fn extract_stain(vox_b: f32) -> u32 {
     if (vox_b >= 17.5 && vox_b <= 25.5) {
         return clamp(u32(round(vox_b)) - 17u, 1u, 8u);
@@ -115,14 +96,14 @@ fn sample_wind_trilinear(pos: vec3<f32>, cam_pos: vec3<f32>) -> vec4<f32> {
     let b = pos - vec3<f32>(0.5);
     let b0 = floor(b);
     let f = b - b0;
-    let c000 = textureLoad(vel_texture, wrap_f160(b0 + vec3<f32>(0.0, 0.0, 0.0)), 0);
-    let c100 = textureLoad(vel_texture, wrap_f160(b0 + vec3<f32>(1.0, 0.0, 0.0)), 0);
-    let c010 = textureLoad(vel_texture, wrap_f160(b0 + vec3<f32>(0.0, 1.0, 0.0)), 0);
-    let c110 = textureLoad(vel_texture, wrap_f160(b0 + vec3<f32>(1.0, 1.0, 0.0)), 0);
-    let c001 = textureLoad(vel_texture, wrap_f160(b0 + vec3<f32>(0.0, 0.0, 1.0)), 0);
-    let c101 = textureLoad(vel_texture, wrap_f160(b0 + vec3<f32>(1.0, 0.0, 1.0)), 0);
-    let c011 = textureLoad(vel_texture, wrap_f160(b0 + vec3<f32>(0.0, 1.0, 1.0)), 0);
-    let c111 = textureLoad(vel_texture, wrap_f160(b0 + vec3<f32>(1.0, 1.0, 1.0)), 0);
+    let c000 = textureLoad(vel_texture, wrap_torus_160(b0 + vec3<f32>(0.0, 0.0, 0.0)), 0);
+    let c100 = textureLoad(vel_texture, wrap_torus_160(b0 + vec3<f32>(1.0, 0.0, 0.0)), 0);
+    let c010 = textureLoad(vel_texture, wrap_torus_160(b0 + vec3<f32>(0.0, 1.0, 0.0)), 0);
+    let c110 = textureLoad(vel_texture, wrap_torus_160(b0 + vec3<f32>(1.0, 1.0, 0.0)), 0);
+    let c001 = textureLoad(vel_texture, wrap_torus_160(b0 + vec3<f32>(0.0, 0.0, 1.0)), 0);
+    let c101 = textureLoad(vel_texture, wrap_torus_160(b0 + vec3<f32>(1.0, 0.0, 1.0)), 0);
+    let c011 = textureLoad(vel_texture, wrap_torus_160(b0 + vec3<f32>(0.0, 1.0, 1.0)), 0);
+    let c111 = textureLoad(vel_texture, wrap_torus_160(b0 + vec3<f32>(1.0, 1.0, 1.0)), 0);
     let cx00 = mix(c000, c100, f.x);
     let cx10 = mix(c010, c110, f.x);
     let cx01 = mix(c001, c101, f.x);
@@ -135,17 +116,17 @@ fn sample_wind_trilinear(pos: vec3<f32>, cam_pos: vec3<f32>) -> vec4<f32> {
 // Attempt to spawn an upward (+Y) floor strand at integer voxel `v`
 fn try_floor_anchor(v: vec3<i32>, h_base: u32, out_len: ptr<function, f32>, out_kind: ptr<function, u32>, out_mat: ptr<function, u32>, out_w_mm: ptr<function, u32>, out_sub: ptr<function, u32>, out_stain: ptr<function, u32>, out_y: ptr<function, f32>) -> bool {
     if (v.y <= -191) { return false; }
-    let vox = textureLoad(solid_texture, wrap_i160(v), 0);
+    let vox = textureLoad(solid_texture, wrap_ip_160(v), 0);
     if (vox.g > 0.0 || abs(vox.r) < 0.5) { return false; }
     let mat_u = u32(round(abs(vox.r)));
     let is_floor_mat = (mat_u == 2u) || (mat_u == 13u) || (mat_u == 14u) || (mat_u == 15u);
     if (!is_floor_mat) { return false; }
 
     let v_up = v + vec3<i32>(0, 1, 0);
-    let vox_up = textureLoad(solid_texture, wrap_i160(v_up), 0);
+    let vox_up = textureLoad(solid_texture, wrap_ip_160(v_up), 0);
     if (vox_up.g <= 0.08) { return false; }
 
-    let liq_up = textureLoad(liquid_texture, wrap_i160(v_up), 0);
+    let liq_up = textureLoad(liquid_texture, wrap_ip_160(v_up), 0);
     let liq_id = u32(round(max(0.0, liq_up.r)));
     // Lava (20), Acid (21), Cryo (24), or Mercury (25) suppresses floor sprouts
     if (liq_up.g > 0.25 && (liq_id == 20u || liq_id == 21u || liq_id == 24u || liq_id == 25u)) { return false; }
@@ -172,7 +153,7 @@ fn try_floor_anchor(v: vec3<i32>, h_base: u32, out_len: ptr<function, f32>, out_
             // Submerged Foliage -> swaying underwater Kelp frond (probe upward clearance!)
             var max_kelp: f32 = 2.30;
             for (var ky: i32 = 2; ky <= 3; ky = ky + 1) {
-                let kv = textureLoad(solid_texture, wrap_i160(v + vec3<i32>(0, ky, 0)), 0);
+                let kv = textureLoad(solid_texture, wrap_ip_160(v + vec3<i32>(0, ky, 0)), 0);
                 if (kv.g <= 0.05) {
                     max_kelp = min(max_kelp, f32(ky) - 0.35);
                 }
@@ -205,7 +186,7 @@ fn try_floor_anchor(v: vec3<i32>, h_base: u32, out_len: ptr<function, f32>, out_
 // Attempt to spawn a hanging (-Y) ceiling/canopy strand at integer voxel `v`
 fn try_ceil_anchor(v: vec3<i32>, h_base: u32, out_len: ptr<function, f32>, out_kind: ptr<function, u32>, out_mat: ptr<function, u32>, out_w_mm: ptr<function, u32>, out_sub: ptr<function, u32>, out_stain: ptr<function, u32>, out_y: ptr<function, f32>) -> bool {
     if (v.y <= -189) { return false; }
-    let vox = textureLoad(solid_texture, wrap_i160(v), 0);
+    let vox = textureLoad(solid_texture, wrap_ip_160(v), 0);
     if (vox.g > 0.0 || abs(vox.r) < 0.5) { return false; }
     let mat_u = u32(round(abs(vox.r)));
     let is_vine_mat = (mat_u == 15u);
@@ -213,7 +194,7 @@ fn try_ceil_anchor(v: vec3<i32>, h_base: u32, out_len: ptr<function, f32>, out_k
     if (!is_vine_mat && !is_glow_mat) { return false; }
 
     let v_dn = v + vec3<i32>(0, -1, 0);
-    let vox_dn = textureLoad(solid_texture, wrap_i160(v_dn), 0);
+    let vox_dn = textureLoad(solid_texture, wrap_ip_160(v_dn), 0);
     if (vox_dn.g <= 0.12) { return false; }
 
     let h_prob = hash01(pcg_u32(h_base + 31u));
@@ -223,7 +204,7 @@ fn try_ceil_anchor(v: vec3<i32>, h_base: u32, out_len: ptr<function, f32>, out_k
     // Probe 1..5 voxels downward so hanging vines/tendrils never poke into cave floors!
     var max_clear: f32 = 5.0;
     for (var step_d: i32 = 2; step_d <= 5; step_d = step_d + 1) {
-        let pv = textureLoad(solid_texture, wrap_i160(v + vec3<i32>(0, -step_d, 0)), 0);
+        let pv = textureLoad(solid_texture, wrap_ip_160(v + vec3<i32>(0, -step_d, 0)), 0);
         if (pv.g <= 0.05) {
             max_clear = f32(step_d) - 0.25;
             break;
@@ -233,7 +214,7 @@ fn try_ceil_anchor(v: vec3<i32>, h_base: u32, out_len: ptr<function, f32>, out_k
 
     let h_len = hash01(pcg_u32(h_base + 71u));
     let h_wid = hash01(pcg_u32(h_base + 113u));
-    let liq_dn = textureLoad(liquid_texture, wrap_i160(v_dn), 0);
+    let liq_dn = textureLoad(liquid_texture, wrap_ip_160(v_dn), 0);
     let is_sub = select(0u, 1u, liq_dn.g > 0.35);
 
     var kind: u32 = 5u;
@@ -365,7 +346,7 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
             var next_p = s.root_pos + vec3<f32>(vxz.x, vy, vxz.y) * dt;
 
-            let hit_vox = textureLoad(solid_texture, wrap_f160(next_p), 0);
+            let hit_vox = textureLoad(solid_texture, wrap_torus_160(next_p), 0);
             if (!bh_active && abs(hit_vox.r) > 0.5 && hit_vox.g <= 0.0) {
                 vy = max(0.0, -vy * 0.25);
                 vxz = vxz * 0.55;
@@ -398,9 +379,9 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         let mat_id = mp & 255u;
         let oct = (mp >> 17u) & 7u;
         let anchor_v = wc * 2 + vec3<i32>(i32(oct & 1u), i32((oct >> 1u) & 1u), i32((oct >> 2u) & 1u));
-        let vox = textureLoad(solid_texture, wrap_i160(anchor_v), 0);
+        let vox = textureLoad(solid_texture, wrap_ip_160(anchor_v), 0);
         let dir_y = select(-1, 1, signed_len > 0.0);
-        let vox_air = textureLoad(solid_texture, wrap_i160(anchor_v + vec3<i32>(0, dir_y, 0)), 0);
+        let vox_air = textureLoad(solid_texture, wrap_ip_160(anchor_v + vec3<i32>(0, dir_y, 0)), 0);
 
         let bh_dist_root = select(999.0, length(s.root_pos - bh_c), bh_active || star_active);
         let roche_rip = (bh_active && (bh_dist_root < (rs_f * 18.0 + 8.5)))
@@ -411,9 +392,9 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             let disp0 = unpack2x16float(s.disp_xz);
             let vel2 = unpack2x16float(s.vel_xz);
             let wind_cut = sample_wind_trilinear(s.root_pos, cam_pos);
-            let g0 = textureLoad(gas_texture, wrap_i160(anchor_v), 0);
-            let g1 = textureLoad(gas_texture, wrap_i160(anchor_v + vec3<i32>(0, dir_y, 0)), 0);
-            let l0 = textureLoad(liquid_texture, wrap_i160(anchor_v), 0);
+            let g0 = textureLoad(gas_texture, wrap_ip_160(anchor_v), 0);
+            let g1 = textureLoad(gas_texture, wrap_ip_160(anchor_v + vec3<i32>(0, dir_y, 0)), 0);
+            let l0 = textureLoad(liquid_texture, wrap_ip_160(anchor_v), 0);
             let gid0 = u32(round(max(0.0, g0.r)));
             let gid1 = u32(round(max(0.0, g1.r)));
             let is_burned = !roche_rip && ((g0.g > 0.05 && gid0 == 28u)
@@ -458,7 +439,7 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         }
 
         // Live sync submergence bit (16) and voxel stain (bits 20..23: Blood, Oil, Ambrosia, Acid, Wet)!
-        let liq_now = textureLoad(liquid_texture, wrap_i160(anchor_v + vec3<i32>(0, dir_y, 0)), 0);
+        let liq_now = textureLoad(liquid_texture, wrap_ip_160(anchor_v + vec3<i32>(0, dir_y, 0)), 0);
         let sub_now = select(0u, 1u, liq_now.g > 0.35);
         let stain_now = extract_stain(vox.b);
         s.mat_packed = (mp & ~((1u << 16u) | (15u << 20u))) | (sub_now << 16u) | (stain_now << 20u);
@@ -645,5 +626,5 @@ fn compute_main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     }
     flora[i] = ns;
 }
-")
+")))
 

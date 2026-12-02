@@ -71,12 +71,14 @@
               (do
                 (when (and (not is-law?)
                            (and (>= mslot 0)
-                                (and (< mslot 4)
-                                     (or (Materials.flammable? mmat) (Materials.explosive? mmat)))))
-                  (Array.aset! (MancerBank.trap-timer (EngineState.mancers state)) mslot 4.2f))
+                                (and (< mslot MAX-ACTORS)
+                                     (and @(Array.unsafe-nth (ActorBank.alive (EngineState.actors state)) mslot)
+                                          (and (= @(Array.unsafe-nth (ActorBank.kind (EngineState.actors state)) mslot) ActorKind.MANCER)
+                                               (or (Materials.flammable? mmat) (Materials.explosive? mmat)))))))
+                  (Array.aset! (ActorBank.cd2 (EngineState.actors state)) mslot 4.2f))
                 (ignore (PlayerSystem.damage-player! state raw-hp true kx ky kz)))))
           (if is-law?
-            (let [ms-safe (Int.clamp 0 3 mslot)]
+            (let [ms-safe (Int.clamp 0 (- MAX-ACTORS 1) mslot)]
               (do
                 (MancerSystem.apply-mancer-law! state world ecs ps ms-safe mmat pol-sign &pvec 2.45 0.0 1.05 0.032 fc)
                 (ParticleSystem.emit! ps hx hy hz 0.0f 3.0f 0.0f 1.2f 10 PARTICLE-TYPE-MAGIC 0.34f 0.10f)))
@@ -206,14 +208,19 @@
 
                       (if halo-parry?
                         ;; Ecomancer Telekinetic Halo Shield-Parry intercepted this GPU projectile!
-                        (let [mslot (- target 65528)
-                              oslot (MancerSystem.find-ready-halo-orb state mslot)
+                        (let [ab (EngineState.actors state)
+                              pidx (- target 65528)
+                              mslot (if (and (>= pidx 0) (< pidx 4))
+                                      @(Array.unsafe-nth (ActorBank.parry-actor ab) pidx)
+                                      -1)
+                              oslot (if (>= mslot 0) (MancerSystem.find-ready-halo-orb state mslot) -1)
                               ipos (Vector3.init (Double.from-float hx) (Double.from-float hy) (Double.from-float hz))
                               ivel (Vector3.init (Double.from-float vx) (Double.from-float vy) (Double.from-float vz))]
                           (do
                             (ParticleSystem.emit-sparks! ps hx hy hz 0.0f 1.0f 0.0f 20)
                             (ParticleSystem.emit! ps hx hy hz 0.0f 3.4f 0.0f 1.35f 14 PARTICLE-TYPE-MAGIC 0.35f 0.10f)
-                            (Array.aset! (MancerBank.flash (EngineState.mancers state)) mslot -1.0f)
+                            (when (and (>= mslot 0) (< mslot MAX-ACTORS))
+                              (Array.aset! (ActorBank.flash ab) mslot -1.0f))
                             (when (>= oslot 0)
                               (MancerSystem.trigger-orb-impact! state oslot &ipos &ivel))
                             (Array.aset! p-alive slot false)))

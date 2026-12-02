@@ -11,10 +11,7 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
     let ro = u.cam_pos.xyz;
     let rd = normalize(u.cam_dir.xyz * 2.0 + uv.x * u.cam_right.xyz + uv.y * u.cam_up.xyz);
     
-    let cx = round(u.cam_dir.w);
-    let cy = round(u.cam_right.w);
-    let cz = round(u.cam_up.w);
-    let box_min = vec3<f32>(cx - 2.0, cy - 2.0, cz - 2.0) * 32.0;
+    let box_min = torus_box_min_u(u.cam_dir, u.cam_right, u.cam_up);
     let box_max = box_min + 160.0;
     
     var t_near: f32 = 0.0;
@@ -77,7 +74,7 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
         var trans_rgb = vec3<f32>(1.0);
         var in_scatter_rgb = vec3<f32>(0.0);
 
-        let start_liq_s = textureSampleLevel(liquid_texture, voxel_sampler, wrap_world_uvw(ray_p), 0.0);
+        let start_liq_s = textureSampleLevel(liquid_texture, voxel_sampler, wrap_torus_uvw(ray_p), 0.0);
         var in_liq: bool = start_liq_s.g >= 0.26;
         var meniscus_t: f32 = select(100000.0, t_start, in_liq);
         var meniscus_p = ray_p;
@@ -147,7 +144,7 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
             
             // Clamp normalized coordinates slightly inside [0, 1] to avoid border interpolation artifacts
             let wrapped_p = p - floor(p / 160.0) * 160.0;
-            let uvw = clamp(wrapped_p / 160.0, vec3<f32>(0.002), vec3<f32>(0.998));
+            let uvw = wrap_torus_uvw(p);
             
             // Sample SDF value from green channel (G) and Refractive Index Offset Delta_n from blue channel (B)
             let val = textureSampleLevel(solid_texture, voxel_sampler, uvw, 0.0);
@@ -267,7 +264,7 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                 let opt = get_liquid_optics(liq_id_u, base_liq);
                 let v_liq = textureSampleLevel(vel_texture, voxel_sampler, uvw, 0.0);
                 let l_spd = length(v_liq.xyz);
-                let is_lum_liq = (mat.tags & 2097152u) != 0u;
+                let is_lum_liq = (mat.tags & TAG_LUMINESCENT) != 0u;
 
                 let l_gi = textureSampleLevel(light_texture, voxel_sampler, uvw, 0.0).rgb;
                 let sky_open = clamp((p.y - 8.0) / 20.0, 0.08, 1.0);
@@ -433,7 +430,7 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
             let sp1 = sample_spectral_3d(p * 2.45 - vec3<f32>(0.0, u.time * 0.82, u.time * 0.32));
             let c_gas = sample_curl_3d(p * 1.85 - vec3<f32>(0.0, u.time * 0.65, u.time * 0.24));
             let p_gas = p + sp1.rgb * 0.84 + c_gas.rgb * 0.52;
-            let uvw_gas = wrap_world_uvw(p_gas);
+            let uvw_gas = wrap_torus_uvw(p_gas);
             let gas_val = textureSampleLevel(gas_texture, voxel_sampler, uvw_gas, 0.0);
             if (gas_val.g > 0.032) {
                 var bh_gas_vac: f32 = 1.0;
@@ -672,10 +669,10 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                 let k1 = vec3<f32>(-1.0, -1.0,  1.0);
                 let k2 = vec3<f32>(-1.0,  1.0, -1.0);
                 let k3 = vec3<f32>( 1.0,  1.0,  1.0);
-                let n = k0 * textureSampleLevel(solid_texture, voxel_sampler, wrap_world_uvw(p + k0 * eps), 0.0).g +
-                        k1 * textureSampleLevel(solid_texture, voxel_sampler, wrap_world_uvw(p + k1 * eps), 0.0).g +
-                        k2 * textureSampleLevel(solid_texture, voxel_sampler, wrap_world_uvw(p + k2 * eps), 0.0).g +
-                        k3 * textureSampleLevel(solid_texture, voxel_sampler, wrap_world_uvw(p + k3 * eps), 0.0).g;
+                let n = k0 * textureSampleLevel(solid_texture, voxel_sampler, wrap_torus_uvw(p + k0 * eps), 0.0).g +
+                        k1 * textureSampleLevel(solid_texture, voxel_sampler, wrap_torus_uvw(p + k1 * eps), 0.0).g +
+                        k2 * textureSampleLevel(solid_texture, voxel_sampler, wrap_torus_uvw(p + k2 * eps), 0.0).g +
+                        k3 * textureSampleLevel(solid_texture, voxel_sampler, wrap_torus_uvw(p + k3 * eps), 0.0).g;
                 let raw_normal = normalize(n);
                 var normal = raw_normal;
                 
@@ -689,12 +686,11 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                 // Unpack light_texture: .rgb = GI block light (signed for Darklight!), .a = smoothed structural stress [0..1]
                 let light_sample = textureSampleLevel(light_texture, voxel_sampler, uvw, 0.0);
                 let inside_p = p - raw_normal * 0.45;
-                let inside_w = inside_p - floor(inside_p / 160.0) * 160.0;
-                let inside_uvw = clamp(inside_w / 160.0, vec3<f32>(0.002), vec3<f32>(0.998));
+                let inside_uvw = wrap_torus_uvw(inside_p);
                 let stress_raw = max(light_sample.a, textureSampleLevel(light_texture, voxel_sampler, inside_uvw, 0.0).a);
 
-                let is_brittle = (mat.tags & 16384u) != 0u;
-                let is_indestructible = (mat.tags & 16777216u) != 0u;
+                let is_brittle = (mat.tags & TAG_BRITTLE) != 0u;
+                let is_indestructible = (mat.tags & TAG_INDESTRUCTIBLE) != 0u;
                 let strain_lo = select(0.24, 0.17, is_brittle);
                 let strain_hi = select(0.90, 0.78, is_brittle);
                 let strain = select(smoothstep(strain_lo, strain_hi, stress_raw), 0.0, is_indestructible);
@@ -991,6 +987,8 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                 var r_bound: f32 = e.extents_rad.w * 1.38 + 0.26 + refr_pad;
                 if (e.pos_type.w < -1.5) {
                     r_bound = e.extents_rad.w + 1.15 + refr_pad;
+                } else if (e.pos_type.w > 15.5) {
+                    r_bound = e.extents_rad.w * 1.65 + 0.28 + refr_pad;
                 } else if (e.pos_type.w > 4.5) {
                     r_bound = e.extents_rad.w * 2.15 + 0.45 + refr_pad;
                 } else if (e.pos_type.w >= 1.5 && e.pos_type.w < 3.5) {
@@ -1160,8 +1158,7 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                         );
                         let normal = normalize(n);
                         hit_ent_normal = normal;
-                        let e_wrap = p - floor(p / 160.0) * 160.0;
-                        let e_uvw = clamp(e_wrap / 160.0, vec3<f32>(0.002), vec3<f32>(0.998));
+                        let e_uvw = wrap_torus_uvw(p);
                         let e_gi_raw = textureSampleLevel(light_texture, voxel_sampler, e_uvw, 0.0).rgb;
                         var dummy_lift_e = vec3<f32>(0.0);
                         let e_sh1 = eval_gi_l1_world(p, normal, e_gi_raw, &dummy_lift_e);
@@ -1196,7 +1193,72 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                         let p_ent = ent_center + p_spag_rel;
                         let spag_w = clamp(spag_tidal.x * 2.2, 0.0, 1.0);
 
-                        if (ent_kind >= 7.5) {
+                        if (ent_kind > 15.5) {
+                            // 6-DOF Tumbling Pressurized Steel Canister Shading (`ent_kind == 16.0`):
+                            // Brushed gunmetal `MAT_STEEL` hull, cargo-colored shoulder hazard band + diagonal chevrons,
+                            // emissive reagent sight-glass, brass valve stem, and throbbing overpressure cook-off glow!
+                            let r_c = max(ent_rad, 0.36);
+                            let q_xyz = ent_pod;
+                            let q2_c = clamp(dot(q_xyz, q_xyz), 0.0, 1.0);
+                            let qw_c = sqrt(max(0.0, 1.0 - q2_c));
+                            let t_qc = 2.0 * cross(-q_xyz, p_spag_rel);
+                            let p_rot = p_spag_rel + qw_c * t_qc + cross(-q_xyz, t_qc);
+
+                            let strain = clamp(ent_fill, 0.0, 1.0);
+                            let pulse = 0.60 + 0.40 * sin(u.time * 36.0);
+                            let ndv_c = max(dot(normal, -rd), 0.0);
+                            let fres_c = pow(1.0 - ndv_c, 3.0);
+                            let refl_c = reflect(rd, normal);
+                            let spec_c = pow(max(dot(refl_c, normalize(-rd + vec3<f32>(0.22, 0.72, 0.18))), 0.0), 38.0);
+
+                            let brush_grain = 0.88 + 0.18 * sin(p_rot.y * 92.0 + atan2(p_rot.z, p_rot.x) * 4.0);
+                            let peak_b = max(ent_c.r, max(ent_c.g, ent_c.b));
+                            let band_tint = ent_c / max(peak_b, 0.25);
+
+                            var albedo = vec3<f32>(0.24, 0.26, 0.29) * brush_grain;
+                            var spec_w: f32 = 0.85;
+                            var emiss = vec3<f32>(0.0);
+
+                            // Painted Cargo Shoulder Band + Diagonal Industrial Hazard Stripes
+                            let band_m = smoothstep(0.18 * r_c, 0.24 * r_c, p_rot.y) * smoothstep(0.84 * r_c, 0.76 * r_c, p_rot.y);
+                            let chev_m = smoothstep(0.10 * r_c, 0.18 * r_c, p_rot.y) * smoothstep(0.28 * r_c, 0.22 * r_c, p_rot.y);
+                            let stripe = smoothstep(-0.12, 0.12, sin(atan2(p_rot.z, p_rot.x) * 8.0 + p_rot.y * 28.0));
+                            let paint_col = mix(band_tint * 0.78, vec3<f32>(0.05, 0.05, 0.06), chev_m * stripe * 0.88);
+                            albedo = mix(albedo, paint_col, max(band_m, chev_m) * 0.92);
+                            spec_w = mix(spec_w, 0.34, max(band_m, chev_m) * 0.80);
+
+                            // Recessed dark crimp grooves
+                            let gr_y1 = (p_rot.y + 0.08 * r_c) / (0.055 * r_c);
+                            let gr_y2 = (p_rot.y + 0.68 * r_c) / (0.055 * r_c);
+                            let crimp_ao = clamp(exp(-gr_y1 * gr_y1) + exp(-gr_y2 * gr_y2), 0.0, 1.0);
+                            albedo = albedo * (1.0 - 0.48 * crimp_ao);
+
+                            // Brass central valve vs dark forged collar guard
+                            if (p_rot.y > 0.98 * r_c) {
+                                if (length(p_rot.xz) < 0.21 * r_c) {
+                                    albedo = vec3<f32>(0.72, 0.53, 0.17) * brush_grain;
+                                    spec_w = 1.05;
+                                } else {
+                                    albedo = vec3<f32>(0.11, 0.12, 0.14);
+                                    spec_w = 0.55;
+                                }
+                            }
+
+                            // Glowing Vertical Reagent Sight-Glass Window on +X flank
+                            let glass_m = smoothstep(0.085 * r_c, 0.045 * r_c, abs(p_rot.z))
+                                        * smoothstep(0.34 * r_c, 0.18 * r_c, abs(p_rot.y + 0.24 * r_c))
+                                        * smoothstep(0.05 * r_c, 0.15 * r_c, p_rot.x);
+                            emiss = emiss + ent_c * glass_m * 1.15;
+
+                            // Throbbing Red-Hot Belly Bulge Strain right before catastrophic cook-off!
+                            let belly_m = clamp(cos(clamp(p_rot.y / (0.96 * r_c), -1.0, 1.0) * 1.35), 0.0, 1.0);
+                            let cook_glow = strain * strain * (0.55 + 0.65 * pulse) * (0.35 + 0.65 * belly_m);
+                            emiss = emiss + mix(ent_c, vec3<f32>(2.85, 0.52, 0.12), 0.65) * cook_glow * 1.45;
+
+                            final_ent_color = albedo * (lit_env + vec3<f32>(0.08))
+                                            + mix(vec3<f32>(0.65, 0.72, 0.80), band_tint, 0.25) * (spec_c * spec_w + fres_c * 0.28)
+                                            + emiss;
+                        } else if (ent_kind >= 7.5) {
                             // Geometric Lawmancer Shading (8.0..13.5): Inner Sphere (Law color) + Orbiting Torus & Crown +/- (Polarity color), split 50/50 for Dual Lawmancers!
                             let p_rel = p_spag_rel;
                             let s = max(ent_rad, 0.48);

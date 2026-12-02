@@ -1,9 +1,9 @@
 ;; =============================================================================
-;; Cave Hoppers (EnemyBank + EnemySystem)
-;; Affinity-tinted cannon-fodder cave gremlins that camouflage against their
-;; home substrate, leap-and-bump tackle the player on sight, squirt live
-;; GPU MAT_BLOOD (22.0) into the 3D fluid grid when damaged, and burst into
-;; blood + 24k Gold Nuggets on death.
+;; Cave Hoppers (`ActorKind.HOPPER` in `ActorBank`)
+;;   - `hull-mat`: camouflage affinity (`1..15`, `18..25`)
+;;   - `cargo-mat`: `MAT_BLOOD (22.0)`
+;;   - `cd0`: `hop-cd`
+;;   - `dir`: facing vector `(dx, 0.0, dz)`
 ;; =============================================================================
 
 (defmodule EnemySystem
@@ -14,31 +14,12 @@
   (defn ffloor [x] (Double.to-float (Double.floor (Double.from-float x))))
 
   (defn hopper-slot-by-idx [state idx]
-    (let [eb (EngineState.enemies state)
-          h-alive (EnemyBank.alive eb)
-          h-idx (EnemyBank.idx eb)
-          found -1]
-      (do
-        (for [k 0 16]
-          (when (and (< found 0)
-                     (and @(Array.unsafe-nth h-alive k)
-                          (Uint64.= idx @(Array.unsafe-nth h-idx k))))
-            (set! found k)))
-        found)))
+    (ActorSystem.slot-of-kind state idx ActorKind.HOPPER))
 
   (defn hopper-mat-at [state slot]
-    (if (and (>= slot 0) (< slot 16))
-      @(Array.unsafe-nth (EnemyBank.mat (EngineState.enemies state)) slot)
+    (if (and (>= slot 0) (< slot MAX-ACTORS))
+      @(Array.unsafe-nth (ActorBank.hull-mat (EngineState.actors state)) slot)
       1.0f))
-
-  (defn find-free-slot [state]
-    (let [h-alive (EnemyBank.alive (EngineState.enemies state))
-          found -1]
-      (do
-        (for [k 0 16]
-          (when (and (< found 0) (not @(Array.unsafe-nth h-alive k)))
-            (set! found k)))
-        found)))
 
   ;; Normalize sampled cave material into a valid elemental affinity (`1..15`, `18..25`)
   (defn normalize-affinity [raw-mat seed]
@@ -86,7 +67,7 @@
       (if (or (= m 6) (or (= m 8) (or (= m 14) (Materials.explosive? mat-id)))) 0.49f
         0.54f))))
 
-  ;; Camouflage palette matched to the unified `0..31` voxel material registry so Hoppers blend into their home strata!
+  ;; Camouflage palette matched to the unified `0..31` voxel material registry
   (defn hopper-color [mat-id]
     (let [m (Float.round mat-id)]
       (if (= m 1)  (Vector3.init 0.55 0.56 0.58)
@@ -115,7 +96,6 @@
                    (Materials.slime-color mat-id 0))))))))))))))))))))))))))
 
   ;; Elemental resistance / weakness multiplier
-  ;; elem-tag: 0=Kinetic/Bore, 1=Spark, 2=Fire/Lava, 3=Cryo, 4=Acid, 5=Arcane, 6=Toxic
   (defn elem-damage-mult [hmat elem-tag env-dot?]
     (let [m (Float.round hmat)]
       (if (= elem-tag 2)
@@ -142,13 +122,13 @@
 
   ;; Squirt live GPU MAT_BLOOD (22.0f) into the 3D CA simulation + crimson particle droplets!
   (defn squirt-blood! [state ps fx fy fz dx dy dz intensity]
-    (let [ clamped-i (Float.clamp 0.25f 2.0f intensity)
-           rad (+ 1.18f (* 0.52f clamped-i))
-           amt (Float.clamp 0.38f 0.92f (+ 0.42f (* 0.28f clamped-i)))
-           cnt (+ 10 (Float.round (* 12.0f clamped-i)))
-           sx (+ fx (* dx 0.38f))
-           sy (+ fy (* dy 0.25f))
-           sz (+ fz (* dz 0.38f))]
+    (let [clamped-i (Float.clamp 0.25f 2.0f intensity)
+          rad (+ 1.18f (* 0.52f clamped-i))
+          amt (Float.clamp 0.38f 0.92f (+ 0.42f (* 0.28f clamped-i)))
+          cnt (+ 10 (Float.round (* 12.0f clamped-i)))
+          sx (+ fx (* dx 0.38f))
+          sy (+ fy (* dy 0.25f))
+          sz (+ fz (* dz 0.38f))]
       (do
         (EngineState.push-voxel-action! state sx sy sz rad 22.0f amt 0.0f)
         (ParticleSystem.emit! ps fx (+ fy 0.12f) fz
@@ -156,29 +136,13 @@
                               (+ 1.35f (* 0.55f clamped-i)) cnt 122.0f 0.38f 1.0f))))
 
   (defn destroy-hopper-slot! [state slot]
-    (let [eb (EngineState.enemies state)
-          rig (EngineState.rig state)
-          h-alive (EnemyBank.alive eb)
-          h-idx (EnemyBank.idx eb)
-          h-gen (EnemyBank.gen eb)
-          ecs (EngineState.ecs-world state)]
-      (when @(Array.unsafe-nth h-alive slot)
-        (let [idx @(Array.unsafe-nth h-idx slot)
-              gen @(Array.unsafe-nth h-gen slot)
-              ent (ECS.Entity.init (Handle.init idx gen))]
-          (do
-            (when (Uint64.= @(RigBelt.grab-idx rig) idx)
-              (do
-                (RigBelt.set-grab-idx! rig (Uint64.from-long 0l))
-                (RigBelt.set-grab-mat! rig 0.0f)))
-            (GameWorld.destroy-entity! ecs &ent)
-            (Array.aset! h-alive slot false)
-            (Array.aset! (EnemyBank.hp eb) slot 0.0f)
-            (Array.aset! (EnemyBank.flash eb) slot 0.0f)
-            (Array.aset! (EnemyBank.prev-spd eb) slot 0.0f)
-            (Array.aset! (EnemyBank.state eb) slot 0))))))
+    (let [ab (EngineState.actors state)]
+      (when (and (>= slot 0)
+                 (and (< slot MAX-ACTORS)
+                      (and @(Array.unsafe-nth (ActorBank.alive ab) slot)
+                           (= @(Array.unsafe-nth (ActorBank.kind ab) slot) ActorKind.HOPPER))))
+        (ActorSystem.destroy-slot! state slot))))
 
-  ;; True when a Hopper is standing in or splashed by its own elemental turf (including Mancer floods!)
   (defn hopper-feeds-on? [hmat l-id g-id touch-ign]
     (let [m (Float.round hmat)]
       (if (or (= m 20) (= m 9))
@@ -197,7 +161,6 @@
         (= l-id 25)
         false)))))))))
 
-  ;; Deposit real 3D CA matter or shockwave effects when an aggro Hopper lands from a Pounce or Leap!
   (defn landing-slam! [state ps fx fy fz rad-f hmat]
     (let [m (Float.round hmat)
           s-rad (+ 1.12f (* rad-f 0.85f))
@@ -225,13 +188,11 @@
             (EngineState.push-voxel-action! state fx foot-y fz s-rad 19.0f 0.82f 0.0f)
             (ParticleSystem.emit! ps fx foot-y fz 0.0f 2.2f 0.0f 1.0f 8 jpt 0.26f 0.4f))
         (if (or (= m 8) (= m 5))
-          ;; Piezoelectric Crystal / Steel Slam: discharge high-voltage sparks on impact!
           (ParticleSystem.emit! ps fx (+ foot-y 0.15f) fz 0.0f 3.8f 0.0f 1.85f 16 11.0f 0.26f 0.95f)
           ()))))))
         (when (> rad-f 0.64f)
           (ParticleSystem.emit-dust! ps fx foot-y fz 12)))))
 
-  ;; Inflict elemental status stains on the player when a Hopper lands a tackle bite!
   (defn apply-bite-stain! [player hmat]
     (let [m (Float.round hmat)]
       (if (= m 20)
@@ -255,12 +216,12 @@
       (EngineState.enqueue-explosion! state fx fy fz 3.25f 0.80f -1)))
 
   (defn kill-hopper! [state slot pos dx dy dz]
-    (let [eb (EngineState.enemies state)
+    (let [ab (EngineState.actors state)
           world (EngineState.world state)
           ps (EngineState.particles state)
           ecs (EngineState.ecs-world state)
-          hmat @(Array.unsafe-nth (EnemyBank.mat eb) slot)
-          rad-f @(Array.unsafe-nth (EnemyBank.rad eb) slot)
+          hmat @(Array.unsafe-nth (ActorBank.hull-mat ab) slot)
+          rad-f @(Array.unsafe-nth (ActorBank.rad ab) slot)
           m (Float.round hmat)
           fx (Double.to-float @(Vector3.x pos))
           fy (Double.to-float @(Vector3.y pos))
@@ -272,7 +233,6 @@
           nug-pos (Vector3.add pos &(Vector3.init 0.0 0.22 0.0))
           nug-vel (Vector3.init (* (Double.from-float dx) 3.5) 6.2 (* (Double.from-float dz) 3.5))]
       (do
-        ;; Big juicy MAT_BLOOD puddle + crimson gore burst + affinity mineral shatter!
         (EngineState.push-voxel-action! state fx fy fz 2.25f 22.0f 0.90f 0.0f)
         (ParticleSystem.emit! ps fx (+ fy 0.15f) fz (* dx 5.5f) 6.2f (* dz 5.5f) 2.2f 32 122.0f 0.44f 1.0f)
         (ParticleSystem.emit! ps fx (+ fy 0.20f) fz 0.0f 4.8f 0.0f 1.8f 18 jpt 0.36f 0.8f)
@@ -281,26 +241,28 @@
         (ignore (GoldSystem.spawn-nugget! state nug-pos nug-vel nug-rad nug-val))
         (EnemySystem.destroy-hopper-slot! state slot))))
 
-  ;; Apply combat/hazard damage to a Cave Hopper, squirting MAT_BLOOD (unless `silent?` Suppressor kill!) and popping knockback!
   (defn damage-hopper-ex! [state slot raw-dmg dx dy dz kb elem-tag silent?]
-    (let [eb (EngineState.enemies state)
-          h-alive (EnemyBank.alive eb)]
-      (if (or (< slot 0) (or (>= slot 16) (not @(Array.unsafe-nth h-alive slot))))
+    (let [ab (EngineState.actors state)
+          h-alive (ActorBank.alive ab)]
+      (if (or (< slot 0)
+              (or (>= slot MAX-ACTORS)
+                  (or (not @(Array.unsafe-nth h-alive slot))
+                      (/= @(Array.unsafe-nth (ActorBank.kind ab) slot) ActorKind.HOPPER))))
         false
-        (let [hmat @(Array.unsafe-nth (EnemyBank.mat eb) slot)
+        (let [hmat @(Array.unsafe-nth (ActorBank.hull-mat ab) slot)
               mult (EnemySystem.elem-damage-mult hmat elem-tag false)
               dmg (* raw-dmg mult)]
           (if (<= dmg 0.25f)
             false
             (let [ecs (EngineState.ecs-world state)
                   ps (EngineState.particles state)
-                  ent (ECS.Entity.init (Handle.init @(Array.unsafe-nth (EnemyBank.idx eb) slot)
-                                                    @(Array.unsafe-nth (EnemyBank.gen eb) slot)))
+                  ent (ECS.Entity.init (Handle.init @(Array.unsafe-nth (ActorBank.idx ab) slot)
+                                                    @(Array.unsafe-nth (ActorBank.gen ab) slot)))
                   cb-opt (the (Maybe CompBody) (get-component ecs &ent))]
               (match cb-opt
                 (Maybe.Nothing)
                   (do
-                    (Array.aset! h-alive slot false)
+                    (ActorSystem.clear-slot-ex! state slot false)
                     false)
                 (Maybe.Just cb)
                   (let [rb (CompBody.rb &cb)
@@ -310,17 +272,18 @@
                         fy (Double.to-float @(Vector3.y &pos))
                         fz (Double.to-float @(Vector3.z &pos))
                         fire-boom? (and (or (= elem-tag 1) (= elem-tag 2)) (Materials.explosive? hmat))
-                        next-hp (if fire-boom? -1.0f (- @(Array.unsafe-nth (EnemyBank.hp eb) slot) dmg))]
+                        next-hp (if fire-boom? -1.0f (- @(Array.unsafe-nth (ActorBank.hp ab) slot) dmg))]
                     (do
-                      (Array.aset! (EnemyBank.flash eb) slot 1.0f)
-                      (Array.aset! (EnemyBank.hurt-cd eb) slot 0.16f)
-                      (Array.aset! (EnemyBank.state eb) slot 0)
+                      (ActorSystem.add-flag! ab slot ActorFlags.ALERTED)
+                      (Array.aset! (ActorBank.flash ab) slot 1.0f)
+                      (Array.aset! (ActorBank.hurt-cd ab) slot 0.16f)
+                      (Array.aset! (ActorBank.state ab) slot 0)
                       (when (not silent?)
                         (EnemySystem.squirt-blood! state ps fx fy fz dx dy dz (/ dmg 20.0f)))
                       (if (<= next-hp 0.0f)
                         (EnemySystem.kill-hopper! state slot &pos dx dy dz)
                         (do
-                          (Array.aset! (EnemyBank.hp eb) slot next-hp)
+                          (Array.aset! (ActorBank.hp ab) slot next-hp)
                           (when (> kb 0.2f)
                             (let [old-v @(Body.velocity b)
                                   kb-d (Double.from-float kb)
@@ -335,54 +298,50 @@
                                 (Body.set-velocity! b nv)
                                 (RigidBody.set-body! rb @b)
                                 (ECS.add-component! ecs &ent (CompBody.init @rb))
-                                (Array.aset! (EnemyBank.prev-spd eb) slot nv-spd))))))
+                                (Array.aset! (ActorBank.prev-spd ab) slot nv-spd))))))
                       true)))))))))
 
   (defn damage-hopper! [state slot raw-dmg dx dy dz kb elem-tag]
     (EnemySystem.damage-hopper-ex! state slot raw-dmg dx dy dz kb elem-tag false))
 
   (defn spawn-hopper! [state spawn-pos vel raw-mat init-dx init-dz]
-    (let [slot (EnemySystem.find-free-slot state)]
-      (if (< slot 0)
+    (let [ab (EngineState.actors state)]
+      (if (>= (ActorSystem.count-kind ab ActorKind.HOPPER) 24)
         -1
-        (let [eb (EngineState.enemies state)
-              ecs (EngineState.ecs-world state)
-              fc @(EngineState.frame-count state)
-              aff-mat (EnemySystem.normalize-affinity raw-mat (+ (* fc 7) (* slot 13)))
-              mhp (EnemySystem.hopper-max-hp aff-mat)
-              rad-f (EnemySystem.hopper-radius aff-mat)
-              rad-d (Double.from-float rad-f)
-              col (EnemySystem.hopper-color aff-mat)
-              restit (if (Materials.bouncy? aff-mat) 0.78 0.22)
-              fric (if (Materials.slippery? aff-mat) 0.08 0.58)
-              e (GameWorld.create-entity! ecs)
-              rb (RigidBody.new @&spawn-pos (Quaternion.identity) 1.35 restit fric 0.14 0.25 0.25)
-              vol (Volume.Ball (Sphere.init @&spawn-pos rad-d))
-              b3 (* slot 3)]
-          (do
-            (Body.set-inv-inertia! (RigidBody.body &rb) 0.0)
-            (Body.set-velocity! (RigidBody.body &rb) @&vel)
-            (add-component! ecs &e (CompBody.init rb))
-            (add-component! ecs &e (CompVolume.init vol))
-            (add-component! ecs &e (CompColor.init col))
-            (Array.aset! (EnemyBank.alive eb) slot true)
-            (Array.aset! (EnemyBank.idx eb) slot (ECS.Entity.index &e))
-            (Array.aset! (EnemyBank.gen eb) slot (ECS.Entity.generation &e))
-            (Array.aset! (EnemyBank.mat eb) slot aff-mat)
-            (Array.aset! (EnemyBank.hp eb) slot mhp)
-            (Array.aset! (EnemyBank.max-hp eb) slot mhp)
-            (Array.aset! (EnemyBank.rad eb) slot rad-f)
-            (Array.aset! (EnemyBank.hop-cd eb) slot 0.55f)
-            (Array.aset! (EnemyBank.flash eb) slot 0.0f)
-            (Array.aset! (EnemyBank.hurt-cd eb) slot 0.20f)
-            (Array.aset! (EnemyBank.dir eb) b3 init-dx)
-            (Array.aset! (EnemyBank.dir eb) (+ b3 1) 0.0f)
-            (Array.aset! (EnemyBank.dir eb) (+ b3 2) init-dz)
-            (Array.aset! (EnemyBank.prev-spd eb) slot (Double.to-float (Vector3.mag &vel)))
-            (Array.aset! (EnemyBank.state eb) slot 0)
-            slot)))))
+        (let [slot (ActorSystem.alloc-slot! state)]
+          (if (< slot 0)
+            -1
+            (let [ecs (EngineState.ecs-world state)
+                  fc @(EngineState.frame-count state)
+                  aff-mat (EnemySystem.normalize-affinity raw-mat (+ (* fc 7) (* slot 13)))
+                  mhp (EnemySystem.hopper-max-hp aff-mat)
+                  rad-f (EnemySystem.hopper-radius aff-mat)
+                  rad-d (Double.from-float rad-f)
+                  col (EnemySystem.hopper-color aff-mat)
+                  restit (if (Materials.bouncy? aff-mat) 0.78 0.22)
+                  fric (if (Materials.slippery? aff-mat) 0.08 0.58)
+                  e (GameWorld.create-entity! ecs)
+                  rb (RigidBody.new @&spawn-pos (Quaternion.identity) 1.35 restit fric 0.14 0.25 0.25)
+                  vol (Volume.Ball (Sphere.init @&spawn-pos rad-d))
+                  flags (Int.bit-or ActorFlags.TARGETABLE
+                          (Int.bit-or ActorFlags.GRABBABLE ActorFlags.BLEEDS_CARGO))
+                  b3 (* slot 3)]
+              (do
+                (Body.set-inv-inertia! (RigidBody.body &rb) 0.0)
+                (Body.set-velocity! (RigidBody.body &rb) @&vel)
+                (add-component! ecs &e (CompBody.init rb))
+                (add-component! ecs &e (CompVolume.init vol))
+                (add-component! ecs &e (CompColor.init col))
+                (ActorSystem.bind-entity! ab slot &e ActorKind.HOPPER flags 3
+                  aff-mat 22.0f 0.0f rad-f mhp mhp)
+                (Array.aset! (ActorBank.cd0 ab) slot 0.55f)
+                (Array.aset! (ActorBank.hurt-cd ab) slot 0.20f)
+                (Array.aset! (ActorBank.dir ab) b3 init-dx)
+                (Array.aset! (ActorBank.dir ab) (+ b3 1) 0.0f)
+                (Array.aset! (ActorBank.dir ab) (+ b3 2) init-dz)
+                (Array.aset! (ActorBank.prev-spd ab) slot (Double.to-float (Vector3.mag &vel)))
+                slot)))))))
 
-  ;; Probe a deterministic ray to spawn camouflaged Cave Hoppers on natural cavern floors & ledges
   (defn try-natural-cave-spawn! [state world cam-pos fc]
     (let [seed (Float.from-int (+ (* fc 23) 53))
           theta (* seed 2.399963f)
@@ -415,7 +374,7 @@
                           fdz (Double.to-float (* @(Vector3.z &to-cam) inv-p))
                           slot (EnemySystem.spawn-hopper! state spawn-p (Vector3.init 0.0 0.0 0.0) hmat fdx fdz)]
                       (when (>= slot 0)
-                        (EnemyBank.set-last-spawn-frame! (EngineState.enemies state) fc)))))))))))
+                        (ActorBank.set-last-hopper-spawn! (EngineState.actors state) fc)))))))))))
 
   (defn update! [state input dt]
     (let [world (EngineState.world state)
@@ -426,7 +385,7 @@
           ps (EngineState.particles state)
           ecs (EngineState.ecs-world state)
           rig (EngineState.rig state)
-          eb (EngineState.enemies state)
+          ab (EngineState.actors state)
           fc @(EngineState.frame-count state)
           fdt (Double.to-float dt)
           raw-rb (gpu-readback-get-raw)
@@ -438,24 +397,26 @@
           spray-mat (RigBelt.active-spit-mat rig rmb? jet-w)
           flying? @(Player.flying player)
           p-bleeding? (> @(Player.hurt-timer player) 0.01f)
-          h-alive (EnemyBank.alive eb)
-          h-idx (EnemyBank.idx eb)
-          h-gen (EnemyBank.gen eb)
-          h-mat (EnemyBank.mat eb)
-          h-hp (EnemyBank.hp eb)
-          h-max-hp (EnemyBank.max-hp eb)
-          h-rad (EnemyBank.rad eb)
-          h-hop-cd (EnemyBank.hop-cd eb)
-          h-flash (EnemyBank.flash eb)
-          h-hurt-cd (EnemyBank.hurt-cd eb)
-          h-dir (EnemyBank.dir eb)
-          h-prev-spd (EnemyBank.prev-spd eb)
-          h-state (EnemyBank.state eb)
+          h-alive (ActorBank.alive ab)
+          h-kind (ActorBank.kind ab)
+          h-idx (ActorBank.idx ab)
+          h-gen (ActorBank.gen ab)
+          h-mat (ActorBank.hull-mat ab)
+          h-hp (ActorBank.hp ab)
+          h-max-hp (ActorBank.max-hp ab)
+          h-rad (ActorBank.rad ab)
+          h-hop-cd (ActorBank.cd0 ab)
+          h-flash (ActorBank.flash ab)
+          h-hurt-cd (ActorBank.hurt-cd ab)
+          h-dir (ActorBank.dir ab)
+          h-prev-spd (ActorBank.prev-spd ab)
+          h-state (ActorBank.state ab)
+          h-pslot (ActorBank.probe-slot ab)
           active-count 0]
       (do
-        ;; Y Key: Toss an affinity-matched Cave Hopper right in front of you (adopting aimed terrain or selected material!)
+        ;; Y Key: Toss an affinity-matched Cave Hopper right in front of you!
         (when (and (InputManager.action-pressed? input "spawn-hopper")
-                   (> (- fc @(EnemyBank.last-spawn-frame eb)) 10))
+                   (> (- fc @(ActorBank.last-hopper-spawn ab)) 10))
           (let [hit-w (gpu-readback-get-hit-w)
                 hit-m (gpu-readback-get-hit-mat)
                 pick-mat (if (and (> hit-w 0.5f) (and (Materials.solid? hit-m) (/= (Float.round hit-m) 31)))
@@ -475,19 +436,20 @@
               (let [aff @(Array.unsafe-nth h-mat slot)
                     jpt (Materials.jet-ptype aff)]
                 (do
-                  (EnemyBank.set-last-spawn-frame! eb fc)
+                  (ActorBank.set-last-hopper-spawn! ab fc)
                   (ParticleSystem.emit! ps sx sy sz 0.0f 2.6f 0.0f 0.9f 14 jpt 0.28f 0.35f))))))
 
-        ;; Step all 16 Cave Hopper slots
-        (for [k 0 16]
-          (when @(Array.unsafe-nth h-alive k)
+        ;; Step all Cave Hopper actors
+        (for [k 0 MAX-ACTORS]
+          (when (and @(Array.unsafe-nth h-alive k)
+                     (= @(Array.unsafe-nth h-kind k) ActorKind.HOPPER))
             (let [idx @(Array.unsafe-nth h-idx k)
                   gen @(Array.unsafe-nth h-gen k)
                   ent (ECS.Entity.init (Handle.init idx gen))
                   cb-opt (the (Maybe CompBody) (get-component ecs &ent))]
               (match cb-opt
                 (Maybe.Nothing)
-                  (Array.aset! h-alive k false)
+                  (ActorSystem.clear-slot-ex! state k false)
                 (Maybe.Just cb)
                   (let [rb (CompBody.rb &cb)
                         pos @(RigidBody.position rb)
@@ -501,19 +463,20 @@
                         to-p (Vector3.sub &p-body-pos &pos)
                         p-dist (Vector3.mag &to-p)
                         held? (Uint64.= @(RigBelt.grab-idx rig) idx)]
-                    ;; Recycle wild hoppers that drift > 76m away
                     (if (and (not held?) (> p-dist 76.0))
                       (EnemySystem.destroy-hopper-slot! state k)
-                      (let [rb-base (+ 148 (* k 4))
-                            touch-liq (Pointer.to-value (Pointer.add raw-rb (Long.from-int rb-base)))
-                            touch-gas (Pointer.to-value (Pointer.add raw-rb (Long.from-int (+ rb-base 1))))
-                            has-los (Pointer.to-value (Pointer.add raw-rb (Long.from-int (+ rb-base 2))))
-                            touch-ign-raw (Pointer.to-value (Pointer.add raw-rb (Long.from-int (+ rb-base 3))))
-                            v-base (+ 320 (* k 4))
-                            hvx (Pointer.to-value (Pointer.add raw-rb (Long.from-int v-base)))
-                            hvy (Pointer.to-value (Pointer.add raw-rb (Long.from-int (+ v-base 1))))
-                            hvz (Pointer.to-value (Pointer.add raw-rb (Long.from-int (+ v-base 2))))
-                            hvp (Pointer.to-value (Pointer.add raw-rb (Long.from-int (+ v-base 3))))
+                      (let [pslot @(Array.unsafe-nth h-pslot k)
+                            has-p? (and (>= pslot 0) (< pslot 16))
+                            rb-base (+ 148 (* pslot 4))
+                            touch-liq (if has-p? (Pointer.to-value (Pointer.add raw-rb (Long.from-int rb-base))) 0.0f)
+                            touch-gas (if has-p? (Pointer.to-value (Pointer.add raw-rb (Long.from-int (+ rb-base 1)))) 0.0f)
+                            has-los (if has-p? (Pointer.to-value (Pointer.add raw-rb (Long.from-int (+ rb-base 2)))) 0.0f)
+                            touch-ign-raw (if has-p? (Pointer.to-value (Pointer.add raw-rb (Long.from-int (+ rb-base 3)))) 0.0f)
+                            v-base (+ 320 (* pslot 4))
+                            hvx (if has-p? (Pointer.to-value (Pointer.add raw-rb (Long.from-int v-base))) 0.0f)
+                            hvy (if has-p? (Pointer.to-value (Pointer.add raw-rb (Long.from-int (+ v-base 1)))) 0.0f)
+                            hvz (if has-p? (Pointer.to-value (Pointer.add raw-rb (Long.from-int (+ v-base 2)))) 0.0f)
+                            hvp (if has-p? (Pointer.to-value (Pointer.add raw-rb (Long.from-int (+ v-base 3)))) 0.0f)
                             hw-spd (Float.sqrt (+ (+ (* hvx hvx) (* hvy hvy)) (* hvz hvz)))
                             hmat @(Array.unsafe-nth h-mat k)
                             rad-f @(Array.unsafe-nth h-rad k)
@@ -590,7 +553,6 @@
                                   m-cur (Float.round hmat)
                                   feeds? (EnemySystem.hopper-feeds-on? hmat l-id g-id touch-ign)]
                               (do
-                                ;; Alchemical Counterplay: Douse a Lava Hopper with Water/Ice/Cryo to quench it into brittle Obsidian!
                                 (when (and (= m-cur 20)
                                            (or (= l-id 18) (or (= l-id 24) (and sprayed? (= (Float.round spray-mat) 6)))))
                                   (do
@@ -600,7 +562,6 @@
                                     (EngineState.push-voxel-action! state fx (+ fy 0.35f) fz 2.15f 26.0f 0.90f 0.0f)
                                     (ParticleSystem.emit-smoke! ps fx (+ fy 0.25f) fz 16)))
 
-                                ;; Elemental Assimilation: Plain Stone/Soil/Wood/Sand Hoppers flooded by Lava/Acid/Oil/Cryo/Mercury mutate to match!
                                 (when (and (or (= m-cur 1) (or (= m-cur 2) (or (= m-cur 3) (= m-cur 11))))
                                            (or (= l-id 20) (or (= l-id 21) (or (= l-id 19) (or (= l-id 24) (= l-id 25))))))
                                   (let [new-mat (Float.from-int l-id)]
@@ -609,7 +570,6 @@
                                       (set! hmat new-mat)
                                       (ECS.add-component! ecs &ent (CompColor.init (EnemySystem.hopper-color new-mat))))))
 
-                                ;; Turf-Fed Brute Evolution: Feeding on matching element swells Hopper up to 0.88m Alpha Brute!
                                 (if (or (= l-id 23) feeds?)
                                   (let [grow-r (Float.clamp 0.45f 0.88f (+ rad-f (* 0.14f fdt)))
                                         grow-mhp (Float.clamp 40.0f 145.0f (+ max-hp (* 28.0f fdt)))
@@ -653,7 +613,7 @@
                                                 (set! died? true))
                                               (Array.aset! h-hp k nhp)))))))))))
 
-                          ;; 3. Surviving Hopper: Facing, Blood-Frenzy, Wall-Latch Ricochet, Coiled Viper Pounce, & Slam AI!
+                          ;; 3. Surviving Hopper AI!
                           (when (not died?)
                             (let [pdx @(Vector3.x &to-p)
                                   pdy @(Vector3.y &to-p)
@@ -681,12 +641,13 @@
                                   brute-scale (Float.clamp 1.0f 1.55f (/ rad-f 0.54f))]
                               (do
                                 (set! active-count (+ active-count 1))
+                                (if aggro?
+                                  (ActorSystem.add-flag! ab k ActorFlags.ALERTED)
+                                  (ActorSystem.clear-flag! ab k ActorFlags.ALERTED))
 
-                                ;; Keep crimson Blood-Frenzy glow active when hunting wounded prey
                                 (when (and frenzy? (< @(Array.unsafe-nth h-flash k) 0.05f))
                                   (Array.aset! h-flash k (EnemySystem.fmin @(Array.unsafe-nth h-flash k) -0.42f)))
 
-                                ;; Update facing direction smoothly toward target when aggroed
                                 (when aggro?
                                   (let [odx @(Array.unsafe-nth h-dir b3)
                                         odz @(Array.unsafe-nth h-dir (+ b3 2))
@@ -700,14 +661,12 @@
                                       (Array.aset! h-dir (+ b3 1) 0.0f)
                                       (Array.aset! h-dir (+ b3 2) (* ndz inm)))))
 
-                                ;; Elemental Landing Slam when touching down from an aggro Leap/Pounce (st == 2 or 3)!
                                 (when (and grounded? (and (>= st 2) (<= next-hop-cd 0.62f)))
                                   (do
                                     (EnemySystem.landing-slam! state ps fx fy fz rad-f hmat)
                                     (Array.aset! h-state k 0)
                                     (set! st 0)))
 
-                                ;; Mid-Air Wall-Latch & Triangle Ricochet Leap (st == 2 while airborne near vertical wall/ceiling)!
                                 (when (and (not held?)
                                            (and (not grounded?)
                                                 (and (= st 2) (> cur-spd 3.2f))))
@@ -736,7 +695,6 @@
                                                 (Double.to-float wny)
                                                 (Double.to-float @(Vector3.z &wnrm)) 10))))))))
 
-                                ;; Frenzied Tackle-Bite on Player Contact (+ Stain Infliction)!
                                 (when (and (not held?)
                                            (and (not flying?)
                                                 (< p-dist (+ rad-d 0.92))))
@@ -756,15 +714,12 @@
                                           (set! next-hop-cd (if frenzy? 0.52f 0.72f))
                                           (ParticleSystem.emit-dust! ps fx fy fz 8))))))
 
-                                ;; Grounded State Machine: Coiled Viper Pounce (st == 1) vs Flank/Pounce Initiation (st == 0)!
                                 (if (and (not held?) (= st 1))
-                                  ;; State 1: Coiling Pounce Windup (squatted flat against rock, glowing crimson, ready to fire!)
                                   (do
                                     (Array.aset! h-flash k -0.95f)
                                     (when (= (Int.mod (+ fc k) 4) 0)
                                       (ParticleSystem.emit! ps fx (- fy rad-f) fz 0.0f 1.8f 0.0f 0.65f 3 (Materials.jet-ptype hmat) 0.20f 0.45f))
                                     (when (<= next-hop-cd 0.0f)
-                                      ;; Launch flat 23.5 m/s Ballistic Viper Pounce straight at the player's chest!
                                       (let [pounce-spd (if frenzy? 26.0 (if (= m 6) 25.0 23.2))
                                             aim-dy (+ pdy 0.25)
                                             vy-pounce (Physics.clamp 3.6 11.8 (+ (* aim-dy 1.55) 4.2))
@@ -788,14 +743,12 @@
                                   (if (and (not held?)
                                            (and grounded? (<= next-hop-cd 0.0f)))
                                     (if aggro?
-                                      ;; In strike range (3.2m..12.2m) with clear LOS -> coil up for a Viper Pounce!
                                       (if (and (> has-los 0.5f) (and (> p-dist 3.2) (< p-dist 12.2)))
                                         (do
                                           (Array.aset! h-state k 1)
                                           (Array.aset! h-flash k -0.95f)
                                           (set! next-hop-cd (if frenzy? 0.19f 0.26f))
                                           (ParticleSystem.emit-dust! ps fx (- fy rad-f) fz 6))
-                                        ;; Outside pounce sweet-spot or behind cover -> high-speed zig-zag flanking bound!
                                         (let [weave (* 0.34 (sin (Double.from-float (+ (* (Float.from-int fc) 0.17f) (* (Float.from-int k) 2.3f)))))
                                               lx (- (* tx (cos weave)) (* tz (sin weave)))
                                               lz (+ (* tx (sin weave)) (* tz (cos weave)))
@@ -821,7 +774,6 @@
                                             (set! next-hop-cd cd-next)
                                             (Array.aset! h-prev-spd k leap-spd)
                                             (ParticleSystem.emit! ps fx (- fy rad-f) fz 0.0f 2.2f 0.0f 0.85f 6 jpt 0.24f 0.4f))))
-                                      ;; Unaggroed Camouflaged Ambush: hunker silently in the rock strata (rarely shifting every ~8.5..11.5s)
                                       (let [ang (+ (* (Float.from-int (+ (* fc 3) (* k 19))) 2.39996f) (Float.from-int k))
                                             ix (EnemySystem.fcos ang)
                                             iz (EnemySystem.fsin ang)
@@ -838,7 +790,6 @@
                                           (set! next-hop-cd (+ 8.5f (* 0.30f (Float.from-int (Int.mod (+ fc k) 10)))))
                                           (Array.aset! h-prev-spd k hop-spd))))
                                     (do
-                                      ;; Buoyancy nudge when wading in cave pools so non-dissolved hoppers can leap out!
                                       (when (and (not held?) (and in-liq? (< @(Vector3.y &vel) 2.5)))
                                         (let [bv (Vector3.init (* @(Vector3.x &vel) 0.94)
                                                                (+ @(Vector3.y &vel) (* 28.0 dt))
@@ -851,11 +802,10 @@
 
                                 (Array.aset! h-hop-cd k next-hop-cd))))))))))))
 
-        (EnemyBank.set-count! eb active-count)
+        (ActorBank.set-hopper-count! ab active-count)
 
-        ;; Natural cave spawner: keep ~6 camouflaged Cave Hoppers lurking in nearby caverns!
         (when (and (< active-count 6)
                    (and (= (Int.mod (+ fc 9) 20) 0)
-                        (> (- fc @(EnemyBank.last-spawn-frame eb)) 30)))
+                        (> (- fc @(ActorBank.last-hopper-spawn ab)) 30)))
           (EnemySystem.try-natural-cave-spawn! state world cam-pos fc)))))
 )

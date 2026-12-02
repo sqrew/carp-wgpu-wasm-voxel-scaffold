@@ -97,43 +97,39 @@
         
         (let [ecs (EngineState.ecs-world state)
               entities-data (EngineState.entities-data state)
-              cbank (EngineState.critters state)
-              a-state (CritterBank.state cbank)
-              a-fill (CritterBank.fill cbank)
-              a-timer (CritterBank.timer cbank)
-              a-rad (CritterBank.rad cbank)
-              a-pod (CritterBank.pod cbank)
-              ebank (EngineState.enemies state)
-              h-alive (EnemyBank.alive ebank)
-              h-idx (EnemyBank.idx ebank)
-              h-gen (EnemyBank.gen ebank)
-              h-rad (EnemyBank.rad ebank)
-              h-flash (EnemyBank.flash ebank)
-              h-dir (EnemyBank.dir ebank)
-              mbank (EngineState.mancers state)
-              mn-alive (MancerBank.alive mbank)
-              mn-idx (MancerBank.idx mbank)
-              mn-gen (MancerBank.gen mbank)
-              mn-mat (MancerBank.mat mbank)
-              mn-rad (MancerBank.rad mbank)
-              mn-flash (MancerBank.flash mbank)
-              mn-dir (MancerBank.dir mbank)
-              mn-trap (MancerBank.trap-timer mbank)
-              mn-sup-age (MancerBank.sup-age mbank)
+              ab (EngineState.actors state)
+              al (ActorBank.alive ab)
+              kd (ActorBank.kind ab)
+              a-idx (ActorBank.idx ab)
+              a-gen (ActorBank.gen ab)
+              a-state (ActorBank.state ab)
+              a-hmat (ActorBank.hull-mat ab)
+              a-cmat (ActorBank.cargo-mat ab)
+              a-fill (ActorBank.fill ab)
+              a-timer (ActorBank.timer ab)
+              a-rad (ActorBank.rad ab)
+              a-flash (ActorBank.flash ab)
+              a-cd2 (ActorBank.cd2 ab)
+              a-dir (ActorBank.dir ab)
+              a-veca (ActorBank.vec-a ab)
+              a-vecb (ActorBank.vec-b ab)
+              a-pslot (ActorBank.probe-slot ab)
               f-idx (EngineState.fsi-idx state)
               f-gen (EngineState.fsi-gen state)
               fc @(EngineState.frame-count state)
               num-entities 0]
           (do
+            (for [ps-i 0 MAX-ACTORS]
+              (Array.aset! a-pslot ps-i -1))
+
             (query ecs (e (cv CompVolume) (cc CompColor))
               (when (< num-entities 2048)
                 (let [idx (* num-entities 12)
                       vol (CompVolume.vol cv)
                       color (CompColor.col cc)
                       eidx (ECS.Entity.index &e)
-                      aslot (CritterSystem.amoeba-slot-by-idx state eidx)
-                      hslot (if (>= aslot 0) -1 (EnemySystem.hopper-slot-by-idx state eidx))
-                      mslot (if (or (>= aslot 0) (>= hslot 0)) -1 (MancerSystem.mancer-slot-by-idx state eidx))]
+                      aslot (ActorSystem.slot-by-idx state eidx)
+                      akind (if (>= aslot 0) @(Array.unsafe-nth kd aslot) 0)]
                   (do
                     (when (< num-entities 256)
                       (do
@@ -143,7 +139,7 @@
                     (Array.aset! entities-data (+ idx 9) (Double.to-float @(Vector3.y color)))
                     (Array.aset! entities-data (+ idx 10) (Double.to-float @(Vector3.z color)))
                     (Array.aset! entities-data (+ idx 11) 1.0f)
-                    (if (>= aslot 0)
+                    (if (= akind ActorKind.SLIME)
                       ;; Pack Ditto-Amoeba smin pseudopod / pinching mitosis dumbbell!
                       (match-ref vol
                         (Volume.Ball s)
@@ -157,78 +153,70 @@
                               (Array.aset! entities-data (+ idx 1) (Double.to-float @(Vector3.y (Sphere.center s))))
                               (Array.aset! entities-data (+ idx 2) (Double.to-float @(Vector3.z (Sphere.center s))))
                               (Array.aset! entities-data (+ idx 3) (if (= ast 2) 3.0f 2.0f))
-                              (Array.aset! entities-data (+ idx 4) @(Array.unsafe-nth a-pod b3))
-                              (Array.aset! entities-data (+ idx 5) @(Array.unsafe-nth a-pod (+ b3 1)))
-                              (Array.aset! entities-data (+ idx 6) @(Array.unsafe-nth a-pod (+ b3 2)))
+                              (Array.aset! entities-data (+ idx 4) @(Array.unsafe-nth a-veca b3))
+                              (Array.aset! entities-data (+ idx 5) @(Array.unsafe-nth a-veca (+ b3 1)))
+                              (Array.aset! entities-data (+ idx 6) @(Array.unsafe-nth a-veca (+ b3 2)))
                               (Array.aset! entities-data (+ idx 7) ar)
                               (Array.aset! entities-data (+ idx 11) (if (= ast 2) (Float.clamp 0.0f 1.0f (/ at 1.32f)) af))))
                         _ ())
-                      (if (>= hslot 0)
+                      (if (= akind ActorKind.HOPPER)
                         ;; Pack camouflaged Cave Hopper squat spheroid + front eyespot facing + crimson hit-flash!
                         (match-ref vol
                           (Volume.Ball s)
-                            (let [hr @(Array.unsafe-nth h-rad hslot)
-                                  hf @(Array.unsafe-nth h-flash hslot)
-                                  hb3 (* hslot 3)]
+                            (let [hr @(Array.unsafe-nth a-rad aslot)
+                                  hf @(Array.unsafe-nth a-flash aslot)
+                                  hb3 (* aslot 3)]
                               (do
                                 (Array.aset! entities-data (+ idx 0) (Double.to-float @(Vector3.x (Sphere.center s))))
                                 (Array.aset! entities-data (+ idx 1) (Double.to-float @(Vector3.y (Sphere.center s))))
                                 (Array.aset! entities-data (+ idx 2) (Double.to-float @(Vector3.z (Sphere.center s))))
                                 (Array.aset! entities-data (+ idx 3) 4.0f)
-                                (Array.aset! entities-data (+ idx 4) @(Array.unsafe-nth h-dir hb3))
-                                (Array.aset! entities-data (+ idx 5) @(Array.unsafe-nth h-dir (+ hb3 1)))
-                                (Array.aset! entities-data (+ idx 6) @(Array.unsafe-nth h-dir (+ hb3 2)))
+                                (Array.aset! entities-data (+ idx 4) @(Array.unsafe-nth a-dir hb3))
+                                (Array.aset! entities-data (+ idx 5) @(Array.unsafe-nth a-dir (+ hb3 1)))
+                                (Array.aset! entities-data (+ idx 6) @(Array.unsafe-nth a-dir (+ hb3 2)))
                                 (Array.aset! entities-data (+ idx 7) hr)
                                 (Array.aset! entities-data (+ idx 11) hf)))
                           _ ())
-                        (if (>= mslot 0)
+                        (if (= akind ActorKind.MANCER)
                           ;; Pack Phase Bender (`5..7`) or Geometric Lawmancer (`8.0 + lawA + lawB*0.1`, with polarity in extents_rad.y)!
                           (match-ref vol
                             (Volume.Ball s)
-                              (let [mr @(Array.unsafe-nth mn-rad mslot)
-                                    mf @(Array.unsafe-nth mn-flash mslot)
-                                    mmat @(Array.unsafe-nth mn-mat mslot)
+                              (let [mr @(Array.unsafe-nth a-rad aslot)
+                                    mf @(Array.unsafe-nth a-flash aslot)
+                                    mmat @(Array.unsafe-nth a-hmat aslot)
                                     is-law? (>= mmat 768.5f)
                                     la (if is-law? (MancerSystem.law-a-of mmat) 0)
                                     lb (if is-law? (MancerSystem.law-b-of mmat) 0)
                                     mtype (if is-law?
                                             (+ 8.0f (+ (Float.from-int la) (* (Float.from-int lb) 0.1f)))
                                             (+ 5.0f (Float.from-int (Materials.phase-of mmat))))
-                                    mb3 (* mslot 3)
+                                    mb3 (* aslot 3)
                                     dy-or-pol (if is-law?
-                                                (if (>= @(Array.unsafe-nth mn-trap mslot) 0.0f) 1.0f -1.0f)
-                                                @(Array.unsafe-nth mn-dir (+ mb3 1)))]
+                                                (if (>= @(Array.unsafe-nth a-cd2 aslot) 0.0f) 1.0f -1.0f)
+                                                @(Array.unsafe-nth a-dir (+ mb3 1)))]
                                 (do
                                   (Array.aset! entities-data (+ idx 0) (Double.to-float @(Vector3.x (Sphere.center s))))
                                   (Array.aset! entities-data (+ idx 1) (Double.to-float @(Vector3.y (Sphere.center s))))
                                   (Array.aset! entities-data (+ idx 2) (Double.to-float @(Vector3.z (Sphere.center s))))
                                   (Array.aset! entities-data (+ idx 3) mtype)
-                                  (Array.aset! entities-data (+ idx 4) @(Array.unsafe-nth mn-dir mb3))
+                                  (Array.aset! entities-data (+ idx 4) @(Array.unsafe-nth a-dir mb3))
                                   (Array.aset! entities-data (+ idx 5) dy-or-pol)
-                                  (Array.aset! entities-data (+ idx 6) @(Array.unsafe-nth mn-dir (+ mb3 2)))
+                                  (Array.aset! entities-data (+ idx 6) @(Array.unsafe-nth a-dir (+ mb3 2)))
                                   (Array.aset! entities-data (+ idx 7) mr)
                                   (Array.aset! entities-data (+ idx 11) mf)))
                             _ ())
-                          (match-ref vol
-                            (Volume.Ball s)
-                              (let [egen (ECS.Entity.generation &e)
-                                    is-match? (EditingSystem.match-entity? state eidx egen)
-                                    oslot (MancerSystem.orb-slot-by-idx state eidx)
-                                    is-fluid-orb? (and (>= oslot 0) (Materials.fluid? (MancerSystem.orb-mat-at state oslot)))
-                                    eid-i (Int.abs (Long.to-int (Uint64.to-long eidx)))
-                                    cr (Double.to-float @(Vector3.x color))
-                                    cg (Double.to-float @(Vector3.y color))
-                                    cb-c (Double.to-float @(Vector3.z color))
-                                    peak-c (MancerSystem.fmax cr (MancerSystem.fmax cg cb-c))
-                                    arch-id (if (> peak-c 0.92f)
-                                              (if (= (Int.mod eid-i 3) 0) 2.0f 3.0f)
-                                              (+ 2.0f (Float.from-int (Int.mod eid-i 3))))
-                                    frac-s (+ 0.02f (* (Float.from-int (Int.mod (+ (* eid-i 37) 13) 60)) 0.015f))
-                                    qx-f 0.0f
-                                    qy-f 0.0f
-                                    qz-f 0.0f]
-                                (do
-                                  (when (not (or is-match? is-fluid-orb?))
+                          (if (= akind ActorKind.CANISTER)
+                            ;; Pack 6-DOF Analytical SDF Pressurized Steel Canister (`pos_type.w = 16.0`, `extents = q_xyz`, `color.a = strain`)!
+                            (match-ref vol
+                              (Volume.Ball s)
+                                (let [cr @(Array.unsafe-nth a-rad aslot)
+                                      strain (Float.clamp 0.0f 1.0f
+                                               (ActorSystem.fmax @(Array.unsafe-nth a-cd2 aslot)
+                                                                 (* @(Array.unsafe-nth a-flash aslot) 0.35f)))
+                                      qx-c 0.0f
+                                      qy-c 0.0f
+                                      qz-c 0.0f]
+                                  (do
                                     (let [cb-opt (the (Maybe CompBody) (get-component ecs &e))]
                                       (match cb-opt
                                         (Maybe.Nothing) ()
@@ -239,51 +227,94 @@
                                                 raw-qz (Double.to-float @(Quaternion.z q))
                                                 raw-qw (Double.to-float @(Quaternion.w q))
                                                 sgn (if (< raw-qw 0.0f) -1.0f 1.0f)]
-                                            (if (and (>= oslot 0) (> (Float.abs raw-qw) 0.998f))
-                                              ;; Telekinetically orbited solid shard: slow arcane spin in the Ecomancer's halo!
-                                              (let [ang (+ (* (Float.from-int fc) 0.028f) (* (Float.from-int oslot) 1.7f))
-                                                    sh (MancerSystem.fsin ang)
-                                                    ax-x (MancerSystem.fsin (* (Float.from-int (+ oslot 1)) 2.1f))
-                                                    ax-y (MancerSystem.fcos (* (Float.from-int (+ oslot 2)) 1.3f))
-                                                    ax-z (MancerSystem.fsin (* (Float.from-int (+ oslot 3)) 3.7f))
-                                                    alen (Float.sqrt (+ (+ (* ax-x ax-x) (* ax-y ax-y)) (* ax-z ax-z)))
-                                                    inv-a (if (> alen 0.01f) (/ 1.0f alen) 1.0f)
-                                                    ch-sgn (if (< (MancerSystem.fcos ang) 0.0f) (- 0.0f inv-a) inv-a)]
+                                            (do
+                                              (set! qx-c (* raw-qx sgn))
+                                              (set! qy-c (* raw-qy sgn))
+                                              (set! qz-c (* raw-qz sgn))))))
+                                    (Array.aset! entities-data (+ idx 0) (Double.to-float @(Vector3.x (Sphere.center s))))
+                                    (Array.aset! entities-data (+ idx 1) (Double.to-float @(Vector3.y (Sphere.center s))))
+                                    (Array.aset! entities-data (+ idx 2) (Double.to-float @(Vector3.z (Sphere.center s))))
+                                    (Array.aset! entities-data (+ idx 3) 16.0f)
+                                    (Array.aset! entities-data (+ idx 4) qx-c)
+                                    (Array.aset! entities-data (+ idx 5) qy-c)
+                                    (Array.aset! entities-data (+ idx 6) qz-c)
+                                    (Array.aset! entities-data (+ idx 7) cr)
+                                    (Array.aset! entities-data (+ idx 11) strain)))
+                              _ ())
+                            (match-ref vol
+                              (Volume.Ball s)
+                                (let [is-match? (= akind ActorKind.MATCH)
+                                      is-orb? (= akind ActorKind.ORB)
+                                      is-fluid-orb? (and is-orb? (Materials.fluid? @(Array.unsafe-nth a-cmat aslot)))
+                                      eid-i (Int.abs (Long.to-int (Uint64.to-long eidx)))
+                                      cr (Double.to-float @(Vector3.x color))
+                                      cg (Double.to-float @(Vector3.y color))
+                                      cb-c (Double.to-float @(Vector3.z color))
+                                      peak-c (MancerSystem.fmax cr (MancerSystem.fmax cg cb-c))
+                                      arch-id (if (> peak-c 0.92f)
+                                                (if (= (Int.mod eid-i 3) 0) 2.0f 3.0f)
+                                                (+ 2.0f (Float.from-int (Int.mod eid-i 3))))
+                                      frac-s (+ 0.02f (* (Float.from-int (Int.mod (+ (* eid-i 37) 13) 60)) 0.015f))
+                                      qx-f 0.0f
+                                      qy-f 0.0f
+                                      qz-f 0.0f]
+                                  (do
+                                    (when (not (or is-match? is-fluid-orb?))
+                                      (let [cb-opt (the (Maybe CompBody) (get-component ecs &e))]
+                                        (match cb-opt
+                                          (Maybe.Nothing) ()
+                                          (Maybe.Just cb-ent)
+                                            (let [q (RigidBody.rotation (CompBody.rb &cb-ent))
+                                                  raw-qx (Double.to-float @(Quaternion.x q))
+                                                  raw-qy (Double.to-float @(Quaternion.y q))
+                                                  raw-qz (Double.to-float @(Quaternion.z q))
+                                                  raw-qw (Double.to-float @(Quaternion.w q))
+                                                  sgn (if (< raw-qw 0.0f) -1.0f 1.0f)]
+                                              (if (and is-orb? (> (Float.abs raw-qw) 0.998f))
+                                                ;; Telekinetically orbited solid shard: slow arcane spin in the Ecomancer's halo!
+                                                (let [ang (+ (* (Float.from-int fc) 0.028f) (* (Float.from-int aslot) 1.7f))
+                                                      sh (MancerSystem.fsin ang)
+                                                      ax-x (MancerSystem.fsin (* (Float.from-int (+ aslot 1)) 2.1f))
+                                                      ax-y (MancerSystem.fcos (* (Float.from-int (+ aslot 2)) 1.3f))
+                                                      ax-z (MancerSystem.fsin (* (Float.from-int (+ aslot 3)) 3.7f))
+                                                      alen (Float.sqrt (+ (+ (* ax-x ax-x) (* ax-y ax-y)) (* ax-z ax-z)))
+                                                      inv-a (if (> alen 0.01f) (/ 1.0f alen) 1.0f)
+                                                      ch-sgn (if (< (MancerSystem.fcos ang) 0.0f) (- 0.0f inv-a) inv-a)]
+                                                  (do
+                                                    (set! qx-f (* ax-x (* sh ch-sgn)))
+                                                    (set! qy-f (* ax-y (* sh ch-sgn)))
+                                                    (set! qz-f (* ax-z (* sh ch-sgn)))))
                                                 (do
-                                                  (set! qx-f (* ax-x (* sh ch-sgn)))
-                                                  (set! qy-f (* ax-y (* sh ch-sgn)))
-                                                  (set! qz-f (* ax-z (* sh ch-sgn)))))
-                                              (do
-                                                (set! qx-f (* raw-qx sgn))
-                                                (set! qy-f (* raw-qy sgn))
-                                                (set! qz-f (* raw-qz sgn))))))))
-                                  (Array.aset! entities-data (+ idx 0) (Double.to-float @(Vector3.x (Sphere.center s))))
-                                  (Array.aset! entities-data (+ idx 1) (Double.to-float @(Vector3.y (Sphere.center s))))
-                                  (Array.aset! entities-data (+ idx 2) (Double.to-float @(Vector3.z (Sphere.center s))))
-                                  (Array.aset! entities-data (+ idx 3) 0.0f)
-                                  (Array.aset! entities-data (+ idx 4) qx-f)
-                                  (Array.aset! entities-data (+ idx 5) qy-f)
-                                  (Array.aset! entities-data (+ idx 6) qz-f)
-                                  (Array.aset! entities-data (+ idx 7) (Double.to-float @(Sphere.radius s)))
-                                  (Array.aset! entities-data (+ idx 11) (if (or is-match? is-fluid-orb?) 1.0f (+ arch-id frac-s)))))
-                            (Volume.Box aabb)
-                              (let [vmin (AABB.min aabb)
-                                    vmax (AABB.max aabb)
-                                    cx (/ (+ @(Vector3.x vmin) @(Vector3.x vmax)) 2.0)
-                                    cy (/ (+ @(Vector3.y vmin) @(Vector3.y vmax)) 2.0)
-                                    cz (/ (+ @(Vector3.z vmin) @(Vector3.z vmax)) 2.0)
-                                    ex (/ (- @(Vector3.x vmax) @(Vector3.x vmin)) 2.0)
-                                    ey (/ (- @(Vector3.y vmax) @(Vector3.y vmin)) 2.0)
-                                    ez (/ (- @(Vector3.z vmax) @(Vector3.z vmin)) 2.0)]
-                                (do
-                                  (Array.aset! entities-data (+ idx 0) (Double.to-float cx))
-                                  (Array.aset! entities-data (+ idx 1) (Double.to-float cy))
-                                  (Array.aset! entities-data (+ idx 2) (Double.to-float cz))
-                                  (Array.aset! entities-data (+ idx 3) 1.0f)
-                                  (Array.aset! entities-data (+ idx 4) (Double.to-float ex))
-                                  (Array.aset! entities-data (+ idx 5) (Double.to-float ey))
-                                  (Array.aset! entities-data (+ idx 6) (Double.to-float ez))
-                                  (Array.aset! entities-data (+ idx 7) 0.0f)))))))
+                                                  (set! qx-f (* raw-qx sgn))
+                                                  (set! qy-f (* raw-qy sgn))
+                                                  (set! qz-f (* raw-qz sgn))))))))
+                                    (Array.aset! entities-data (+ idx 0) (Double.to-float @(Vector3.x (Sphere.center s))))
+                                    (Array.aset! entities-data (+ idx 1) (Double.to-float @(Vector3.y (Sphere.center s))))
+                                    (Array.aset! entities-data (+ idx 2) (Double.to-float @(Vector3.z (Sphere.center s))))
+                                    (Array.aset! entities-data (+ idx 3) 0.0f)
+                                    (Array.aset! entities-data (+ idx 4) qx-f)
+                                    (Array.aset! entities-data (+ idx 5) qy-f)
+                                    (Array.aset! entities-data (+ idx 6) qz-f)
+                                    (Array.aset! entities-data (+ idx 7) (Double.to-float @(Sphere.radius s)))
+                                    (Array.aset! entities-data (+ idx 11) (if (or is-match? is-fluid-orb?) 1.0f (+ arch-id frac-s)))))
+                              (Volume.Box aabb)
+                                (let [vmin (AABB.min aabb)
+                                      vmax (AABB.max aabb)
+                                      cx (/ (+ @(Vector3.x vmin) @(Vector3.x vmax)) 2.0)
+                                      cy (/ (+ @(Vector3.y vmin) @(Vector3.y vmax)) 2.0)
+                                      cz (/ (+ @(Vector3.z vmin) @(Vector3.z vmax)) 2.0)
+                                      ex (/ (- @(Vector3.x vmax) @(Vector3.x vmin)) 2.0)
+                                      ey (/ (- @(Vector3.y vmax) @(Vector3.y vmin)) 2.0)
+                                      ez (/ (- @(Vector3.z vmax) @(Vector3.z vmin)) 2.0)]
+                                  (do
+                                    (Array.aset! entities-data (+ idx 0) (Double.to-float cx))
+                                    (Array.aset! entities-data (+ idx 1) (Double.to-float cy))
+                                    (Array.aset! entities-data (+ idx 2) (Double.to-float cz))
+                                    (Array.aset! entities-data (+ idx 3) 1.0f)
+                                    (Array.aset! entities-data (+ idx 4) (Double.to-float ex))
+                                    (Array.aset! entities-data (+ idx 5) (Double.to-float ey))
+                                    (Array.aset! entities-data (+ idx 6) (Double.to-float ez))
+                                    (Array.aset! entities-data (+ idx 7) 0.0f))))))))
                     (set! num-entities (+ num-entities 1))))))
             (EngineState.set-fsi-count! state (if (< num-entities 256) num-entities 256))
             (Array.aset! uniforms UniformOffsets.ENTITY-COUNT (Float.from-int num-entities))
@@ -298,21 +329,14 @@
 
             (let [rig (EngineState.rig state)
                   wb (EngineState.wands state)
-                  mb (EngineState.matches state)
                   rslot @(RigBelt.slot rig)
                   stance @(RigBelt.stance rig)
                   at @(RigBelt.active-tank rig)
                   holding? (> (Uint64.to-long @(RigBelt.grab-idx rig)) 0l)
                   gmat @(RigBelt.grab-mat rig)
-                  held-elem (if (and (>= gmat 4000.0f) (< gmat 5000.0f))
-                              (- gmat 4000.0f)
-                              (if (and (>= gmat 3000.0f) (< gmat 4000.0f))
-                                (- gmat 3000.0f)
-                                (if (and (>= gmat 2000.0f) (< gmat 3000.0f))
-                                  (- gmat 2000.0f)
-                                  (if (and (>= gmat 1000.0f) (< gmat 2000.0f))
-                                    (- gmat 1000.0f)
-                                    gmat))))
+                  held-elem (if (and (>= gmat 1000.0f) (< gmat 6000.0f))
+                              (Float.from-int (Int.mod (Float.round gmat) 1000))
+                              gmat)
                   wcnt (let [wc @(WandBelt.wand-count wb)] (if (< wc 1) 1 (if (> wc 3) 3 wc)))
                   widx (Int.mod @(WandBelt.idx wb) wcnt)
                   active-wid (if (= stance 2) (+ 8 @(WandBelt.staff-idx wb)) widx)
@@ -349,24 +373,38 @@
                 (Array.aset! uniforms 62 act-mat)
                 (Array.aset! uniforms 63 (Float.from-int rslot))
 
-                (let [m-life (MatchBook.life mb)
-                      m-pos (MatchBook.pos mb)
+                ;; Dynamic 8-slot Match Probe & GPU Ignition Scheduler (`uniforms.matches[0..7]`)
+                (let [a-hp (ActorBank.hp ab)
                       vq (EngineState.voxels state)
                       vcnt @(VoxelQueue.count vq)
                       vpos (VoxelQueue.pos vq)
-                      vact (VoxelQueue.act vq)]
+                      vact (VoxelQueue.act vq)
+                      mi 0]
                   (do
-                    (for [mi 0 8]
-                      (let [u-base (+ UniformOffsets.MATCHES (* mi 4))
-                            p-base (* mi 3)
-                            ml @(Array.unsafe-nth m-life mi)
-                            m-norm (if (> ml 0.0f) (Float.clamp 0.0f 1.0f (/ ml 14.0f)) 0.0f)]
+                    (for [mslot 0 MAX-ACTORS]
+                      (when (and (< mi 8)
+                                 (and @(Array.unsafe-nth al mslot)
+                                      (and (= @(Array.unsafe-nth kd mslot) ActorKind.MATCH)
+                                           (and (ActorSystem.has-flag? ab mslot ActorFlags.BURNING)
+                                                (> @(Array.unsafe-nth a-hp mslot) 0.0f)))))
+                        (let [u-base (+ UniformOffsets.MATCHES (* mi 4))
+                              b3 (* mslot 3)
+                              m-norm (Float.clamp 0.01f 1.0f (/ @(Array.unsafe-nth a-hp mslot) 14.0f))]
+                          (do
+                            (Array.aset! a-pslot mslot mi)
+                            (Array.aset! uniforms u-base @(Array.unsafe-nth a-veca b3))
+                            (Array.aset! uniforms (+ u-base 1) @(Array.unsafe-nth a-veca (+ b3 1)))
+                            (Array.aset! uniforms (+ u-base 2) @(Array.unsafe-nth a-veca (+ b3 2)))
+                            (Array.aset! uniforms (+ u-base 3) m-norm)
+                            (set! mi (+ mi 1))))))
+                    (for [zm mi 8]
+                      (let [u-base (+ UniformOffsets.MATCHES (* zm 4))]
                         (do
-                          (Array.aset! uniforms u-base @(Array.unsafe-nth m-pos p-base))
-                          (Array.aset! uniforms (+ u-base 1) @(Array.unsafe-nth m-pos (+ p-base 1)))
-                          (Array.aset! uniforms (+ u-base 2) @(Array.unsafe-nth m-pos (+ p-base 2)))
-                          (Array.aset! uniforms (+ u-base 3) m-norm))))
-                    (Array.aset! uniforms UniformOffsets.MATCH-INFO (Float.from-int @(MatchBook.lit-count mb)))
+                          (Array.aset! uniforms u-base 0.0f)
+                          (Array.aset! uniforms (+ u-base 1) 0.0f)
+                          (Array.aset! uniforms (+ u-base 2) 0.0f)
+                          (Array.aset! uniforms (+ u-base 3) 0.0f))))
+                    (Array.aset! uniforms UniformOffsets.MATCH-INFO (Float.from-int mi))
                     (Array.aset! uniforms 97 act-fill)
                     (Array.aset! uniforms 98 (Float.from-int vcnt))
                     (Array.aset! uniforms 99 0.0f)
@@ -376,7 +414,7 @@
                         (Array.aset! uniforms (+ UniformOffsets.VOX-POS vi) @(Array.unsafe-nth vpos vi))
                         (Array.aset! uniforms (+ UniformOffsets.VOX-ACT vi) @(Array.unsafe-nth vact vi))))))
 
-                ;; 16-slot Ditto-Amoeba chemoreception & 3D GI light emitters (+ glowing Ecomancer crowns & orbs!)
+                ;; Dynamic 16-slot Slime Chemoreception & 3D GI Light Scheduler (`SLIME` -> `MANCER` -> `ORB` -> cooking `CANISTER`)!
                 (Array.aset! uniforms UniformOffsets.CRITTER-POS 0.0f)
                 (Array.aset! uniforms 101 0.0f)
                 (Array.aset! uniforms 102 0.0f)
@@ -384,219 +422,208 @@
                 (Array.aset! uniforms UniformOffsets.CRITTER-ACTION 0.0f)
                 (Array.aset! uniforms 105 0.0f)
                 (Array.aset! uniforms 106 0.0f)
-                (let [a-alive (CritterBank.alive cbank)
-                      a-idx (CritterBank.idx cbank)
-                      a-gen (CritterBank.gen cbank)
-                      a-mat (CritterBank.mat cbank)
-                      mn-state (MancerBank.state mbank)
-                      o-state (MancerBank.orb-state mbank)
-                      o-idx (MancerBank.orb-idx mbank)
-                      o-gen (MancerBank.orb-gen mbank)
-                      o-mat (MancerBank.orb-mat mbank)
-                      mancer-cur 0
-                      orb-cur 0
+                (let [lk 0
                       glow-mask 0
                       bit-val 1]
                   (do
-                    (for [ak 0 16]
-                      (let [l-base (+ UniformOffsets.CRITTER-LIGHTS (* ak 4))
-                            c-base (+ UniformOffsets.CRITTER-COLORS (* ak 4))]
-                        (do
-                          (if (not @(Array.unsafe-nth a-alive ak))
-                            (do
-                              (while (and (< mancer-cur 4) (not @(Array.unsafe-nth mn-alive mancer-cur)))
-                                (set! mancer-cur (+ mancer-cur 1)))
-                              (if (< mancer-cur 4)
-                                (let [mk mancer-cur
-                                      ment (ECS.Entity.init (Handle.init @(Array.unsafe-nth mn-idx mk) @(Array.unsafe-nth mn-gen mk)))
-                                      mcb-opt (the (Maybe CompBody) (get-component ecs &ment))]
-                                  (do
-                                    (set! mancer-cur (+ mancer-cur 1))
-                                    (match mcb-opt
-                                      (Maybe.Nothing)
-                                        (do
-                                          (Array.aset! uniforms l-base 0.0f)
-                                          (Array.aset! uniforms (+ l-base 1) 0.0f)
-                                          (Array.aset! uniforms (+ l-base 2) 0.0f)
-                                          (Array.aset! uniforms (+ l-base 3) 0.0f)
-                                          (Array.aset! uniforms c-base 0.0f)
-                                          (Array.aset! uniforms (+ c-base 1) 0.0f)
-                                          (Array.aset! uniforms (+ c-base 2) 0.0f)
-                                          (Array.aset! uniforms (+ c-base 3) 0.0f))
-                                      (Maybe.Just mcb)
-                                        (let [mpos (RigidBody.position (CompBody.rb &mcb))
-                                              mmat @(Array.unsafe-nth mn-mat mk)
-                                              mst @(Array.unsafe-nth mn-state mk)
-                                              is-law? (>= mmat 768.5f)
-                                              pol (if (>= @(Array.unsafe-nth mn-trap mk) 0.0f) 1.0f -1.0f)
-                                              mb3 (* mk 3)
-                                              beam-fwd (if (and (not is-law?) (= mst 2)) 2.2f 0.0f)
-                                              gain (if (= mst 2) 1.35 0.75)
-                                              lcol (if is-law?
-                                                     (MancerSystem.law-gi-emission mmat pol)
-                                                     (let [scol (Materials.slime-color mmat 0)
-                                                           gi (Materials.gi-emission mmat 0 0.92f)]
-                                                       (Vector3.init (+ (* @(Vector3.x &scol) gain) (* @(Vector3.x &gi) gain))
-                                                                     (+ (* @(Vector3.y &scol) gain) (* @(Vector3.y &gi) gain))
-                                                                     (+ (* @(Vector3.z &scol) gain) (* @(Vector3.z &gi) gain)))))
-                                              lr (Double.to-float @(Vector3.x &lcol))
-                                              lg (Double.to-float @(Vector3.y &lcol))
-                                              lb (Double.to-float @(Vector3.z &lcol))]
-                                          (do
-                                            (set! glow-mask (+ glow-mask bit-val))
-                                            (Array.aset! uniforms l-base (+ (Double.to-float @(Vector3.x mpos)) (* @(Array.unsafe-nth mn-dir mb3) beam-fwd)))
-                                            (Array.aset! uniforms (+ l-base 1) (+ (Double.to-float (+ @(Vector3.y mpos) (if is-law? 0.35 1.05))) (* @(Array.unsafe-nth mn-dir (+ mb3 1)) beam-fwd)))
-                                            (Array.aset! uniforms (+ l-base 2) (+ (Double.to-float @(Vector3.z mpos)) (* @(Array.unsafe-nth mn-dir (+ mb3 2)) beam-fwd)))
-                                            (Array.aset! uniforms (+ l-base 3) -1.0f)
-                                            (Array.aset! uniforms c-base lr)
-                                            (Array.aset! uniforms (+ c-base 1) lg)
-                                            (Array.aset! uniforms (+ c-base 2) lb)
-                                            (Array.aset! uniforms (+ c-base 3) (if is-law? 1.35f (if (= mst 2) 1.05f 0.76f))))))))
+                    ;; 1. Live `SLIME` actors get priority on `CRITTER-LIGHTS` so chemoreception/smell probes service them!
+                    (for [slot 0 MAX-ACTORS]
+                      (when (and (< lk 16)
+                                 (and @(Array.unsafe-nth al slot) (= @(Array.unsafe-nth kd slot) ActorKind.SLIME)))
+                        (let [aent (ECS.Entity.init (Handle.init @(Array.unsafe-nth a-idx slot) @(Array.unsafe-nth a-gen slot)))
+                              acb-opt (the (Maybe CompBody) (get-component ecs &aent))]
+                          (match acb-opt
+                            (Maybe.Nothing) ()
+                            (Maybe.Just acb)
+                              (let [apos (RigidBody.position (CompBody.rb &acb))
+                                    amat @(Array.unsafe-nth a-cmat slot)
+                                    af @(Array.unsafe-nth a-fill slot)
+                                    ar @(Array.unsafe-nth a-rad slot)
+                                    ast @(Array.unsafe-nth a-state slot)
+                                    gi (Materials.gi-emission amat ast af)
+                                    gi-sum (+ (+ @(Vector3.x &gi) @(Vector3.y &gi)) @(Vector3.z &gi))
+                                    l-base (+ UniformOffsets.CRITTER-LIGHTS (* lk 4))
+                                    c-base (+ UniformOffsets.CRITTER-COLORS (* lk 4))]
                                 (do
-                                  (while (and (< orb-cur 20) (<= @(Array.unsafe-nth o-state orb-cur) 0))
-                                    (set! orb-cur (+ orb-cur 1)))
-                                  (if (< orb-cur 20)
-                                    (let [ok orb-cur
-                                          ost @(Array.unsafe-nth o-state ok)
-                                          oent (ECS.Entity.init (Handle.init @(Array.unsafe-nth o-idx ok) @(Array.unsafe-nth o-gen ok)))
-                                          ocb-opt (the (Maybe CompBody) (get-component ecs &oent))]
-                                      (do
-                                        (set! orb-cur (+ orb-cur 1))
-                                        (match ocb-opt
-                                          (Maybe.Nothing)
-                                            (do
-                                              (Array.aset! uniforms l-base 0.0f)
-                                              (Array.aset! uniforms (+ l-base 1) 0.0f)
-                                              (Array.aset! uniforms (+ l-base 2) 0.0f)
-                                              (Array.aset! uniforms (+ l-base 3) 0.0f)
-                                              (Array.aset! uniforms c-base 0.0f)
-                                              (Array.aset! uniforms (+ c-base 1) 0.0f)
-                                              (Array.aset! uniforms (+ c-base 2) 0.0f)
-                                              (Array.aset! uniforms (+ c-base 3) 0.0f))
-                                          (Maybe.Just ocb)
-                                            (let [opos (RigidBody.position (CompBody.rb &ocb))
-                                                  omat @(Array.unsafe-nth o-mat ok)
-                                                  scol (Materials.slime-color omat 0)
-                                                  gi (Materials.gi-emission omat 0 0.90f)
-                                                  ogain (if (= ost 3) 1.05 0.68)
-                                                  lr (Double.to-float (+ (* @(Vector3.x &scol) ogain) (* @(Vector3.x &gi) ogain)))
-                                                  lg (Double.to-float (+ (* @(Vector3.y &scol) ogain) (* @(Vector3.y &gi) ogain)))
-                                                  lb (Double.to-float (+ (* @(Vector3.z &scol) ogain) (* @(Vector3.z &gi) ogain)))]
-                                              (do
-                                                (set! glow-mask (+ glow-mask bit-val))
-                                                (Array.aset! uniforms l-base (Double.to-float @(Vector3.x opos)))
-                                                (Array.aset! uniforms (+ l-base 1) (Double.to-float @(Vector3.y opos)))
-                                                (Array.aset! uniforms (+ l-base 2) (Double.to-float @(Vector3.z opos)))
-                                                (Array.aset! uniforms (+ l-base 3) -1.0f)
-                                                (Array.aset! uniforms c-base lr)
-                                                (Array.aset! uniforms (+ c-base 1) lg)
-                                                (Array.aset! uniforms (+ c-base 2) lb)
-                                                (Array.aset! uniforms (+ c-base 3) (if (= ost 3) 0.88f 0.58f)))))))
-                                    (do
-                                      (Array.aset! uniforms l-base 0.0f)
-                                      (Array.aset! uniforms (+ l-base 1) 0.0f)
-                                      (Array.aset! uniforms (+ l-base 2) 0.0f)
-                                      (Array.aset! uniforms (+ l-base 3) 0.0f)
-                                      (Array.aset! uniforms c-base 0.0f)
-                                      (Array.aset! uniforms (+ c-base 1) 0.0f)
-                                      (Array.aset! uniforms (+ c-base 2) 0.0f)
-                                      (Array.aset! uniforms (+ c-base 3) 0.0f))))))
+                                  (Array.aset! a-pslot slot lk)
+                                  (when (> gi-sum 0.12)
+                                    (set! glow-mask (+ glow-mask bit-val)))
+                                  (Array.aset! uniforms l-base (Double.to-float @(Vector3.x apos)))
+                                  (Array.aset! uniforms (+ l-base 1) (Double.to-float @(Vector3.y apos)))
+                                  (Array.aset! uniforms (+ l-base 2) (Double.to-float @(Vector3.z apos)))
+                                  (Array.aset! uniforms (+ l-base 3) (+ 1.0f (Float.from-int (Float.round amat))))
+                                  (Array.aset! uniforms c-base (Double.to-float @(Vector3.x &gi)))
+                                  (Array.aset! uniforms (+ c-base 1) (Double.to-float @(Vector3.y &gi)))
+                                  (Array.aset! uniforms (+ c-base 2) (Double.to-float @(Vector3.z &gi)))
+                                  (Array.aset! uniforms (+ c-base 3) ar)
+                                  (set! lk (+ lk 1))
+                                  (set! bit-val (* bit-val 2))))))))
 
-                            (let [aent (ECS.Entity.init (Handle.init @(Array.unsafe-nth a-idx ak) @(Array.unsafe-nth a-gen ak)))
-                                  acb-opt (the (Maybe CompBody) (get-component ecs &aent))]
-                              (match acb-opt
-                                (Maybe.Nothing)
-                                  (do
-                                    (Array.aset! uniforms (+ l-base 3) 0.0f)
-                                    (Array.aset! uniforms (+ c-base 3) 0.0f))
-                                (Maybe.Just acb)
-                                  (let [apos (RigidBody.position (CompBody.rb &acb))
-                                        amat @(Array.unsafe-nth a-mat ak)
-                                        af @(Array.unsafe-nth a-fill ak)
-                                        ar @(Array.unsafe-nth a-rad ak)
-                                        ast @(Array.unsafe-nth a-state ak)
-                                        gi (Materials.gi-emission amat ast af)
-                                        gi-sum (+ (+ @(Vector3.x &gi) @(Vector3.y &gi)) @(Vector3.z &gi))]
+                    ;; 2. Fill remaining GI light slots with live `MANCER` crowns!
+                    (for [slot 0 MAX-ACTORS]
+                      (when (and (< lk 16)
+                                 (and @(Array.unsafe-nth al slot) (= @(Array.unsafe-nth kd slot) ActorKind.MANCER)))
+                        (let [ment (ECS.Entity.init (Handle.init @(Array.unsafe-nth a-idx slot) @(Array.unsafe-nth a-gen slot)))
+                              mcb-opt (the (Maybe CompBody) (get-component ecs &ment))]
+                          (match mcb-opt
+                            (Maybe.Nothing) ()
+                            (Maybe.Just mcb)
+                              (let [mpos (RigidBody.position (CompBody.rb &mcb))
+                                    mmat @(Array.unsafe-nth a-hmat slot)
+                                    mst @(Array.unsafe-nth a-state slot)
+                                    is-law? (>= mmat 768.5f)
+                                    pol (if (>= @(Array.unsafe-nth a-cd2 slot) 0.0f) 1.0f -1.0f)
+                                    mb3 (* slot 3)
+                                    beam-fwd (if (and (not is-law?) (= mst 2)) 2.2f 0.0f)
+                                    gain (if (= mst 2) 1.35 0.75)
+                                    lcol (if is-law?
+                                           (MancerSystem.law-gi-emission mmat pol)
+                                           (let [scol (Materials.slime-color mmat 0)
+                                                 gi (Materials.gi-emission mmat 0 0.92f)]
+                                             (Vector3.init (+ (* @(Vector3.x &scol) gain) (* @(Vector3.x &gi) gain))
+                                                           (+ (* @(Vector3.y &scol) gain) (* @(Vector3.y &gi) gain))
+                                                           (+ (* @(Vector3.z &scol) gain) (* @(Vector3.z &gi) gain)))))
+                                    l-base (+ UniformOffsets.CRITTER-LIGHTS (* lk 4))
+                                    c-base (+ UniformOffsets.CRITTER-COLORS (* lk 4))]
+                                (do
+                                  (set! glow-mask (+ glow-mask bit-val))
+                                  (Array.aset! uniforms l-base (+ (Double.to-float @(Vector3.x mpos)) (* @(Array.unsafe-nth a-dir mb3) beam-fwd)))
+                                  (Array.aset! uniforms (+ l-base 1) (+ (Double.to-float (+ @(Vector3.y mpos) (if is-law? 0.35 1.05))) (* @(Array.unsafe-nth a-dir (+ mb3 1)) beam-fwd)))
+                                  (Array.aset! uniforms (+ l-base 2) (+ (Double.to-float @(Vector3.z mpos)) (* @(Array.unsafe-nth a-dir (+ mb3 2)) beam-fwd)))
+                                  (Array.aset! uniforms (+ l-base 3) -1.0f)
+                                  (Array.aset! uniforms c-base (Double.to-float @(Vector3.x &lcol)))
+                                  (Array.aset! uniforms (+ c-base 1) (Double.to-float @(Vector3.y &lcol)))
+                                  (Array.aset! uniforms (+ c-base 2) (Double.to-float @(Vector3.z &lcol)))
+                                  (Array.aset! uniforms (+ c-base 3) (if is-law? 1.35f (if (= mst 2) 1.05f 0.76f)))
+                                  (set! lk (+ lk 1))
+                                  (set! bit-val (* bit-val 2))))))))
+
+                    ;; 3. Fill remaining GI light slots with live `ORB`s & cooking/venting `CANISTER`s!
+                    (for [slot 0 MAX-ACTORS]
+                      (when (and (< lk 16) @(Array.unsafe-nth al slot))
+                        (let [k @(Array.unsafe-nth kd slot)
+                              ost @(Array.unsafe-nth a-state slot)
+                              strain @(Array.unsafe-nth a-cd2 slot)]
+                          (when (or (and (= k ActorKind.ORB) (> ost 0))
+                                    (and (= k ActorKind.CANISTER) (or (= ost 1) (> strain 0.15f))))
+                            (let [oent (ECS.Entity.init (Handle.init @(Array.unsafe-nth a-idx slot) @(Array.unsafe-nth a-gen slot)))
+                                  ocb-opt (the (Maybe CompBody) (get-component ecs &oent))]
+                              (match ocb-opt
+                                (Maybe.Nothing) ()
+                                (Maybe.Just ocb)
+                                  (let [opos (RigidBody.position (CompBody.rb &ocb))
+                                        omat @(Array.unsafe-nth a-cmat slot)
+                                        scol (if (= k ActorKind.CANISTER)
+                                               (CanisterSystem.canister-band-color omat)
+                                               (Materials.slime-color omat 0))
+                                        gi (Materials.gi-emission omat 0 0.90f)
+                                        ogain (if (= k ActorKind.CANISTER)
+                                                (+ 0.55 (* 0.85 (Double.from-float strain)))
+                                                (if (= ost 3) 1.05 0.68))
+                                        l-base (+ UniformOffsets.CRITTER-LIGHTS (* lk 4))
+                                        c-base (+ UniformOffsets.CRITTER-COLORS (* lk 4))]
                                     (do
-                                      (when (> gi-sum 0.12)
-                                        (set! glow-mask (+ glow-mask bit-val)))
-                                      (Array.aset! uniforms l-base (Double.to-float @(Vector3.x apos)))
-                                      (Array.aset! uniforms (+ l-base 1) (Double.to-float @(Vector3.y apos)))
-                                      (Array.aset! uniforms (+ l-base 2) (Double.to-float @(Vector3.z apos)))
-                                      (Array.aset! uniforms (+ l-base 3) (+ 1.0f (Float.from-int (Float.round amat))))
-                                      (Array.aset! uniforms c-base (Double.to-float @(Vector3.x &gi)))
-                                      (Array.aset! uniforms (+ c-base 1) (Double.to-float @(Vector3.y &gi)))
-                                      (Array.aset! uniforms (+ c-base 2) (Double.to-float @(Vector3.z &gi)))
-                                      (Array.aset! uniforms (+ c-base 3) ar))))))
-                          (set! bit-val (* bit-val 2)))))
+                                      (set! glow-mask (+ glow-mask bit-val))
+                                      (Array.aset! uniforms l-base (Double.to-float @(Vector3.x opos)))
+                                      (Array.aset! uniforms (+ l-base 1) (Double.to-float @(Vector3.y opos)))
+                                      (Array.aset! uniforms (+ l-base 2) (Double.to-float @(Vector3.z opos)))
+                                      (Array.aset! uniforms (+ l-base 3) -1.0f)
+                                      (Array.aset! uniforms c-base (Double.to-float (+ (* @(Vector3.x &scol) ogain) (* @(Vector3.x &gi) ogain))))
+                                      (Array.aset! uniforms (+ c-base 1) (Double.to-float (+ (* @(Vector3.y &scol) ogain) (* @(Vector3.y &gi) ogain))))
+                                      (Array.aset! uniforms (+ c-base 2) (Double.to-float (+ (* @(Vector3.z &scol) ogain) (* @(Vector3.z &gi) ogain))))
+                                      (Array.aset! uniforms (+ c-base 3) (if (= k ActorKind.CANISTER) 0.92f (if (= ost 3) 0.88f 0.58f)))
+                                      (set! lk (+ lk 1))
+                                      (set! bit-val (* bit-val 2))))))))))
+
+                    (for [zk lk 16]
+                      (let [l-base (+ UniformOffsets.CRITTER-LIGHTS (* zk 4))
+                            c-base (+ UniformOffsets.CRITTER-COLORS (* zk 4))]
+                        (do
+                          (Array.aset! uniforms l-base 0.0f)
+                          (Array.aset! uniforms (+ l-base 1) 0.0f)
+                          (Array.aset! uniforms (+ l-base 2) 0.0f)
+                          (Array.aset! uniforms (+ l-base 3) 0.0f)
+                          (Array.aset! uniforms c-base 0.0f)
+                          (Array.aset! uniforms (+ c-base 1) 0.0f)
+                          (Array.aset! uniforms (+ c-base 2) 0.0f)
+                          (Array.aset! uniforms (+ c-base 3) 0.0f))))
                     (Array.aset! uniforms UniformOffsets.CRITTER-GLOW-MASK (Float.from-int glow-mask))))
 
-                ;; 16-slot Cave Hopper GPU CA contact & SDF line-of-sight probes (`uniforms[748..811]`)
-                (for [hk 0 16]
-                  (let [u-base (+ UniformOffsets.HOPPER-POS (* hk 4))]
-                    (if (not @(Array.unsafe-nth h-alive hk))
-                      (do
-                        (Array.aset! uniforms u-base 0.0f)
-                        (Array.aset! uniforms (+ u-base 1) 0.0f)
-                        (Array.aset! uniforms (+ u-base 2) 0.0f)
-                        (Array.aset! uniforms (+ u-base 3) 0.0f))
-                      (let [hent (ECS.Entity.init (Handle.init @(Array.unsafe-nth h-idx hk) @(Array.unsafe-nth h-gen hk)))
-                            hcb-opt (the (Maybe CompBody) (get-component ecs &hent))]
-                        (match hcb-opt
-                          (Maybe.Nothing)
-                            (do
-                              (Array.aset! uniforms u-base 0.0f)
-                              (Array.aset! uniforms (+ u-base 1) 0.0f)
-                              (Array.aset! uniforms (+ u-base 2) 0.0f)
-                              (Array.aset! uniforms (+ u-base 3) 0.0f))
-                          (Maybe.Just hcb)
-                            (let [hpos (RigidBody.position (CompBody.rb &hcb))]
-                              (do
-                                (Array.aset! uniforms u-base (Double.to-float @(Vector3.x hpos)))
-                                (Array.aset! uniforms (+ u-base 1) (Double.to-float @(Vector3.y hpos)))
-                                (Array.aset! uniforms (+ u-base 2) (Double.to-float @(Vector3.z hpos)))
-                                (Array.aset! uniforms (+ u-base 3) @(Array.unsafe-nth h-rad hk)))))))))
+                ;; Dynamic 16-slot Hazard / LOS / Overpressure Probes (`HOPPER` + `CANISTER` -> `uniforms[748..811]`)!
+                (let [hk 0]
+                  (do
+                    (for [pass 0 2]
+                      (let [want-kind (if (= pass 0) ActorKind.HOPPER ActorKind.CANISTER)]
+                        (for [slot 0 MAX-ACTORS]
+                          (when (and (< hk 16)
+                                     (and @(Array.unsafe-nth al slot) (= @(Array.unsafe-nth kd slot) want-kind)))
+                            (let [hent (ECS.Entity.init (Handle.init @(Array.unsafe-nth a-idx slot) @(Array.unsafe-nth a-gen slot)))
+                                  hcb-opt (the (Maybe CompBody) (get-component ecs &hent))]
+                              (match hcb-opt
+                                (Maybe.Nothing) ()
+                                (Maybe.Just hcb)
+                                  (let [hpos (RigidBody.position (CompBody.rb &hcb))
+                                        u-base (+ UniformOffsets.HOPPER-POS (* hk 4))]
+                                    (do
+                                      (Array.aset! a-pslot slot hk)
+                                      (Array.aset! uniforms u-base (Double.to-float @(Vector3.x hpos)))
+                                      (Array.aset! uniforms (+ u-base 1) (Double.to-float @(Vector3.y hpos)))
+                                      (Array.aset! uniforms (+ u-base 2) (Double.to-float @(Vector3.z hpos)))
+                                      (Array.aset! uniforms (+ u-base 3) @(Array.unsafe-nth a-rad slot))
+                                      (set! hk (+ hk 1))))))))))
+                    (for [zh hk 16]
+                      (let [u-base (+ UniformOffsets.HOPPER-POS (* zh 4))]
+                        (do
+                          (Array.aset! uniforms u-base 0.0f)
+                          (Array.aset! uniforms (+ u-base 1) 0.0f)
+                          (Array.aset! uniforms (+ u-base 2) 0.0f)
+                          (Array.aset! uniforms (+ u-base 3) 0.0f))))))
 
-                ;; 4-slot Ecomancer GPU 20-ray 3D supply scanner & LOS probes (`uniforms[812..843]`)
-                (for [mk 0 4]
-                  (let [p-base (+ UniformOffsets.MANCER-POS (* mk 4))
-                        m-base (+ UniformOffsets.MANCER-MAT (* mk 4))]
-                    (if (not @(Array.unsafe-nth mn-alive mk))
-                      (do
-                        (Array.aset! uniforms p-base 0.0f)
-                        (Array.aset! uniforms (+ p-base 1) 0.0f)
-                        (Array.aset! uniforms (+ p-base 2) 0.0f)
-                        (Array.aset! uniforms (+ p-base 3) 0.0f)
-                        (Array.aset! uniforms m-base 0.0f)
-                        (Array.aset! uniforms (+ m-base 1) 0.0f)
-                        (Array.aset! uniforms (+ m-base 2) 0.0f)
-                        (Array.aset! uniforms (+ m-base 3) 0.0f))
-                      (let [ment (ECS.Entity.init (Handle.init @(Array.unsafe-nth mn-idx mk) @(Array.unsafe-nth mn-gen mk)))
-                            mcb-opt (the (Maybe CompBody) (get-component ecs &ment))]
-                        (match mcb-opt
-                          (Maybe.Nothing)
-                            (do
-                              (Array.aset! uniforms p-base 0.0f)
-                              (Array.aset! uniforms (+ p-base 1) 0.0f)
-                              (Array.aset! uniforms (+ p-base 2) 0.0f)
-                              (Array.aset! uniforms (+ p-base 3) 0.0f)
-                              (Array.aset! uniforms m-base 0.0f)
-                              (Array.aset! uniforms (+ m-base 1) 0.0f)
-                              (Array.aset! uniforms (+ m-base 2) 0.0f)
-                              (Array.aset! uniforms (+ m-base 3) 0.0f))
-                          (Maybe.Just mcb)
-                            (let [mpos (RigidBody.position (CompBody.rb &mcb))
-                                  mmat @(Array.unsafe-nth mn-mat mk)
-                                  is-law? (>= mmat 768.5f)]
-                              (do
-                                (Array.aset! uniforms p-base (Double.to-float @(Vector3.x mpos)))
-                                (Array.aset! uniforms (+ p-base 1) (Double.to-float @(Vector3.y mpos)))
-                                (Array.aset! uniforms (+ p-base 2) (Double.to-float @(Vector3.z mpos)))
-                                (Array.aset! uniforms (+ p-base 3) @(Array.unsafe-nth mn-rad mk))
-                                (Array.aset! uniforms m-base mmat)
-                                (Array.aset! uniforms (+ m-base 1) (Float.from-int (+ fc (* mk 37))))
-                                (Array.aset! uniforms (+ m-base 2) (if is-law? @(Array.unsafe-nth mn-sup-age mk) 0.0f))
-                                (Array.aset! uniforms (+ m-base 3) (if is-law? (if (>= @(Array.unsafe-nth mn-trap mk) 0.0f) 1.0f -1.0f) 0.0f)))))))))
+                ;; Dynamic Round-Robin 4-slot Ecomancer 20-ray 3D Supply Scanner & LOS Probes (`uniforms[812..843]`)!
+                (let [mk 0
+                      rr0 (Int.mod (Int.abs @(ActorBank.mancer-rr ab)) MAX-ACTORS)
+                      last-slot rr0]
+                  (do
+                    (for [step 0 MAX-ACTORS]
+                      (when (< mk 4)
+                        (let [slot (Int.mod (+ rr0 step) MAX-ACTORS)]
+                          (when (and @(Array.unsafe-nth al slot) (= @(Array.unsafe-nth kd slot) ActorKind.MANCER))
+                            (let [ment (ECS.Entity.init (Handle.init @(Array.unsafe-nth a-idx slot) @(Array.unsafe-nth a-gen slot)))
+                                  mcb-opt (the (Maybe CompBody) (get-component ecs &ment))]
+                              (match mcb-opt
+                                (Maybe.Nothing) ()
+                                (Maybe.Just mcb)
+                                  (let [mpos (RigidBody.position (CompBody.rb &mcb))
+                                        mmat @(Array.unsafe-nth a-hmat slot)
+                                        is-law? (>= mmat 768.5f)
+                                        p-base (+ UniformOffsets.MANCER-POS (* mk 4))
+                                        m-base (+ UniformOffsets.MANCER-MAT (* mk 4))]
+                                    (do
+                                      (Array.aset! a-pslot slot mk)
+                                      (set! last-slot (+ slot 1))
+                                      (Array.aset! uniforms p-base (Double.to-float @(Vector3.x mpos)))
+                                      (Array.aset! uniforms (+ p-base 1) (Double.to-float @(Vector3.y mpos)))
+                                      (Array.aset! uniforms (+ p-base 2) (Double.to-float @(Vector3.z mpos)))
+                                      (Array.aset! uniforms (+ p-base 3) @(Array.unsafe-nth a-rad slot))
+                                      (Array.aset! uniforms m-base mmat)
+                                      (Array.aset! uniforms (+ m-base 1) (Float.from-int (+ fc (* slot 37))))
+                                      (Array.aset! uniforms (+ m-base 2) (if is-law? @(Array.unsafe-nth a-vecb (* slot 3)) 0.0f))
+                                      (Array.aset! uniforms (+ m-base 3) (if is-law? (if (>= @(Array.unsafe-nth a-cd2 slot) 0.0f) 1.0f -1.0f) 0.0f))
+                                      (set! mk (+ mk 1))))))))))
+                    (when (>= mk 4)
+                      (ActorBank.set-mancer-rr! ab (Int.mod last-slot MAX-ACTORS)))
+                    (for [zm mk 4]
+                      (let [p-base (+ UniformOffsets.MANCER-POS (* zm 4))
+                            m-base (+ UniformOffsets.MANCER-MAT (* zm 4))]
+                        (do
+                          (Array.aset! uniforms p-base 0.0f)
+                          (Array.aset! uniforms (+ p-base 1) 0.0f)
+                          (Array.aset! uniforms (+ p-base 2) 0.0f)
+                          (Array.aset! uniforms (+ p-base 3) 0.0f)
+                          (Array.aset! uniforms m-base 0.0f)
+                          (Array.aset! uniforms (+ m-base 1) 0.0f)
+                          (Array.aset! uniforms (+ m-base 2) 0.0f)
+                          (Array.aset! uniforms (+ m-base 3) 0.0f))))))
 
                 ;; Stamp swept wakes for high-speed dynamic RigidBodies (punted boulders, hurled Mancer orbs, cannonball dives!)
                 (let [player-id @(EngineState.player-ent-id state)

@@ -9,41 +9,7 @@
 ;; =============================================================================
 
 (def macro-gi-common-wgsl
-  (String.append wgsl-uniforms-struct "
-fn is_slot_unstreamed_u(ip: vec3<i32>, sp: vec4<f32>, wm: vec4<f32>) -> bool {
-    if (sp.y < 0.5) { return false; }
-    let slot = u32((ip.x / 32) + (ip.y / 32) * 5 + (ip.z / 32) * 25);
-    let w_idx = slot / 21u;
-    let b_idx = slot % 21u;
-    var wf: f32 = 0.0;
-    switch (w_idx) {
-        case 0u: { wf = sp.z; }
-        case 1u: { wf = sp.w; }
-        case 2u: { wf = wm.x; }
-        case 3u: { wf = wm.y; }
-        case 4u: { wf = wm.z; }
-        default: { wf = wm.w; }
-    }
-    return ((u32(round(wf)) >> b_idx) & 1u) != 0u;
-}
-
-fn positive_mod_mgi(n: i32, m: i32) -> i32 {
-    let r = n % m;
-    if (r < 0) { return r + m; }
-    return r;
-}
-
-fn get_win_min_mgi(u_cd: vec4<f32>, u_cr: vec4<f32>, u_cu: vec4<f32>) -> vec3<i32> {
-    let cx = i32(round(u_cd.w)) - 2;
-    let cy = i32(round(u_cr.w)) - 2;
-    let cz = i32(round(u_cu.w)) - 2;
-    return vec3<i32>(
-        positive_mod_mgi(cx, 5) * 32,
-        positive_mod_mgi(cy, 5) * 32,
-        positive_mod_mgi(cz, 5) * 32
-    );
-}
-"))
+  (String.append wgsl-uniforms-struct wgsl-torus-math))
 
 ;; Pass MGI-1: 40^3 (4m Chunk-Aligned Toroidal) Macro Cellular Flood Step
 ;; Dispatch: 1,000 workgroups (@workgroup_size(64) = 64,000 cells, 1.0 MB buffer fits in RX 580 L2!)
@@ -87,7 +53,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     }
 
     let prev_c = macro_in[64000u];
-    let wm160 = get_win_min_mgi(u.cam_dir, u.cam_right, u.cam_up);
+    let wm160 = torus_win_min_u(u.cam_dir, u.cam_right, u.cam_up);
     let wm40 = wm160 >> vec3<u32>(2u);
     let lp40 = (ip40 - wm40 + vec3<i32>(40)) % vec3<i32>(40);
     let off_c = vec3<i32>(cx - 2, cy - 2, cz - 2);
@@ -251,7 +217,7 @@ fn main(
         return;
     }
 
-    let wm160 = get_win_min_mgi(u.cam_dir, u.cam_right, u.cam_up);
+    let wm160 = torus_win_min_u(u.cam_dir, u.cam_right, u.cam_up);
     let wm40 = wm160 >> vec3<u32>(2u);
     let lp160 = (ip - wm160 + vec3<i32>(160)) % vec3<i32>(160);
     let mf = clamp((vec3<f32>(lp160) + vec3<f32>(0.5)) * 0.25 - vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(39.0));

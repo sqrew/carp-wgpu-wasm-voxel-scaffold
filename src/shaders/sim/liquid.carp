@@ -56,35 +56,6 @@ fn write_sol_from_liq(idx: u32, v: vec4<f32>) {
     voxel_half_out[idx] = vec2<u32>(pack2x16float(v.xy), pack2x16float(v.zw));
 }
 
-fn positive_mod(n: i32, m: i32) -> i32 {
-    let r = n % m;
-    if (r < 0) {
-        return r + m;
-    }
-    return r;
-}
-
-fn get_win_min() -> vec3<i32> {
-    let cx = i32(round(u.cam_dir.w)) - 2;
-    let cy = i32(round(u.cam_right.w)) - 2;
-    let cz = i32(round(u.cam_up.w)) - 2;
-    return vec3<i32>(
-        positive_mod(cx, 5) * 32,
-        positive_mod(cy, 5) * 32,
-        positive_mod(cz, 5) * 32
-    );
-}
-
-fn step_in_window(base_ip: vec3<i32>, delta: vec3<i32>, win_min: vec3<i32>) -> bool {
-    let lp = (base_ip - win_min + vec3<i32>(160)) % 160;
-    let nlp = lp + delta;
-    if (nlp.x < 0 || nlp.x >= 160 || nlp.y < 0 || nlp.y >= 160 || nlp.z < 0 || nlp.z >= 160) {
-        return false;
-    }
-    let nip = (base_ip + delta + vec3<i32>(160)) % 160;
-    return !is_slot_unstreamed_u(nip, u.solid_params, u.win_mask);
-}
-
 fn get_solid(base_ip: vec3<i32>, delta: vec3<i32>, win_min: vec3<i32>) -> vec4<f32> {
     if (!step_in_window(base_ip, delta, win_min)) { return vec4<f32>(f32(MAT_BEDROCK), -1.0, 0.0, 10.0); }
     let wrapped = (base_ip + delta + vec3<i32>(160)) % 160;
@@ -160,34 +131,7 @@ fn eval_law_tg_liq(world_p: vec3<f32>, active_tg: bool) -> vec2<f32> {
             }
         }
     }
-    for (var mk: u32 = 0u; mk < 4u; mk = mk + 1u) {
-        let mp = u.mancer_pos[mk];
-        let mm = u.mancer_mat[mk];
-        if (mp.w > 0.05 && mm.x >= 768.5) {
-            let m_id = i32(round(mm.x));
-            var l0: i32 = -1;
-            var l1: i32 = -1;
-            if (m_id >= 769 && m_id <= 774) { l0 = m_id - 769; }
-            else if (m_id >= 780 && m_id <= 815) {
-                let pair = m_id - 780;
-                l0 = pair / 6;
-                l1 = pair % 6;
-            }
-            let dome_r = max(5.4, abs(mm.z) + 1.5);
-            let dm = distance(world_p, mp.xyz);
-            if (dm < dome_r) {
-                let s_d = clamp(1.2 - dm / dome_r, 0.55, 1.0);
-                let pol = select(mm.w, sign(mm.z), abs(mm.z) > 0.15);
-                if (l0 == 2 || l1 == 2) {
-                    g_val = select(min(g_val, mix(0.50, 0.04, s_d)), max(g_val, mix(0.50, 0.96, s_d)), pol >= 0.0);
-                }
-                if (l0 == 3 || l1 == 3) {
-                    tau = select(min(tau, mix(0.50, 0.03, s_d)), max(tau, mix(0.50, 0.96, s_d)), pol >= 0.0);
-                }
-            }
-        }
-    }
-    return vec2<f32>(tau, g_val);
+    return eval_mancer_law_tg_u(world_p, tau, g_val);
 }
 
 // Exact face-symmetric vertical gravity flux from donor `src` into receiver `dst`:
@@ -226,34 +170,6 @@ fn donor_lat_scale(ip: vec3<i32>, donor_d: vec3<i32>, wp_donor: vec3<f32>, win_m
     if (is_solid(ip, donor_d + grav_d, win_min)) { return 1.0; }
     let sup_liq = get_liquid(ip, donor_d + grav_d, win_min);
     return mix(0.14, 1.0, smoothstep(0.30, 0.85, sup_liq.y));
-}
-
-fn get_world_pos(ip: vec3<i32>, _cam_pos: vec3<f32>) -> vec3<f32> {
-    let cx = i32(round(u.cam_dir.w));
-    let cy = i32(round(u.cam_right.w));
-    let cz = i32(round(u.cam_up.w));
-    
-    let offset_cx = cx - 2;
-    let offset_cy = cy - 2;
-    let offset_cz = cz - 2;
-    
-    let slot_x = ip.x / 32;
-    let slot_y = ip.y / 32;
-    let slot_z = ip.z / 32;
-    
-    let lx = ip.x % 32;
-    let ly = ip.y % 32;
-    let lz = ip.z % 32;
-    
-    let qx = offset_cx + positive_mod(slot_x - positive_mod(offset_cx, 5), 5);
-    let qy = offset_cy + positive_mod(slot_y - positive_mod(offset_cy, 5), 5);
-    let qz = offset_cz + positive_mod(slot_z - positive_mod(offset_cz, 5), 5);
-    
-    let gx = qx * 32 + lx;
-    let gy = qy * 32 + ly;
-    let gz = qz * 32 + lz;
-    
-    return vec3<f32>(f32(gx), f32(gy), f32(gz));
 }
 
 var<workgroup> wg_liq_vox_lo:  atomic<u32>;

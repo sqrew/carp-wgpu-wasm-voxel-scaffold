@@ -23,107 +23,10 @@ fn write_sol_from_field(idx: u32, v: vec4<f32>) {
     voxel_half_out[idx] = vec2<u32>(pack2x16float(v.xy), pack2x16float(v.zw));
 }
 
-fn positive_mod(n: i32, m: i32) -> i32 {
-    let r = n % m;
-    if (r < 0) {
-        return r + m;
-    }
-    return r;
-}
-
-fn get_win_min() -> vec3<i32> {
-    let cx = i32(round(u.cam_dir.w)) - 2;
-    let cy = i32(round(u.cam_right.w)) - 2;
-    let cz = i32(round(u.cam_up.w)) - 2;
-    return vec3<i32>(
-        positive_mod(cx, 5) * 32,
-        positive_mod(cy, 5) * 32,
-        positive_mod(cz, 5) * 32
-    );
-}
-
-fn step_in_window(base_ip: vec3<i32>, delta: vec3<i32>, win_min: vec3<i32>) -> bool {
-    let lp = (base_ip - win_min + vec3<i32>(160)) % 160;
-    let nlp = lp + delta;
-    if (nlp.x < 0 || nlp.x >= 160 || nlp.y < 0 || nlp.y >= 160 || nlp.z < 0 || nlp.z >= 160) {
-        return false;
-    }
-    let nip = (base_ip + delta + vec3<i32>(160)) % 160;
-    return !is_slot_unstreamed_u(nip, u.solid_params, u.win_mask);
-}
-
 fn get_solid(p: vec3<i32>) -> vec4<f32> {
     let wrapped = (p + vec3<i32>(160)) % 160;
     let s_idx = u32(wrapped.x) + u32(wrapped.y) * 160u + u32(wrapped.z) * 25600u;
     return solid_buffer[s_idx];
-}
-
-// Basic utility to parse material tags
-fn get_tags(id: f32) -> u32 {
-    return get_mat_tags(id, 0u);
-}
-
-fn get_world_pos(ip: vec3<i32>, _cam_pos: vec3<f32>) -> vec3<f32> {
-    let cx = i32(round(u.cam_dir.w));
-    let cy = i32(round(u.cam_right.w));
-    let cz = i32(round(u.cam_up.w));
-    let offset_cx = cx - 2;
-    let offset_cy = cy - 2;
-    let offset_cz = cz - 2;
-    let slot_x = ip.x / 32;
-    let slot_y = ip.y / 32;
-    let slot_z = ip.z / 32;
-    let lx = ip.x % 32;
-    let ly = ip.y % 32;
-    let lz = ip.z % 32;
-    let qx = offset_cx + positive_mod(slot_x - positive_mod(offset_cx, 5), 5);
-    let qy = offset_cy + positive_mod(slot_y - positive_mod(offset_cy, 5), 5);
-    let qz = offset_cz + positive_mod(slot_z - positive_mod(offset_cz, 5), 5);
-    return vec3<f32>(f32(qx * 32 + lx), f32(qy * 32 + ly), f32(qz * 32 + lz));
-}
-
-// IEEE-754 exact mantissa pair packing (2 x 12-bit [0..1] in finite f32)
-fn pack_pair(a: f32, b: f32) -> f32 {
-    let qa = floor(clamp(a, 0.0, 1.0) * 4095.0 + 0.5);
-    let qb = clamp(b, 0.0, 1.0) * 0.9992;
-    return qa + qb;
-}
-
-fn unpack_pair(p: f32) -> vec2<f32> {
-    let cp = max(0.0, p);
-    let qa = floor(cp);
-    let qb = (cp - qa) / 0.9992;
-    return vec2<f32>(clamp(qa / 4095.0, 0.0, 1.0), clamp(qb, 0.0, 1.0));
-}
-
-// IEEE-754 exact mantissa quartet packing (4 x 6-bit [0..1] in finite f32)
-fn pack_quartet(v: vec4<f32>) -> f32 {
-    let q = floor(clamp(v, vec4<f32>(0.0), vec4<f32>(1.0)) * 63.0 + vec4<f32>(0.5));
-    return q.x + q.y * 64.0 + q.z * 4096.0 + q.w * 262144.0;
-}
-
-fn unpack_quartet(p: f32) -> vec4<f32> {
-    let cp = max(0.0, floor(p + 0.5));
-    let qx = cp % 64.0;
-    let qy = floor(cp / 64.0) % 64.0;
-    let qz = floor(cp / 4096.0) % 64.0;
-    let qw = floor(cp / 262144.0) % 64.0;
-    return clamp(vec4<f32>(qx, qy, qz, qw) / 63.0, vec4<f32>(0.0), vec4<f32>(1.0));
-}
-
-fn unpack_air_tp(f: vec4<f32>) -> vec2<f32> {
-    if (f.w > -0.5) { return vec2<f32>(0.20, 0.0); }
-    return unpack_pair(f.x);
-}
-
-fn unpack_air_vm(f: vec4<f32>) -> vec2<f32> {
-    if (f.w > -0.5) { return vec2<f32>(0.0, 0.0); }
-    return unpack_pair(f.y);
-}
-
-fn unpack_air_tg(f: vec4<f32>) -> vec2<f32> {
-    if (f.w > -0.5) { return vec2<f32>(0.50, 0.50); }
-    return unpack_pair(f.z);
 }
 
 fn unpack_air_rec(f: vec4<f32>) -> vec4<f32> {

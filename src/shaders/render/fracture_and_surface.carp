@@ -14,10 +14,10 @@ struct FractureProfile {
 }
 
 fn get_fracture_profile(mat_id_u: u32, tags: u32, toughness: f32) -> FractureProfile {
-    let is_brittle = (tags & 16384u) != 0u;
-    let is_organic = (tags & 536870912u) != 0u;
-    let is_granular = (tags & 2048u) != 0u;
-    let is_transparent = (tags & 4194304u) != 0u;
+    let is_brittle = (tags & TAG_BRITTLE) != 0u;
+    let is_organic = (tags & TAG_ORGANIC) != 0u;
+    let is_granular = (tags & TAG_GRANULAR) != 0u;
+    let is_transparent = (tags & TAG_TRANSPARENT) != 0u;
 
     var prof: FractureProfile;
     prof.scale = vec3<f32>(1.20, 1.20, 1.20);
@@ -188,11 +188,6 @@ fn sample_curl_3d(q: vec3<f32>) -> vec4<f32> {
     return textureSampleLevel(curl_texture, detail_sampler, fract(q * (1.0 / 64.0)), 0.0);
 }
 
-fn wrap_world_uvw(q: vec3<f32>) -> vec3<f32> {
-    let w = q - floor(q / 160.0) * 160.0;
-    return clamp(w / 160.0, vec3<f32>(0.002), vec3<f32>(0.998));
-}
-
 // Upward 7-step SDF sky-visibility march: darkens enclosed mountain caves & Citadel domes (y = 20..65) under solid stone roofs
 // while keeping sheer outdoor cliffs, open canyons, and dappled woodland tree canopies naturally lit!
 fn eval_sky_exposure(p: vec3<f32>, raw_n: vec3<f32>, box_max_y: f32) -> f32 {
@@ -209,12 +204,11 @@ fn eval_sky_exposure(p: vec3<f32>, raw_n: vec3<f32>, box_max_y: f32) -> f32 {
         if (q.y >= box_max_y - 1.5 || any(abs(q.xz - u.cam_pos.xz) > vec2<f32>(76.0))) {
             break;
         }
-        let w_q = q - floor(q / 160.0) * 160.0;
-        let uvw_q = clamp(w_q / 160.0, vec3<f32>(0.002), vec3<f32>(0.998));
+        let uvw_q = wrap_torus_uvw(q);
         let d_world = textureSampleLevel(solid_texture, voxel_sampler, uvw_q, 0.0).g;
         if (d_world < 0.12) {
             if (q.y > 14.0) {
-                let ip_q = vec3<i32>(clamp(w_q, vec3<f32>(0.0), vec3<f32>(159.0)));
+                let ip_q = wrap_torus_160(q);
                 var mat_q = u32(round(abs(textureLoad(solid_texture, ip_q, 0).r)));
                 if (mat_q == 0u) {
                     let ip_up = (ip_q + vec3<i32>(0, 1, 0)) % vec3<i32>(160);
@@ -293,7 +287,7 @@ fn eval_subvoxel_crag_sdf(p: vec3<f32>, d_vox: f32, t_ray: f32) -> f32 {
 }
 
 fn sample_displaced_solid_sdf(q: vec3<f32>, t_ray: f32) -> f32 {
-    let d_vox = textureSampleLevel(solid_texture, voxel_sampler, wrap_world_uvw(q), 0.0).g * 0.5;
+    let d_vox = textureSampleLevel(solid_texture, voxel_sampler, wrap_torus_uvw(q), 0.0).g * 0.5;
     if (d_vox >= 0.36 || d_vox <= -0.095) { return d_vox; }
     return d_vox + eval_subvoxel_crag_sdf(q, d_vox, t_ray);
 }
@@ -414,10 +408,10 @@ fn eval_surface_imperfection(p: vec3<f32>, raw_normal: vec3<f32>, mat_id_u: u32,
     }
     let micro_fade = smoothstep(13.0, 3.5, hit_t);
 
-    let is_brittle = (tags & 16384u) != 0u;
-    let is_organic = (tags & 536870912u) != 0u;
-    let is_granular = (tags & 2048u) != 0u;
-    let is_transparent = (tags & 4194304u) != 0u;
+    let is_brittle = (tags & TAG_BRITTLE) != 0u;
+    let is_organic = (tags & TAG_ORGANIC) != 0u;
+    let is_granular = (tags & TAG_GRANULAR) != 0u;
+    let is_transparent = (tags & TAG_TRANSPARENT) != 0u;
 
     // Default recipe (craggy rock fallback)
     var meso_sc = vec3<f32>(3.6, 5.8, 3.6);

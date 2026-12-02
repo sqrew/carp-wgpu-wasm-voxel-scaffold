@@ -3,17 +3,17 @@
 ;; =============================================================================
 
 (defmodule MancerSystem
-  ;; Execute 1 of the 6 Physical Laws (`0=Thermo, 1=Baro, 2=Gravi, 3=Chrono, 4=Photo, 5=Electro`) with signed polarity (`pol < 0` or `pol >= 0`)
-  ;; inside a sphere `(center-pos, radius)` or expanding shell `(band-width > 0)`!
   (defn apply-single-law! [state world ecs ps mslot law-id pol center-pos radius band-w strength dt fc]
-    (let [mbk (EngineState.mancers state)
+    (let [ab (EngineState.actors state)
           wb (EngineState.wands state)
           b-cnt @(WandBelt.bolt-count wb)
           b-life (WandBelt.bolt-life wb)
           b-pos (WandBelt.bolt-pos wb)
           b-vel (WandBelt.bolt-vel wb)
           b-fx4 (WandBelt.bolt-fx4 wb)
-          midx @(Array.unsafe-nth (MancerBank.idx mbk) mslot)
+          midx (if (and (>= mslot 0) (< mslot MAX-ACTORS))
+                 @(Array.unsafe-nth (ActorBank.idx ab) mslot)
+                 (Uint64.from-long 0l))
           player-id @(EngineState.player-ent-id state)
           pos? (>= pol 0.0f)
           cx @(Vector3.x center-pos)
@@ -25,7 +25,7 @@
           fdt (Double.to-float dt)
           shell? (> band-w 0.05)]
       (do
-        ;; 1. Affect active Wand Bolts entering the Law volume / wavefront shell (all dense active bolts up to 8,192)!
+        ;; 1. Affect active Wand Bolts entering the Law volume / wavefront shell
         (for [bi 0 b-cnt]
           (when (> @(Array.unsafe-nth b-life bi) 0.01f)
             (let [b3 (* bi 3)
@@ -49,14 +49,12 @@
                       uz (* (Double.to-float dz) inv-d)
                       fstr (Double.to-float strength)]
                   (if (= law-id 3)
-                    ;; CHRONO: -Stasis freezes bolts in midair ("Infinity"); +Surge hyper-accelerates them!
                     (let [mul (if pos? (MancerSystem.fmin 1.35f (+ 1.0f (* 2.4f fdt))) 0.22f)]
                       (do
                         (Array.aset! b-vel b3 (* bvx mul))
                         (Array.aset! b-vel (+ b3 1) (* bvy mul))
                         (Array.aset! b-vel (+ b3 2) (* bvz mul))))
                     (if (and (= law-id 4) (and pos? (and (/= slm 1) (/= slm 3))))
-                      ;; PHOTO +Solar Mirror: Reflects approaching wand bolts straight back!
                       (when (< (+ (+ (* bvx ux) (* bvy uy)) (* bvz uz)) 0.0f)
                         (do
                           (Array.aset! b-vel b3 (* bvx -1.15f))
@@ -64,10 +62,8 @@
                           (Array.aset! b-vel (+ b3 2) (* bvz -1.15f))
                           (ParticleSystem.emit-sparks! ps (Double.to-float bx) (Double.to-float by) (Double.to-float bz) ux uy uz 10)))
                       (if (= law-id 2)
-                        ;; GRAVI: -Zero-G floats bolts skyward; +Crush slams bolts into the floor!
                         (Array.aset! b-vel (+ b3 1) (+ bvy (* (if pos? -44.0f 32.0f) (* fstr fdt))))
                         (when (or (= law-id 1) (= law-id 5))
-                          ;; BARO / ELECTRO: -Pulls bolts inward; +Blasts bolts radially outward!
                           (let [dir-s (if pos? 34.0f -32.0f)
                                 k (* dir-s (* fstr fdt))]
                             (do
@@ -75,14 +71,14 @@
                               (Array.aset! b-vel (+ b3 1) (+ bvy (* uy k)))
                               (Array.aset! b-vel (+ b3 2) (+ bvz (* uz k))))))))))))))
 
-        ;; 2. Voxel, 3D Wind/Pressure & Environmental Law Effects!
+        ;; 2. Voxel, 3D Wind/Pressure & Environmental Law Effects
         (when (= law-id 1)
           (let [fstr (Double.to-float strength)
                 wrad (Float.clamp 2.80f 7.80f (Double.to-float radius))
                 rpush (* (if pos? 1.55f -1.45f) fstr)
                 press (* (if pos? 0.85f -0.80f) fstr)]
             (EngineState.push-wake-capsule! state fx fy fz fx (+ fy 0.2f) fz wrad rpush 0.0f (if pos? 0.9f -0.5f) 0.0f press)))
-        (when (= (Int.mod (+ fc mslot) 8) 0)
+        (when (= (Int.mod (+ fc (if (> mslot 0) mslot 0)) 8) 0)
           (if shell?
             (let [fr (Double.to-float radius)]
               (for [qi 0 4]
@@ -90,7 +86,6 @@
                       wx (+ fx (* (MancerSystem.fcos ang) fr))
                       wz (+ fz (* (MancerSystem.fsin ang) fr))]
                   (if (= law-id 0)
-                    ;; THERMO Wavefront: -Cryo freezes water into Ice (6); +Boil sweeps a crisp Fire ring that burns out cleanly behind the wave!
                     (if pos?
                       (do
                         (EngineState.push-voxel-action! state wx (+ fy 0.2f) wz 1.85f 28.0f 0.62f 0.0f)
@@ -99,14 +94,12 @@
                         (EngineState.push-voxel-action! state wx (- fy 0.4f) wz 1.85f 6.0f 0.85f 0.0f)
                         (ParticleSystem.emit! ps wx (+ fy 0.2f) wz 0.0f 1.8f 0.0f 0.9f 4 (Materials.jet-ptype 6.0f) 0.22f 0.05f)))
                     (if (and (= law-id 1) (not pos?))
-                      ;; BARO -Vacuum Wavefront: Snuffs open flames!
                       (EngineState.push-voxel-action! state wx fy wz 2.85f 28.0f -0.95f 0.0f)
                       (when (and (= law-id 5) pos?)
                         (ParticleSystem.emit-sparks! ps wx (+ fy 0.3f) wz 0.0f 1.0f 0.0f 6)))))))
             (if (= law-id 0)
               (if pos?
                 (do
-                  ;; Active Remote Well / Lance (> 3.0m or strength > 0.8) ignites Fire; idle 2.85m personal shell radiates pure caloric heat + sparks!
                   (when (> strength 0.80)
                     (EngineState.push-voxel-action! state fx (+ fy 0.2f) fz (Double.to-float (* radius 0.55)) 28.0f 0.65f 0.0f))
                   (ParticleSystem.emit-sparks! ps fx (+ fy 0.4f) fz 0.0f 1.0f 0.0f 6))
@@ -117,7 +110,7 @@
                   (when (> strength 0.80)
                     (EngineState.push-voxel-action! state fx (+ fy 0.2f) fz 1.95f 28.0f 0.60f 0.0f)))))))
 
-        ;; 3. RigidBody Physics & Player Law Forces (Gravity flip/crush, Baro vacuum/blast, Chrono stasis/surge, Electro pull/zap!)
+        ;; 3. RigidBody Physics & Player Law Forces
         (query ecs (e (cb CompBody))
           (let [eidx (ECS.Entity.index &e)
                 eid (Long.to-int (Uint64.to-long eidx))]
@@ -144,9 +137,8 @@
                             eff (* strength atten)
                             is-player? (= eid player-id)]
                         (if (= law-id 2)
-                          ;; GRAVI: -G lifts upward to the ceiling; +4G slams downward into the floor!
-                          (let [ lift-ay (if pos? (* -44.0 eff) (* 29.0 eff))
-                                 nvy (Physics.clamp -28.0 18.0 (+ vy (* lift-ay dt)))]
+                          (let [lift-ay (if pos? (* -44.0 eff) (* 29.0 eff))
+                                nvy (Physics.clamp -28.0 18.0 (+ vy (* lift-ay dt)))]
                             (do
                               (Body.set-body-type! b (BodyType.Dynamic))
                               (Body.set-is-sleeping! b false)
@@ -156,7 +148,6 @@
                               (when (and is-player? (and pos? (and (> eff 0.9) (= (Int.mod fc 14) 0))))
                                 (ignore (PlayerSystem.damage-player! state 7.0f true 0.0 -14.0 0.0)))))
                           (if (= law-id 1)
-                            ;; BARO: -Vacuum violently sucks inward; +Overpressure blasts outward!
                             (let [pull (if pos? (* 32.0 eff) (* -26.0 eff))
                                   nvx (+ vx (* (* ux pull) dt))
                                   nvy (+ vy (* (+ (* uy pull) (if pos? 6.5 2.0)) dt))
@@ -170,7 +161,6 @@
                                 (when (and is-player? (and pos? (and (> eff 0.85) (= (Int.mod fc 14) 0))))
                                   (ignore (PlayerSystem.damage-player! state 8.0f true (* ux 14.0) 5.5 (* uz 14.0))))))
                             (if (= law-id 3)
-                              ;; CHRONO: -Stasis locks momentum in amber slow-mo; +Surge accelerates velocity!
                               (let [damp (if pos? (if is-player? 1.04 1.18) 0.72)
                                     anti-g (if pos? 0.0 (* 8.8 dt))
                                     nv (Vector3.init (* vx damp) (+ (* vy damp) anti-g) (* vz damp))]
@@ -181,7 +171,6 @@
                                   (RigidBody.set-body! rb @b)
                                   (ECS.add-component! ecs &e (CompBody.init @rb))))
                               (if (= law-id 5)
-                                ;; ELECTRO: -Cathode magnetic pull; +Anode railgun launch & shock zap!
                                 (let [mag (if pos? (* 28.0 eff) (* -24.0 eff))
                                       nv (Vector3.init (+ vx (* (* ux mag) dt))
                                                        (+ vy (* (+ (* uy mag) 3.5) dt))
@@ -197,7 +186,6 @@
                                         (ParticleSystem.emit-sparks! ps (Double.to-float @(Vector3.x &epos)) (Double.to-float @(Vector3.y &epos)) (Double.to-float @(Vector3.z &epos)) 0.0f 1.0f 0.0f 10)
                                         (ignore (PlayerSystem.damage-player! state 7.5f true (* ux 8.0) 3.5 (* uz 8.0)))))))
                                 (if (= law-id 0)
-                                  ;; THERMO: -Cryo chills & drags movement; +Caloric scorches & updrafts!
                                   (if pos?
                                     (when (and is-player? (= (Int.mod fc 12) 0))
                                       (ignore (PlayerSystem.damage-player! state 7.0f true (* ux 4.5) 5.0 (* uz 4.5))))
@@ -207,11 +195,9 @@
                                         (Body.set-velocity! b nv)
                                         (RigidBody.set-body! rb @b)
                                         (ECS.add-component! ecs &e (CompBody.init @rb)))))
-                                  ;; PHOTO: +Solar sears targets in direct flare; -Umbral chills in pitch darkness!
                                   (when (and is-player? (= (Int.mod fc 14) 0))
                                     (ignore (PlayerSystem.damage-player! state (if pos? 6.5f 3.5f) pos? (* ux 6.0) 2.5 (* uz 6.0))))))))))))))))))))
 
-  ;; Apply Single or 50/50 Dual Lawmancer laws together (and push live GPU Law Zone to `ParticleSystem`)!
   (defn apply-mancer-law! [state world ecs ps mslot mmat pol center-pos radius band-w strength dt fc]
     (let [la (MancerSystem.law-a-of mmat)
           lb (MancerSystem.law-b-of mmat)
@@ -229,17 +215,9 @@
               (MancerSystem.apply-single-law! state world ecs ps mslot la pol center-pos radius band-w dual-s dt fc)
               (MancerSystem.apply-single-law! state world ecs ps mslot lb pol center-pos radius band-w dual-s dt fc)))))))
 
-  ;; Strike and flick a real burning MatchBook spark arc onto the player's coated boots!
+  ;; Strike and flick a real burning `ActorKind.MATCH` onto the player's coated boots!
   (defn flick-igniter-match! [state mpos target-pos]
-    (let [ecs (EngineState.ecs-world state)
-          ps (EngineState.particles state)
-          mb (EngineState.matches state)
-          slot (Int.mod @(MatchBook.slot mb) 8)
-          m-idx (MatchBook.idx mb)
-          m-gen (MatchBook.gen mb)
-          m-life (MatchBook.life mb)
-          m-pos (MatchBook.pos mb)
-          old-life @(Array.unsafe-nth m-life slot)
+    (let [ps (EngineState.particles state)
           sx-d @(Vector3.x mpos)
           sy-d (+ @(Vector3.y mpos) 0.45)
           sz-d @(Vector3.z mpos)
@@ -252,47 +230,21 @@
           vz (/ dz t-fly)
           vy (+ (/ dy t-fly) (* 4.9 t-fly))
           spawn-p (Vector3.init sx-d sy-d sz-d)
-          vel (Vector3.init vx vy vz)
-          sx (Double.to-float sx-d)
-          sy (Double.to-float sy-d)
-          sz (Double.to-float sz-d)]
+          vel (Vector3.init vx vy vz)]
       (do
-        (when (> old-life 0.0f)
-          (SpawningSystem.char-match-entity! ecs @(Array.unsafe-nth m-idx slot) @(Array.unsafe-nth m-gen slot)))
-        (MatchBook.set-slot! mb (+ slot 1))
-        (ParticleSystem.emit-sparks! ps sx sy sz 0.0f 1.0f 0.0f 28)
-        (let [e (GameWorld.create-entity! ecs)
-              rb (RigidBody.new @&spawn-p (Quaternion.identity) 0.95 0.50 0.58 0.14 0.14 0.14)
-              vol (Volume.Ball (Sphere.init spawn-p 0.20))
-              hdr-col (Vector3.init 2.95 1.52 0.32)]
-          (do
-            (Body.set-velocity! (RigidBody.body &rb) vel)
-            (add-component! ecs &e (CompBody.init rb))
-            (add-component! ecs &e (CompVolume.init vol))
-            (add-component! ecs &e (CompColor.init hdr-col))
-            (let [idx (ECS.Entity.index &e)
-                  gen (ECS.Entity.generation &e)
-                  ecs-ptr (Unsafe.coerce (EngineState.ecs-world state))
-                  base (* slot 3)]
-              (do
-                (Array.aset! m-idx slot idx)
-                (Array.aset! m-gen slot gen)
-                (Array.aset! m-life slot 14.0f)
-                (Array.aset! m-pos base sx)
-                (Array.aset! m-pos (+ base 1) sy)
-                (Array.aset! m-pos (+ base 2) sz)
-                (let [_ (Coordinator.schedule! (EngineState.coord state) (AppEvent.DespawnEntity ecs-ptr idx gen) 22000l)] ()))))))))
+        (ParticleSystem.emit-sparks! ps (Double.to-float sx-d) (Double.to-float sy-d) (Double.to-float sz-d) 0.0f 1.0f 0.0f 28)
+        (ignore (SpawningSystem.spawn-lit-match! state spawn-p vel 0.20)))))
 
   ;; Deliver massive real CA/SDF matter deposition + physics reactions when a hurled orb impacts!
   (defn trigger-orb-impact! [state oslot hit-pos vel]
-    (let [mbk (EngineState.mancers state)
+    (let [ab (EngineState.actors state)
           world (EngineState.world state)
           ps (EngineState.particles state)
           ecs (EngineState.ecs-world state)
           player (EngineState.player state)
           cam-pos (Camera.pos (Player.camera player))
-          omat @(Array.unsafe-nth (MancerBank.orb-mat mbk) oslot)
-          owner @(Array.unsafe-nth (MancerBank.orb-owner mbk) oslot)
+          omat @(Array.unsafe-nth (ActorBank.cargo-mat ab) oslot)
+          owner @(Array.unsafe-nth (ActorBank.owner ab) oslot)
           m (Float.round omat)
           hx (Double.to-float @(Vector3.x hit-pos))
           hy (Double.to-float @(Vector3.y hit-pos))
@@ -306,21 +258,16 @@
           p-body (Vector3.sub cam-pos &(Vector3.init 0.0 0.55 0.0))
           p-dist (Vector3.mag &(Vector3.sub &p-body hit-pos))]
       (if (and (= owner -2) (Materials.explosive? omat))
-        ;; Player cannonball-punted an explosive orb -> instant massive detonation!
         (MancerSystem.detonate-orb-slot! state oslot)
         (do
           (ParticleSystem.emit! ps hx hy hz (* dx -4.5f) 5.2f (* dz -4.5f) 2.2f 26 jpt 0.48f 0.35f)
-          ;; 1. Deposit massive real Solid / Liquid / Gas volume into the 3D world!
           (if (= m 10)
-            ;; Goldmancer: clinking spark shower — the real 25g Gold Nugget stays collectable on the floor!
             (ParticleSystem.emit-sparks! ps hx hy hz 0.0f 1.0f 0.0f 24)
             (if (Materials.solid? omat)
               (if (Materials.granular? omat)
-                ;; Massive falling Sand / Gunpowder avalanche!
                 (do
                   (EngineState.push-voxel-action! state hx (+ hy 0.35f) hz 2.65f (- 0.0f omat) 1.0f 0.0f)
                   (ParticleSystem.emit-dust! ps hx hy hz 18))
-                ;; Massive 2.15m 3D Solid boulder-crag extrusion!
                 (let [nrm (Physics.estimate-sdf-normal world hit-pos)
                       bp (Vector3.add hit-pos &(Vector3.mul &nrm 0.45))
                       bx (Double.to-float @(Vector3.x &bp))
@@ -333,40 +280,33 @@
                     (ParticleSystem.emit-dust! ps bx by bz 20)
                     (ParticleSystem.emit-debris! ps bx by bz 0.0f 1.0f 0.0f 10))))
               (if (Materials.liquid? omat)
-                ;; Massive 3.15m Liquid tidal splash!
                 (EngineState.push-voxel-action! state hx (+ hy 0.25f) hz 3.15f omat 0.92f 0.0f)
-                ;; Massive 3.95m Gas / Fire / Miasma bloom!
                 (EngineState.push-voxel-action! state hx (+ hy 0.35f) hz 3.95f omat 0.94f 0.0f))))
 
-          ;; 2. Arm Igniter Snap if a Mancer just coated near the player in Flammable/Explosive matter!
           (when (and (>= owner 0)
-                     (and (< owner 4)
+                     (and (< owner MAX-ACTORS)
                           (and (< p-dist 4.8)
                                (or (Materials.flammable? omat) (Materials.explosive? omat)))))
-            (Array.aset! (MancerBank.trap-timer mbk) owner 4.2f))
+            (Array.aset! (ActorBank.cd2 ab) owner 4.2f))
 
-          ;; 3. Sim-pure impact reactions on Player, Hoppers, Slimes & Mancers!
           (if (Materials.healing? omat)
-            ;; Ambrosiamancer: furiously heals the player, nearby Hoppers, AND fattens nearby Slimes!
             (do
               (when (and (< p-dist 3.8) (not @(Player.flying player)))
                 (let [nhp (Float.clamp 0.0f @(Player.max-hp player) (+ @(Player.hp player) 18.0f))]
                   (do
                     (Player.set-hp! player nhp)
                     (Player.set-heal-timer! player 0.85f))))
-              (for [hk 0 16]
-                (when @(Array.unsafe-nth (EnemyBank.alive (EngineState.enemies state)) hk)
-                  (let [hent (ECS.Entity.init (Handle.init @(Array.unsafe-nth (EnemyBank.idx (EngineState.enemies state)) hk)
-                                                           @(Array.unsafe-nth (EnemyBank.gen (EngineState.enemies state)) hk)))
+              (for [ak 0 MAX-ACTORS]
+                (when (and @(Array.unsafe-nth (ActorBank.alive ab) ak)
+                           (= @(Array.unsafe-nth (ActorBank.kind ab) ak) ActorKind.HOPPER))
+                  (let [hent (ECS.Entity.init (Handle.init @(Array.unsafe-nth (ActorBank.idx ab) ak)
+                                                           @(Array.unsafe-nth (ActorBank.gen ab) ak)))
                         hcb-opt (the (Maybe CompBody) (get-component ecs &hent))]
                     (match hcb-opt
                       (Maybe.Nothing) ()
                       (Maybe.Just hcb)
-                        (let [hpos @(RigidBody.position (CompBody.rb &hcb))]
-                          (when (< (Vector3.mag &(Vector3.sub &hpos hit-pos)) 4.0)
-                            (let [hmhp @(Array.unsafe-nth (EnemyBank.max-hp (EngineState.enemies state)) hk)]
-                              (Array.aset! (EnemyBank.hp (EngineState.enemies state)) hk hmhp)))))))))
-            ;; Offensive / Kinetic / Elemental Impact
+                        (when (< (Vector3.mag &(Vector3.sub (RigidBody.position (CompBody.rb &hcb)) hit-pos)) 4.0)
+                          (Array.aset! (ActorBank.hp ab) ak @(Array.unsafe-nth (ActorBank.max-hp ab) ak))))))))
             (let [trap-only? (and (>= owner 0) (Materials.explosive? omat))
                   p-dmg (if trap-only? 3.0f
                         (if (or (= m 20) (= m 28)) 20.0f
@@ -385,221 +325,207 @@
                         kx (* (/ @(Vector3.x &to-p) pm) 12.5)
                         kz (* (/ @(Vector3.z &to-p) pm) 12.5)]
                     (ignore (PlayerSystem.damage-player! state p-dmg true kx 5.8 kz))))
-                ;; Player-punted orb (or reckless friendly-fire splash!) damages Mancers & Hoppers!
-                (for [mk 0 4]
-                  (when (and (/= mk owner) @(Array.unsafe-nth (MancerBank.alive mbk) mk))
-                    (let [ment (ECS.Entity.init (Handle.init @(Array.unsafe-nth (MancerBank.idx mbk) mk)
-                                                             @(Array.unsafe-nth (MancerBank.gen mbk) mk)))
-                          mcb-opt (the (Maybe CompBody) (get-component ecs &ment))]
-                      (match mcb-opt
-                        (Maybe.Nothing) ()
-                        (Maybe.Just mcb)
-                          (let [mpos @(RigidBody.position (CompBody.rb &mcb))
-                                md (Vector3.mag &(Vector3.sub &mpos hit-pos))]
-                            (when (< md 3.2)
-                              (ignore (MancerSystem.damage-mancer! state mk (if (= owner -2) 48.0f 22.0f) dx dy dz 16.0f etag))))))))
-                (for [hk 0 16]
-                  (when @(Array.unsafe-nth (EnemyBank.alive (EngineState.enemies state)) hk)
-                    (let [hent (ECS.Entity.init (Handle.init @(Array.unsafe-nth (EnemyBank.idx (EngineState.enemies state)) hk)
-                                                             @(Array.unsafe-nth (EnemyBank.gen (EngineState.enemies state)) hk)))
-                          hcb-opt (the (Maybe CompBody) (get-component ecs &hent))]
-                      (match hcb-opt
-                        (Maybe.Nothing) ()
-                        (Maybe.Just hcb)
-                          (let [hpos @(RigidBody.position (CompBody.rb &hcb))
-                                hd (Vector3.mag &(Vector3.sub &hpos hit-pos))]
-                            (when (< hd 3.1)
-                              (ignore (EnemySystem.damage-hopper! state hk (if (= owner -2) 45.0f 18.0f) dx dy dz 15.0f etag)))))))))))
+                ;; Single unified splash pass across Mancers, Hoppers & Canisters!
+                (for [ak 0 MAX-ACTORS]
+                  (when (and (/= ak owner)
+                             (and (/= ak oslot)
+                                  @(Array.unsafe-nth (ActorBank.alive ab) ak)))
+                    (let [k @(Array.unsafe-nth (ActorBank.kind ab) ak)]
+                      (when (or (= k ActorKind.MANCER)
+                                (or (= k ActorKind.HOPPER) (= k ActorKind.CANISTER)))
+                        (let [aent (ECS.Entity.init (Handle.init @(Array.unsafe-nth (ActorBank.idx ab) ak)
+                                                                 @(Array.unsafe-nth (ActorBank.gen ab) ak)))
+                              acb-opt (the (Maybe CompBody) (get-component ecs &aent))]
+                          (match acb-opt
+                            (Maybe.Nothing) ()
+                            (Maybe.Just acb)
+                              (when (< (Vector3.mag &(Vector3.sub (RigidBody.position (CompBody.rb &acb)) hit-pos)) 3.2)
+                                (let [dmg (if (= owner -2) 46.0f 20.0f)]
+                                  (if (= k ActorKind.MANCER)
+                                    (ignore (MancerSystem.damage-mancer! state ak dmg dx dy dz 15.5f etag))
+                                    (if (= k ActorKind.HOPPER)
+                                      (ignore (EnemySystem.damage-hopper! state ak dmg dx dy dz 15.5f etag))
+                                      (ignore (CanisterSystem.damage-canister! state ak dmg dx dy dz 15.5f etag)))))))))))))))
 
           (MancerSystem.destroy-orb-slot! state oslot true)))))
 
-  ;; Step all 20 physical Halo / Hurled / Dropped Orb entities
+  ;; Step all physical Halo / Hurled / Dropped Orb entities in `ActorBank`
   (defn step-orbs! [state world ecs ps rig cam-pos fc dt]
-    (let [mbk (EngineState.mancers state)
-          mb (EngineState.matches state)
-          m-life (MatchBook.life mb)
-          m-pos (MatchBook.pos mb)
-          o-state (MancerBank.orb-state mbk)
-          o-owner (MancerBank.orb-owner mbk)
-          o-idx (MancerBank.orb-idx mbk)
-          o-gen (MancerBank.orb-gen mbk)
-          o-mat (MancerBank.orb-mat mbk)
-          o-rad (MancerBank.orb-rad mbk)
-          o-age (MancerBank.orb-age mbk)
+    (let [ab (EngineState.actors state)
+          al (ActorBank.alive ab)
+          kd (ActorBank.kind ab)
+          o-state (ActorBank.state ab)
+          o-owner (ActorBank.owner ab)
+          o-idx (ActorBank.idx ab)
+          o-gen (ActorBank.gen ab)
+          o-mat (ActorBank.cargo-mat ab)
+          o-rad (ActorBank.rad ab)
+          o-age (ActorBank.timer ab)
+          a-veca (ActorBank.vec-a ab)
           g-idx @(RigBelt.grab-idx rig)
           fdt (Double.to-float dt)
           p-body (Vector3.sub cam-pos &(Vector3.init 0.0 0.55 0.0))]
-      (for [ok 0 20]
-        (let [st @(Array.unsafe-nth o-state ok)]
-          (when (> st 0)
-            (let [idx @(Array.unsafe-nth o-idx ok)
-                  gen @(Array.unsafe-nth o-gen ok)
-                  ent (ECS.Entity.init (Handle.init idx gen))
-                  cb-opt (the (Maybe CompBody) (get-component ecs &ent))]
-              (match cb-opt
-                (Maybe.Nothing)
-                  (do
-                    (Array.aset! o-state ok 0)
-                    (Array.aset! o-owner ok -1))
-                (Maybe.Just cb)
-                  (let [rb (CompBody.rb &cb)
-                        b (RigidBody.body rb)
-                        pos @(RigidBody.position rb)
-                        vel @(Body.velocity b)
-                        ox (Double.to-float @(Vector3.x &pos))
-                        oy (Double.to-float @(Vector3.y &pos))
-                        oz (Double.to-float @(Vector3.z &pos))
-                        omat @(Array.unsafe-nth o-mat ok)
-                        orad @(Array.unsafe-nth o-rad ok)
-                        owner @(Array.unsafe-nth o-owner ok)
-                        held? (Uint64.= g-idx idx)
-                        ignited-by-match? false]
-                    (do
-                      ;; Check if a lit MatchBook flame touches an Explosive halo/flying orb!
-                      (when (Materials.explosive? omat)
-                        (for [mi 0 8]
-                          (when (> @(Array.unsafe-nth m-life mi) 0.0f)
-                            (let [mb3 (* mi 3)
-                                  mdx (- @(Array.unsafe-nth m-pos mb3) ox)
-                                  mdy (- @(Array.unsafe-nth m-pos (+ mb3 1)) oy)
-                                  mdz (- @(Array.unsafe-nth m-pos (+ mb3 2)) oz)]
-                              (when (< (+ (+ (* mdx mdx) (* mdy mdy)) (* mdz mdz)) 3.2f)
-                                (set! ignited-by-match? true))))))
+      (for [ok 0 MAX-ACTORS]
+        (when (and @(Array.unsafe-nth al ok)
+                   (= @(Array.unsafe-nth kd ok) ActorKind.ORB))
+          (let [st @(Array.unsafe-nth o-state ok)]
+            (when (> st 0)
+              (let [idx @(Array.unsafe-nth o-idx ok)
+                    gen @(Array.unsafe-nth o-gen ok)
+                    ent (ECS.Entity.init (Handle.init idx gen))
+                    cb-opt (the (Maybe CompBody) (get-component ecs &ent))]
+                (match cb-opt
+                  (Maybe.Nothing)
+                    (ActorSystem.clear-slot-ex! state ok false)
+                  (Maybe.Just cb)
+                    (let [rb (CompBody.rb &cb)
+                          b (RigidBody.body rb)
+                          pos @(RigidBody.position rb)
+                          vel @(Body.velocity b)
+                          ox (Double.to-float @(Vector3.x &pos))
+                          oy (Double.to-float @(Vector3.y &pos))
+                          oz (Double.to-float @(Vector3.z &pos))
+                          omat @(Array.unsafe-nth o-mat ok)
+                          orad @(Array.unsafe-nth o-rad ok)
+                          owner @(Array.unsafe-nth o-owner ok)
+                          held? (Uint64.= g-idx idx)
+                          ignited-by-match? false]
+                      (do
+                        ;; Check if any lit `ActorKind.MATCH` touches an Explosive orb!
+                        (when (Materials.explosive? omat)
+                          (for [mi 0 MAX-ACTORS]
+                            (when (and (not ignited-by-match?)
+                                       (and @(Array.unsafe-nth al mi)
+                                            (and (= @(Array.unsafe-nth kd mi) ActorKind.MATCH)
+                                                 (ActorSystem.has-flag? ab mi ActorFlags.BURNING))))
+                              (let [mb3 (* mi 3)
+                                    mdx (- @(Array.unsafe-nth a-veca mb3) ox)
+                                    mdy (- @(Array.unsafe-nth a-veca (+ mb3 1)) oy)
+                                    mdz (- @(Array.unsafe-nth a-veca (+ mb3 2)) oz)]
+                                (when (< (+ (+ (* mdx mdx) (* mdy mdy)) (* mdz mdz)) 3.2f)
+                                  (set! ignited-by-match? true))))))
 
-                      (if ignited-by-match?
-                        (MancerSystem.detonate-orb-slot! state ok)
-                        (if held?
-                          ;; Player is actively holding this orb with [4] Gauntlet!
-                          (do
-                            (Array.aset! o-owner ok -2)
-                            (Array.aset! o-state ok 4)
-                            (Array.aset! o-age ok 14.0f))
+                        (if ignited-by-match?
+                          (MancerSystem.detonate-orb-slot! state ok)
+                          (if held?
+                            (do
+                              (Array.aset! o-owner ok -2)
+                              (Array.aset! o-state ok 4)
+                              (Array.aset! o-age ok 14.0f))
 
-                          (if (or (= st 1) (= st 2))
-                            ;; Orbiting or Pulling into Mancer `owner`'s telekinetic ring!
-                            (if (or (< owner 0) (not @(Array.unsafe-nth (MancerBank.alive mbk) owner)))
-                              (do
-                                (Array.aset! o-owner ok -1)
-                                (Array.aset! o-state ok 4)
-                                (Array.aset! o-age ok 8.0f))
-                              (let [ment (ECS.Entity.init (Handle.init @(Array.unsafe-nth (MancerBank.idx mbk) owner)
-                                                                       @(Array.unsafe-nth (MancerBank.gen mbk) owner)))
-                                    mcb-opt (the (Maybe CompBody) (get-component ecs &ment))]
-                                (match mcb-opt
-                                  (Maybe.Nothing)
-                                    (Array.aset! o-state ok 4)
-                                  (Maybe.Just mcb)
-                                    (let [mpos @(RigidBody.position (CompBody.rb &mcb))
-                                          mph @(Array.unsafe-nth (MancerBank.phase mbk) owner)
-                                          mst @(Array.unsafe-nth (MancerBank.state mbk) owner)
-                                          m-to-p (Vector3.mag &(Vector3.sub &p-body &mpos))
-                                          close-blender? (< m-to-p 5.0)
-                                          ang (+ mph (* (Float.from-int (Int.mod ok 4)) 1.5708f))
-                                          ring-r (if (= mst 1) 1.35 (if close-blender? 1.48 1.92))
-                                          bob (+ 0.46 (* 0.36 (Double.from-float (MancerSystem.fsin (* ang 2.0f)))))
-                                          tx (+ @(Vector3.x &mpos) (* (Double.from-float (MancerSystem.fcos ang)) ring-r))
-                                          ty (+ @(Vector3.y &mpos) bob)
-                                          tz (+ @(Vector3.z &mpos) (* (Double.from-float (MancerSystem.fsin ang)) ring-r))
-                                          dx (- tx @(Vector3.x &pos))
-                                          dy (- ty @(Vector3.y &pos))
-                                          dz (- tz @(Vector3.z &pos))
-                                          dist (Double.sqrt (+ (+ (* dx dx) (* dy dy)) (* dz dz)))
-                                          pull-gain (if (= st 1) 7.5 (if close-blender? 16.5 11.5))
-                                          max-s (if (= st 1) 25.0 (if close-blender? 24.0 18.0))
-                                          rvx (Physics.clamp (- 0.0 max-s) max-s (* dx pull-gain))
-                                          rvy (Physics.clamp (- 0.0 max-s) max-s (+ (* dy pull-gain) 0.45))
-                                          rvz (Physics.clamp (- 0.0 max-s) max-s (* dz pull-gain))
-                                          jpt (Materials.jet-ptype omat)
-                                          p-orb-d (Vector3.mag &(Vector3.sub &p-body &pos))]
-                                      (do
-                                        (Body.set-body-type! b (BodyType.Dynamic))
-                                        (Body.set-is-sleeping! b false)
-                                        (Body.set-velocity! b (Vector3.init rvx rvy rvz))
-                                        (RigidBody.set-body! rb @b)
-                                        (ECS.add-component! ecs &ent (CompBody.init @rb))
-                                        (when (and (= st 1) (< dist 0.95))
-                                          (Array.aset! o-state ok 2))
-                                        ;; Halo Blender: Orbiting orbs physically bash players who rush into melee range!
-                                        (when (and (= st 2)
-                                                   (and (< p-orb-d (+ (Double.from-float orad) 0.72))
-                                                        (= (Int.mod (+ fc (* ok 3)) 10) 0)))
-                                          (let [push-v (Vector3.sub &p-body &mpos)
-                                                pm (Physics.dmax 0.15 (Vector3.mag &push-v))
-                                                kx (* (/ @(Vector3.x &push-v) pm) 11.5)
-                                                kz (* (/ @(Vector3.z &push-v) pm) 11.5)]
-                                            (do
-                                              (ParticleSystem.emit-sparks! ps ox oy oz 0.0f 1.0f 0.0f 10)
-                                              (ignore (PlayerSystem.damage-player! state 6.0f true kx 4.2 kz)))))
-                                        (when (= (Int.mod (+ fc ok) (if (= st 1) 2 5)) 0)
-                                          (ParticleSystem.emit! ps ox oy oz (* (Double.to-float rvx) 0.12f) 1.2f (* (Double.to-float rvz) 0.12f)
-                                                                0.42f (if (= st 1) 4 2) jpt 0.28f 0.15f)))))))
-
-                            ;; State 3 (HurlingProjectile) or State 4 (DroppedFree / PlayerHijacked Release)
-                            (let [spd (Vector3.mag &vel)
-                                  rem-age (- @(Array.unsafe-nth o-age ok) fdt)
-                                  d-sdf (Physics.sample-sdf-trilinear world &pos)
-                                  wall-hit? (and (<= d-sdf (+ orad 0.16f)) (> d-sdf -900.0f))
-                                  p-hit? (and (>= owner 0)
-                                              (< (Vector3.mag &(Vector3.sub &p-body &pos)) (+ (Double.from-float orad) 0.88)))
-                                  mob-hit? false]
-                              (do
-                                ;; If player punted a hijacked orb (st=4, spd > 6.5), arm it into State 3!
-                                (when (and (= st 4) (and (= owner -2) (> spd 6.5)))
-                                  (do
-                                    (set! st 3)
-                                    (Array.aset! o-state ok 3)))
-                                (when (= st 3)
-                                  (let [jpt (Materials.jet-ptype omat)
-                                        bvx (* (Double.to-float @(Vector3.x &vel)) -0.38f)
-                                        bvy (+ (* (Double.to-float @(Vector3.y &vel)) -0.38f) 1.4f)
-                                        bvz (* (Double.to-float @(Vector3.z &vel)) -0.38f)
-                                        hang (* (Float.from-int (+ (* fc 3) (* ok 7))) 0.52f)
-                                        hx-off (* (MancerSystem.fcos hang) 0.28f)
-                                        hz-off (* (MancerSystem.fsin hang) 0.28f)]
-                                    (do
-                                      ;; Twin-helix elemental + arcane comet wake on every hurled Halo Orb!
-                                      (ParticleSystem.emit! ps (+ ox hx-off) oy (+ oz hz-off) bvx bvy bvz 0.72f 5 jpt 0.34f 0.22f)
-                                      (when (= (Int.mod (+ fc ok) 2) 0)
-                                        (ParticleSystem.emit! ps (- ox hx-off) (+ oy 0.12f) (- oz hz-off)
-                                                              (* bvx 0.65f) (+ bvy 0.8f) (* bvz 0.65f) 0.55f 3 PARTICLE-TYPE-MAGIC 0.30f 0.08f))
-                                      ;; Live GPU CA sizzling droplets / embers shed in midair by fluid/gas/volatile meteors!
-                                      (when (and (= (Int.mod (+ fc (* ok 3)) 5) 0)
-                                                 (or (Materials.fluid? omat) (Materials.granular? omat)))
-                                        (EngineState.push-voxel-action! state ox oy oz 0.95f
-                                          (if (and (Materials.solid? omat) (Materials.granular? omat)) (- 0.0f omat) omat) 0.55f 0.0f))
-                                      (when (= owner -2)
+                            (if (or (= st 1) (= st 2))
+                              (if (or (< owner 0)
+                                      (or (>= owner MAX-ACTORS)
+                                          (or (not @(Array.unsafe-nth al owner))
+                                              (/= @(Array.unsafe-nth kd owner) ActorKind.MANCER))))
+                                (do
+                                  (Array.aset! o-owner ok -1)
+                                  (Array.aset! o-state ok 4)
+                                  (Array.aset! o-age ok 8.0f))
+                                (let [ment (ECS.Entity.init (Handle.init @(Array.unsafe-nth o-idx owner)
+                                                                         @(Array.unsafe-nth o-gen owner)))
+                                      mcb-opt (the (Maybe CompBody) (get-component ecs &ment))]
+                                  (match mcb-opt
+                                    (Maybe.Nothing)
+                                      (Array.aset! o-state ok 4)
+                                    (Maybe.Just mcb)
+                                      (let [mpos @(RigidBody.position (CompBody.rb &mcb))
+                                            mph @(Array.unsafe-nth (ActorBank.phase ab) owner)
+                                            mst @(Array.unsafe-nth o-state owner)
+                                            m-to-p (Vector3.mag &(Vector3.sub &p-body &mpos))
+                                            close-blender? (< m-to-p 5.0)
+                                            ang (+ mph (* (Float.from-int (Int.mod ok 4)) 1.5708f))
+                                            ring-r (if (= mst 1) 1.35 (if close-blender? 1.48 1.92))
+                                            bob (+ 0.46 (* 0.36 (Double.from-float (MancerSystem.fsin (* ang 2.0f)))))
+                                            tx (+ @(Vector3.x &mpos) (* (Double.from-float (MancerSystem.fcos ang)) ring-r))
+                                            ty (+ @(Vector3.y &mpos) bob)
+                                            tz (+ @(Vector3.z &mpos) (* (Double.from-float (MancerSystem.fsin ang)) ring-r))
+                                            dx (- tx @(Vector3.x &pos))
+                                            dy (- ty @(Vector3.y &pos))
+                                            dz (- tz @(Vector3.z &pos))
+                                            dist (Double.sqrt (+ (+ (* dx dx) (* dy dy)) (* dz dz)))
+                                            pull-gain (if (= st 1) 7.5 (if close-blender? 16.5 11.5))
+                                            max-s (if (= st 1) 25.0 (if close-blender? 24.0 18.0))
+                                            rvx (Physics.clamp (- 0.0 max-s) max-s (* dx pull-gain))
+                                            rvy (Physics.clamp (- 0.0 max-s) max-s (+ (* dy pull-gain) 0.45))
+                                            rvz (Physics.clamp (- 0.0 max-s) max-s (* dz pull-gain))
+                                            jpt (Materials.jet-ptype omat)
+                                            p-orb-d (Vector3.mag &(Vector3.sub &p-body &pos))]
                                         (do
-                                          (for [mk 0 4]
-                                            (when @(Array.unsafe-nth (MancerBank.alive mbk) mk)
-                                              (let [ment (ECS.Entity.init (Handle.init @(Array.unsafe-nth (MancerBank.idx mbk) mk)
-                                                                                       @(Array.unsafe-nth (MancerBank.gen mbk) mk)))
-                                                    mcb-opt (the (Maybe CompBody) (get-component ecs &ment))]
-                                                (match mcb-opt
-                                                  (Maybe.Nothing) ()
-                                                  (Maybe.Just mcb)
-                                                    (when (< (Vector3.mag &(Vector3.sub (RigidBody.position (CompBody.rb &mcb)) &pos)) 1.65)
-                                                      (set! mob-hit? true))))))
-                                          (for [hk 0 16]
-                                            (when @(Array.unsafe-nth (EnemyBank.alive (EngineState.enemies state)) hk)
-                                              (let [hent (ECS.Entity.init (Handle.init @(Array.unsafe-nth (EnemyBank.idx (EngineState.enemies state)) hk)
-                                                                                       @(Array.unsafe-nth (EnemyBank.gen (EngineState.enemies state)) hk)))
-                                                    hcb-opt (the (Maybe CompBody) (get-component ecs &hent))]
-                                                (match hcb-opt
-                                                  (Maybe.Nothing) ()
-                                                  (Maybe.Just hcb)
-                                                    (when (< (Vector3.mag &(Vector3.sub (RigidBody.position (CompBody.rb &hcb)) &pos)) 1.45)
-                                                      (set! mob-hit? true)))))))))))
+                                          (Body.set-body-type! b (BodyType.Dynamic))
+                                          (Body.set-is-sleeping! b false)
+                                          (Body.set-velocity! b (Vector3.init rvx rvy rvz))
+                                          (RigidBody.set-body! rb @b)
+                                          (ECS.add-component! ecs &ent (CompBody.init @rb))
+                                          (when (and (= st 1) (< dist 0.95))
+                                            (Array.aset! o-state ok 2))
+                                          (when (and (= st 2)
+                                                     (and (< p-orb-d (+ (Double.from-float orad) 0.72))
+                                                          (= (Int.mod (+ fc (* ok 3)) 10) 0)))
+                                            (let [push-v (Vector3.sub &p-body &mpos)
+                                                  pm (Physics.dmax 0.15 (Vector3.mag &push-v))
+                                                  kx (* (/ @(Vector3.x &push-v) pm) 11.5)
+                                                  kz (* (/ @(Vector3.z &push-v) pm) 11.5)]
+                                              (do
+                                                (ParticleSystem.emit-sparks! ps ox oy oz 0.0f 1.0f 0.0f 10)
+                                                (ignore (PlayerSystem.damage-player! state 6.0f true kx 4.2 kz)))))
+                                          (when (= (Int.mod (+ fc ok) (if (= st 1) 2 5)) 0)
+                                            (ParticleSystem.emit! ps ox oy oz (* (Double.to-float rvx) 0.12f) 1.2f (* (Double.to-float rvz) 0.12f)
+                                                                  0.42f (if (= st 1) 4 2) jpt 0.28f 0.15f)))))))
 
-                                (if (< oy -205.0f)
-                                  (MancerSystem.destroy-orb-slot! state ok true)
-                                  (if (<= rem-age 0.0f)
-                                    ;; Matter conservation: expired/unspent Halo Orbs settle their matter back into the cave!
-                                    (MancerSystem.trigger-orb-impact! state ok &pos &vel)
-                                    (if (and (= st 3) (or wall-hit? (or p-hit? mob-hit?)))
+                              (let [spd (Vector3.mag &vel)
+                                    rem-age (- @(Array.unsafe-nth o-age ok) fdt)
+                                    d-sdf (Physics.sample-sdf-trilinear world &pos)
+                                    wall-hit? (and (<= d-sdf (+ orad 0.16f)) (> d-sdf -900.0f))
+                                    p-hit? (and (>= owner 0)
+                                                (< (Vector3.mag &(Vector3.sub &p-body &pos)) (+ (Double.from-float orad) 0.88)))
+                                    mob-hit? false]
+                                (do
+                                  (when (and (= st 4) (and (= owner -2) (> spd 6.5)))
+                                    (do
+                                      (set! st 3)
+                                      (Array.aset! o-state ok 3)))
+                                  (when (= st 3)
+                                    (let [jpt (Materials.jet-ptype omat)
+                                          bvx (* (Double.to-float @(Vector3.x &vel)) -0.38f)
+                                          bvy (+ (* (Double.to-float @(Vector3.y &vel)) -0.38f) 1.4f)
+                                          bvz (* (Double.to-float @(Vector3.z &vel)) -0.38f)
+                                          hang (* (Float.from-int (+ (* fc 3) (* ok 7))) 0.52f)
+                                          hx-off (* (MancerSystem.fcos hang) 0.28f)
+                                          hz-off (* (MancerSystem.fsin hang) 0.28f)]
+                                      (do
+                                        (ParticleSystem.emit! ps (+ ox hx-off) oy (+ oz hz-off) bvx bvy bvz 0.72f 5 jpt 0.34f 0.22f)
+                                        (when (= (Int.mod (+ fc ok) 2) 0)
+                                          (ParticleSystem.emit! ps (- ox hx-off) (+ oy 0.12f) (- oz hz-off)
+                                                                (* bvx 0.65f) (+ bvy 0.8f) (* bvz 0.65f) 0.55f 3 PARTICLE-TYPE-MAGIC 0.30f 0.08f))
+                                        (when (and (= (Int.mod (+ fc (* ok 3)) 5) 0)
+                                                   (or (Materials.fluid? omat) (Materials.granular? omat)))
+                                          (EngineState.push-voxel-action! state ox oy oz 0.95f
+                                            (if (and (Materials.solid? omat) (Materials.granular? omat)) (- 0.0f omat) omat) 0.55f 0.0f))
+                                        (when (= owner -2)
+                                          (for [ak 0 MAX-ACTORS]
+                                            (when (and (not mob-hit?)
+                                                       (and (/= ak ok)
+                                                            @(Array.unsafe-nth al ak)))
+                                              (let [k @(Array.unsafe-nth kd ak)]
+                                                (when (or (= k ActorKind.MANCER)
+                                                          (or (= k ActorKind.HOPPER) (= k ActorKind.CANISTER)))
+                                                  (let [aent (ECS.Entity.init (Handle.init @(Array.unsafe-nth o-idx ak)
+                                                                                           @(Array.unsafe-nth o-gen ak)))
+                                                        acb-opt (the (Maybe CompBody) (get-component ecs &aent))]
+                                                    (match acb-opt
+                                                      (Maybe.Nothing) ()
+                                                      (Maybe.Just acb)
+                                                        (when (< (Vector3.mag &(Vector3.sub (RigidBody.position (CompBody.rb &acb)) &pos)) 1.55)
+                                                          (set! mob-hit? true))))))))))))
+
+                                  (if (< oy -205.0f)
+                                    (MancerSystem.destroy-orb-slot! state ok true)
+                                    (if (<= rem-age 0.0f)
                                       (MancerSystem.trigger-orb-impact! state ok &pos &vel)
-                                      (if (and (= st 4) (and wall-hit? (Materials.fluid? omat)))
-                                        ;; Unspent Liquid/Gas halo orbs splash back into the cave on floor impact!
+                                      (if (and (= st 3) (or wall-hit? (or p-hit? mob-hit?)))
                                         (MancerSystem.trigger-orb-impact! state ok &pos &vel)
-                                        (Array.aset! o-age ok rem-age)))))))))))))))))))
-
+                                        (if (and (= st 4) (and wall-hit? (Materials.fluid? omat)))
+                                          (MancerSystem.trigger-orb-impact! state ok &pos &vel)
+                                          (Array.aset! o-age ok rem-age))))))))))))))))))))
 )

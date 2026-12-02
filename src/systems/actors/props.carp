@@ -1,0 +1,438 @@
+;; =============================================================================
+;; systems/actors/props.carp — 6-DOF SDF Pressurized Canisters (`ActorKind.CANISTER`)
+;;   Brushed `MAT_STEEL (5)` industrial pressure vessels with `cargo-mat` band:
+;;   - Stage 1 (Punctured Thruster, `state == 1`): body-local nozzle `dir` rotates
+;;     with the 6-DOF RigidBody quaternion, screaming a live reagent jet while
+;;     applying Newtonian rocket thrust + spin torque & swelling SDF belly `strain`!
+;;   - Stage 2 (Catastrophic Rupture): dumps `cargo-mat` into the 3D GPU CA grid,
+;;     scatters `MAT_STEEL` shrapnel, and detonates explosive/superheated contents!
+;; =============================================================================
+
+(defmodule CanisterSystem
+  ;; Pick a lively pressurized reagent cargo (`Firedamp`, `Cryo`, `Acid`, `Oil`, `Lava`, `Steam`, `Ambrosia`)
+  (defn normalize-cargo [raw-mat seed]
+    (let [m (Float.round raw-mat)]
+      (if (and (>= m 18) (<= m 30))
+        (Float.from-int m)
+        (if (= m 6) 24.0f
+        (if (= m 12) 29.0f
+        (if (= m 4) 19.0f
+        (if (= m 14) 30.0f
+          (let [pick (Int.mod (Int.abs seed) 7)]
+            (if (= pick 0) 29.0f   ;; Firedamp (explosive rocket bomb!)
+            (if (= pick 1) 24.0f   ;; Liquid Cryo (flash-freeze lance!)
+            (if (= pick 2) 21.0f   ;; Acid (corrosive thruster!)
+            (if (= pick 3) 19.0f   ;; Oil (flamethrower fuel!)
+            (if (= pick 4) 20.0f   ;; Molten Lava (magma warhead!)
+            (if (= pick 5) 26.0f   ;; High-pressure Steam (concussive boiler!)
+                           23.0f)))))))))))))) ;; Golden Ambrosia (healing / seal-melting dewar!)
+
+  ;; Vivid cargo color used for the SDF canister's painted shoulder hazard band & sight-glass!
+  (defn canister-band-color [cargo-mat]
+    (let [m (Float.round cargo-mat)]
+      (if (= m 29) (Vector3.init 2.10 0.42 0.14)   ;; Firedamp: hazard crimson-orange
+      (if (= m 24) (Vector3.init 0.32 1.65 2.25)   ;; Cryo: cryogenic cyan
+      (if (= m 21) (Vector3.init 0.36 2.05 0.38)   ;; Acid: toxic chartreuse
+      (if (= m 19) (Vector3.init 1.35 0.86 0.18)   ;; Oil: industrial amber-black
+      (if (= m 20) (Vector3.init 2.65 0.78 0.16)   ;; Lava: incandescent magma
+      (if (= m 26) (Vector3.init 0.86 0.94 1.08)   ;; Steam: boiler white
+      (if (= m 23) (Vector3.init 2.25 1.75 0.38)   ;; Ambrosia: radiant gold
+                   (Materials.slime-color cargo-mat 0))))))))))
+
+  ;; Spawn a 6-DOF tumbling SDF Pressurized Steel Canister (`pos_type.w = 16.0`)!
+  (defn spawn-canister! [state spawn-pos vel raw-cargo]
+    (let [slot (ActorSystem.alloc-slot! state)]
+      (if (< slot 0)
+        -1
+        (let [ab (EngineState.actors state)
+              ecs (EngineState.ecs-world state)
+              fc @(EngineState.frame-count state)
+              cargo (CanisterSystem.normalize-cargo raw-cargo (+ (* fc 17) (* slot 29)))
+              rad-f 0.56f
+              rad-d 0.56
+              mhp 52.0f
+              col (CanisterSystem.canister-band-color cargo)
+              e (GameWorld.create-entity! ecs)
+              ;; Real 6-DOF rotational inertia (`0.38`) so off-axis puncture thrust makes it tumble & pinball!
+              rb (RigidBody.new @&spawn-pos (Quaternion.identity) 2.65 0.34 0.46 0.08 0.14 0.38)
+              vol (Volume.Ball (Sphere.init @&spawn-pos rad-d))
+              flags (Int.bit-or ActorFlags.GRABBABLE
+                      (Int.bit-or ActorFlags.BLEEDS_CARGO ActorFlags.PRESSURIZED))
+              b3 (* slot 3)]
+          (do
+            (Body.set-velocity! (RigidBody.body &rb) @&vel)
+            (add-component! ecs &e (CompBody.init rb))
+            (add-component! ecs &e (CompVolume.init vol))
+            (add-component! ecs &e (CompColor.init col))
+            (ActorSystem.bind-entity! ab slot &e ActorKind.CANISTER flags 0
+              5.0f cargo 1.0f rad-f mhp mhp)
+            ;; Default puncture nozzle points out the top valve (`0, 1, 0` in body space) until nicked elsewhere
+            (Array.aset! (ActorBank.dir ab) b3 0.0f)
+            (Array.aset! (ActorBank.dir ab) (+ b3 1) 1.0f)
+            (Array.aset! (ActorBank.dir ab) (+ b3 2) 0.0f)
+            (Array.aset! (ActorBank.prev-spd ab) slot (Double.to-float (Vector3.mag &vel)))
+            slot)))))
+
+  ;; Catastrophic Pressure Vessel Rupture!
+  (defn rupture-canister! [state slot pos ignited?]
+    (let [ab (EngineState.actors state)]
+      (when (and (>= slot 0)
+                 (and (< slot MAX-ACTORS)
+                      (and @(Array.unsafe-nth (ActorBank.alive ab) slot)
+                           (= @(Array.unsafe-nth (ActorBank.kind ab) slot) ActorKind.CANISTER))))
+        (let [ps (EngineState.particles state)
+              ecs (EngineState.ecs-world state)
+              cargo @(Array.unsafe-nth (ActorBank.cargo-mat ab) slot)
+              fill (Float.clamp 0.25f 1.25f @(Array.unsafe-nth (ActorBank.fill ab) slot))
+              eidx @(Array.unsafe-nth (ActorBank.idx ab) slot)
+              eid (Long.to-int (Uint64.to-long eidx))
+              fx (Double.to-float @(Vector3.x pos))
+              fy (Double.to-float @(Vector3.y pos))
+              fz (Double.to-float @(Vector3.z pos))
+              jpt (Materials.jet-ptype cargo)
+              cm (Float.round cargo)
+              volatile? (or (Materials.explosive? cargo)
+                            (or (Materials.flammable? cargo)
+                                (or (= cm 20) (= cm 28))))
+              boiler-pop? (or (= cm 24) (= cm 26))
+              boom? (or ignited? (or volatile? boiler-pop?))
+              dump-r (+ 2.85f (* 1.15f fill))]
+          (do
+            (ActorSystem.destroy-slot! state slot)
+            ;; 1. Scatter 3D tumbling MAT_STEEL (5) shrapnel & violent cargo burst!
+            (ParticleSystem.emit-shrapnel! ps fx (+ fy 0.18f) fz 0.0f 7.5f 0.0f 14.5f 14 5 0.42f)
+            (ParticleSystem.emit-sparks! ps fx (+ fy 0.15f) fz 0.0f 1.0f 0.0f 32)
+            (ParticleSystem.emit! ps fx (+ fy 0.20f) fz 0.0f 6.5f 0.0f 3.2f 38 jpt 0.48f 0.35f)
+            ;; 2. Flood surrounding chamber with pressurized cargo reagent!
+            (EngineState.push-voxel-action! state fx (+ fy 0.20f) fz dump-r cargo 0.96f 0.0f)
+            (when (and volatile? ignited?)
+              (EngineState.push-voxel-action! state fx (+ fy 0.45f) fz (+ dump-r 0.85f) 28.0f 0.92f 1.0f))
+            ;; 3. Concussive shockwave / thermobaric detonation!
+            (if (and volatile? (or ignited? (Materials.explosive? cargo) (= cm 20)))
+              (EngineState.enqueue-explosion! state fx fy fz (+ 3.65f (* 1.10f fill)) (+ 0.92f (* 0.28f fill)) eid)
+              (do
+                (EngineState.push-wake-capsule! state fx (- fy 0.4f) fz fx (+ fy 0.8f) fz
+                  6.8f 4.2f 0.0f 2.4f 0.0f 2.15f)
+                ;; Cryo / Acid / Steam boiler burst still slams & splashes nearby actors!
+                (when boiler-pop?
+                  (EngineState.push-voxel-action! state fx (+ fy 0.35f) fz 2.65f 26.0f 0.85f 0.0f)))))))))
+
+  ;; Puncture or damage a Canister: moderate hits crack a screaming rocket-nozzle leak (`state = 1`); overkill blows it immediately!
+  (defn damage-canister! [state slot raw-dmg dx dy dz kb elem-tag]
+    (let [ab (EngineState.actors state)]
+      (if (or (< slot 0)
+              (or (>= slot MAX-ACTORS)
+                  (or (not @(Array.unsafe-nth (ActorBank.alive ab) slot))
+                      (/= @(Array.unsafe-nth (ActorBank.kind ab) slot) ActorKind.CANISTER))))
+        false
+        (let [ecs (EngineState.ecs-world state)
+              ps (EngineState.particles state)
+              ent (ECS.Entity.init (Handle.init @(Array.unsafe-nth (ActorBank.idx ab) slot)
+                                                @(Array.unsafe-nth (ActorBank.gen ab) slot)))
+              cb-opt (the (Maybe CompBody) (get-component ecs &ent))]
+          (match cb-opt
+            (Maybe.Nothing)
+              (do
+                (ActorSystem.clear-slot-ex! state slot false)
+                false)
+            (Maybe.Just cb)
+              (let [rb (CompBody.rb &cb)
+                    b (RigidBody.body rb)
+                    pos @(RigidBody.position rb)
+                    q (RigidBody.rotation rb)
+                    fx (Double.to-float @(Vector3.x &pos))
+                    fy (Double.to-float @(Vector3.y &pos))
+                    fz (Double.to-float @(Vector3.z &pos))
+                    cargo @(Array.unsafe-nth (ActorBank.cargo-mat ab) slot)
+                    cur-hp @(Array.unsafe-nth (ActorBank.hp ab) slot)
+                    cur-st @(Array.unsafe-nth (ActorBank.state ab) slot)
+                    hot-hit? (or (= elem-tag 1) (= elem-tag 2))
+                    next-hp (- cur-hp raw-dmg)
+                    b3 (* slot 3)]
+                (do
+                  (Array.aset! (ActorBank.flash ab) slot 1.0f)
+                  (Array.aset! (ActorBank.hurt-cd ab) slot 0.14f)
+                  (when hot-hit?
+                    (ActorSystem.add-flag! ab slot ActorFlags.BURNING))
+                  (ParticleSystem.emit-sparks! ps fx (+ fy 0.1f) fz (- 0.0f dx) 0.5f (- 0.0f dz) 14)
+
+                  ;; Catastrophic instant rupture if HP drops <= 0 (or if already leaking below 30% HP and hit by Fire/Spark!)
+                  (if (or (<= next-hp 0.0f)
+                          (and (= cur-st 1) (and hot-hit? (< next-hp 18.0f))))
+                    (CanisterSystem.rupture-canister! state slot &pos
+                      (or hot-hit? (ActorSystem.has-flag? ab slot ActorFlags.BURNING)))
+                    (let [;; Nozzle vents OUTWARD from the bullet entry side (`-dx, -dy, -dz`) transformed into body-local space!
+                          in-len (Float.sqrt (+ (+ (* dx dx) (* dy dy)) (* dz dz)))
+                          wx (if (> in-len 0.05f) (/ (- 0.0f dx) in-len) 0.0f)
+                          wy (if (> in-len 0.05f) (/ (- 0.0f dy) in-len) 1.0f)
+                          wz (if (> in-len 0.05f) (/ (- 0.0f dz) in-len) 0.0f)
+                          loc-n (ActorSystem.quat-inv-rot-vec q wx wy wz)]
+                      (do
+                        (Array.aset! (ActorBank.hp ab) slot next-hp)
+                        ;; Crack open the pressurized thruster valve on any real hit (`state = 0 -> 1`)!
+                        (when (= cur-st 0)
+                          (do
+                            (Array.aset! (ActorBank.state ab) slot 1)
+                            (Array.aset! (ActorBank.timer ab) slot 3.15f)
+                            (Array.aset! (ActorBank.cd2 ab) slot 0.18f)
+                            (Array.aset! (ActorBank.dir ab) b3 (Double.to-float @(Vector3.x &loc-n)))
+                            (Array.aset! (ActorBank.dir ab) (+ b3 1) (Double.to-float @(Vector3.y &loc-n)))
+                            (Array.aset! (ActorBank.dir ab) (+ b3 2) (Double.to-float @(Vector3.z &loc-n)))
+                            (ParticleSystem.emit! ps fx fy fz (* wx 14.0f) (* wy 14.0f) (* wz 14.0f)
+                              1.4f 16 (Materials.jet-ptype cargo) 0.30f 0.18f)))
+                        ;; Apply kinetic knockback + tumble spin!
+                        (when (> kb 0.2f)
+                          (let [old-v @(Body.velocity b)
+                                kb-d (Double.from-float (* kb 0.78f))
+                                dv (Vector3.init (* (Double.from-float dx) kb-d)
+                                                 (+ (* (Double.from-float dy) (* kb-d 0.45)) 3.6)
+                                                 (* (Double.from-float dz) kb-d))
+                                nv (Vector3.add &old-v &dv)]
+                            (do
+                              (Body.set-body-type! b (BodyType.Dynamic))
+                              (Body.set-is-sleeping! b false)
+                              (Body.set-velocity! b @&nv)
+                              (Body.set-angular-velocity! b
+                                (Vector3.init (* (Double.from-float dz) 4.2) 1.8 (* (Double.from-float (- 0.0f dx)) 4.2)))
+                              (RigidBody.set-body! rb @b)
+                              (ECS.add-component! ecs &ent (CompBody.init @rb))
+                              (Array.aset! (ActorBank.prev-spd ab) slot (Double.to-float (Vector3.mag &nv)))))))))
+                  true)))))))
+
+  ;; Spawn industrial clusters of 1-2 Pressurized Canisters in Steel/Stone chambers & Pipeworks!
+  (defn try-natural-canister-spawn! [state world cam-pos fc]
+    (let [seed (Float.from-int (+ (* fc 31) 97))
+          theta (* seed 2.399963f)
+          u-seed (* seed 0.3183099f)
+          y-raw (- (* (- u-seed (ActorSystem.ffloor u-seed)) 0.80f) 0.56f)
+          r-xy (Float.sqrt (ActorSystem.fmax 0.12f (- 1.0f (* y-raw y-raw))))
+          dir (Vector3.init (Double.from-float (* (ActorSystem.fcos theta) r-xy))
+                            (Double.from-float y-raw)
+                            (Double.from-float (* (ActorSystem.fsin theta) r-xy)))
+          start-p (Vector3.add cam-pos &(Vector3.mul &dir 15.0))
+          start-sdf (World.sample-sdf-nearest world &start-p)]
+      (when (and (> start-sdf 1.4f) (< start-sdf 500.0f))
+        (match (World.raycast world &start-p &dir 38.0)
+          (Maybe.Nothing) ()
+          (Maybe.Just hit-p)
+            (let [nrm (Physics.estimate-sdf-normal world &hit-p)]
+              (when (> @(Vector3.y &nrm) 0.58)
+                (let [floor-m (CritterSystem.sample-solid-mat-near world &hit-p)
+                      fm (Float.round floor-m)
+                      spawn-p (Vector3.add &hit-p &(Vector3.init 0.0 0.78 0.0))
+                      clear-sdf (World.sample-sdf-nearest world &spawn-p)
+                      pdist (Vector3.mag &(Vector3.sub cam-pos &spawn-p))]
+                  (when (and (Materials.solid? floor-m)
+                             (and (/= fm 16)
+                                  (and (/= fm 31)
+                                       (and (> clear-sdf 0.62f)
+                                            (and (> pdist 15.0) (< pdist 56.0))))))
+                    (let [;; Pipeworks (`MAT_STEEL == 5`) spawns twin industrial canisters; natural caves spawn lone salvage tanks!
+                          cargo (CanisterSystem.normalize-cargo 0.0f (+ fc fm))
+                          s0 (CanisterSystem.spawn-canister! state @&spawn-p (Vector3.init 0.0 0.0 0.0) cargo)]
+                      (when (>= s0 0)
+                        (do
+                          (ActorBank.set-last-canister-spawn! (EngineState.actors state) fc)
+                          (when (= fm 5)
+                            (let [p2 (Vector3.add &spawn-p &(Vector3.init 0.95 0.05 0.35))]
+                              (when (> (World.sample-sdf-nearest world &p2) 0.55f)
+                                (ignore (CanisterSystem.spawn-canister! state @&p2 (Vector3.init 0.0 0.0 0.0)
+                                          (CanisterSystem.normalize-cargo 0.0f (+ fc 3))))))))))))))))))
+
+  ;; Per-frame update for all `ActorKind.CANISTER` vessels!
+  (defn update! [state input dt]
+    (let [world (EngineState.world state)
+          player (EngineState.player state)
+          cam (Player.camera player)
+          cam-pos (Camera.pos cam)
+          cam-dir (Camera.front cam)
+          ps (EngineState.particles state)
+          ecs (EngineState.ecs-world state)
+          rig (EngineState.rig state)
+          ab (EngineState.actors state)
+          fc @(EngineState.frame-count state)
+          fdt (Double.to-float dt)
+          raw-rb (gpu-readback-get-raw)
+          al (ActorBank.alive ab)
+          kd (ActorBank.kind ab)
+          active-cnt 0]
+      (do
+        ;; [M] Key: Toss a fresh 6-DOF SDF Pressurized Canister filled with aimed/active tank/liquid/gas reagent!
+        (when (and (InputManager.action-pressed? input "spawn-canister")
+                   (> (- fc @(ActorBank.last-canister-spawn ab)) 10))
+          (let [at @(RigBelt.active-tank rig)
+                at-m (if (> (RigBelt.tank-fill rig at) 0.002f) (RigBelt.tank-mat rig at) 0.0f)
+                h-mod? (InputManager.action-digital? input "edit-remove")
+                g-mod? (InputManager.action-digital? input "edit-paint")
+                pick-c (if h-mod? @(Player.current-liq player)
+                       (if g-mod? @(Player.current-gas player)
+                       (if (> at-m 0.5f) at-m
+                         (CanisterSystem.normalize-cargo 0.0f (/ fc 10)))))
+                spawn-p (Vector3.add cam-pos &(Vector3.mul cam-dir 2.25))
+                toss-v (Vector3.init (* @(Vector3.x cam-dir) 8.2)
+                                     (+ (* @(Vector3.y cam-dir) 8.2) 2.4)
+                                     (* @(Vector3.z cam-dir) 8.2))
+                slot (CanisterSystem.spawn-canister! state @&spawn-p toss-v pick-c)]
+            (when (>= slot 0)
+              (let [sx (Double.to-float @(Vector3.x &spawn-p))
+                    sy (Double.to-float @(Vector3.y &spawn-p))
+                    sz (Double.to-float @(Vector3.z &spawn-p))
+                    cmat @(Array.unsafe-nth (ActorBank.cargo-mat ab) slot)]
+                (do
+                  (ActorBank.set-last-canister-spawn! ab fc)
+                  (ParticleSystem.emit! ps sx sy sz 0.0f 2.4f 0.0f 0.9f 12 (Materials.jet-ptype cmat) 0.26f 0.25f))))))
+
+        (for [slot 0 MAX-ACTORS]
+          (when (and @(Array.unsafe-nth al slot)
+                     (= @(Array.unsafe-nth kd slot) ActorKind.CANISTER))
+            (let [idx @(Array.unsafe-nth (ActorBank.idx ab) slot)
+                  gen @(Array.unsafe-nth (ActorBank.gen ab) slot)
+                  ent (ECS.Entity.init (Handle.init idx gen))
+                  cb-opt (the (Maybe CompBody) (get-component ecs &ent))]
+              (match cb-opt
+                (Maybe.Nothing)
+                  (ActorSystem.clear-slot-ex! state slot false)
+                (Maybe.Just cb)
+                  (let [rb (CompBody.rb &cb)
+                        b (RigidBody.body rb)
+                        pos @(RigidBody.position rb)
+                        q (RigidBody.rotation rb)
+                        vel @(Body.velocity b)
+                        cur-spd (Double.to-float (Vector3.mag &vel))
+                        prev-s @(Array.unsafe-nth (ActorBank.prev-spd ab) slot)
+                        pdist (Vector3.mag &(Vector3.sub cam-pos &pos))
+                        held? (Uint64.= @(RigBelt.grab-idx rig) idx)]
+                    (if (and (not held?) (> pdist 82.0))
+                      (ActorSystem.destroy-slot! state slot)
+                      (let [pslot @(Array.unsafe-nth (ActorBank.probe-slot ab) slot)
+                            has-probe? (and (>= pslot 0) (< pslot 16))
+                            rb-base (+ 148 (* pslot 4))
+                            touch-liq (if has-probe? (Pointer.to-value (Pointer.add raw-rb (Long.from-int rb-base))) 0.0f)
+                            touch-ign-raw (if has-probe? (Pointer.to-value (Pointer.add raw-rb (Long.from-int (+ rb-base 3)))) 0.0f)
+                            v-base (+ 320 (* pslot 4))
+                            hvp (if has-probe? (Pointer.to-value (Pointer.add raw-rb (Long.from-int (+ v-base 3)))) 0.0f)
+                            in-fire? (or (> touch-ign-raw 0.5f) (= (Float.round touch-liq) 20))
+                            hurt-t (ActorSystem.fmax 0.0f (- @(Array.unsafe-nth (ActorBank.hurt-cd ab) slot) fdt))
+                            old-fl @(Array.unsafe-nth (ActorBank.flash ab) slot)
+                            next-fl (ActorSystem.fmax 0.0f (- old-fl (* fdt 3.4f)))
+                            st @(Array.unsafe-nth (ActorBank.state ab) slot)
+                            cargo @(Array.unsafe-nth (ActorBank.cargo-mat ab) slot)
+                            fill @(Array.unsafe-nth (ActorBank.fill ab) slot)
+                            fx (Double.to-float @(Vector3.x &pos))
+                            fy (Double.to-float @(Vector3.y &pos))
+                            fz (Double.to-float @(Vector3.z &pos))
+                            b3 (* slot 3)
+                            popped? false]
+                        (do
+                          (Array.aset! (ActorBank.hurt-cd ab) slot hurt-t)
+                          (Array.aset! (ActorBank.flash ab) slot next-fl)
+                          (when in-fire?
+                            (ActorSystem.add-flag! ab slot ActorFlags.BURNING))
+
+                          ;; 1. Violent Wall-Slam / Cannonball Punt Rupture (`dv > 17.5 m/s`)!
+                          (when (and (not held?)
+                                     (and (<= hurt-t 0.01f)
+                                          (> (- prev-s cur-spd) 16.5f)))
+                            (let [slam-dmg (* (- (- prev-s cur-spd) 12.0f) 3.6f)
+                                  nrm (Physics.estimate-sdf-normal world &pos)]
+                              (do
+                                (ignore (CanisterSystem.damage-canister! state slot slam-dmg
+                                          (Double.to-float (- 0.0 @(Vector3.x &nrm)))
+                                          (Double.to-float (- 0.0 @(Vector3.y &nrm)))
+                                          (Double.to-float (- 0.0 @(Vector3.z &nrm)))
+                                          0.0f 0))
+                                (when (not @(Array.unsafe-nth al slot))
+                                  (set! popped? true)))))
+
+                          ;; 2. Sympathetic Overpressure Shockwave Puncture (`hvp > 1.85`)
+                          (when (and (not popped?) (and (= st 0) (> hvp 1.85f)))
+                            (do
+                              (ignore (CanisterSystem.damage-canister! state slot 20.0f 0.0f -1.0f 0.0f 6.0f 2))
+                              (when (not @(Array.unsafe-nth al slot))
+                                (set! popped? true))))
+
+                          ;; 3. Thermal Cook-Off & SDF Belly-Bulge Strain (`cd2` = `0.0 .. 1.0` -> `e.color.a`)!
+                          (when (not popped?)
+                            (let [cur-st @(Array.unsafe-nth (ActorBank.state ab) slot)
+                                  strain0 @(Array.unsafe-nth (ActorBank.cd2 ab) slot)
+                                  ;; Sitting in Lava/Fire cooks off even an unpunctured canister (`~2.2s` swell -> POP!)
+                                  next-strain (if (= cur-st 1)
+                                                (Float.clamp 0.15f 1.0f (- 1.0f (/ @(Array.unsafe-nth (ActorBank.timer ab) slot) 3.15f)))
+                                                (if in-fire?
+                                                  (+ strain0 (* fdt 0.46f))
+                                                  (ActorSystem.fmax 0.0f (- strain0 (* fdt 0.25f)))))]
+                              (do
+                                (Array.aset! (ActorBank.cd2 ab) slot next-strain)
+                                (if (and (= cur-st 0) (>= next-strain 1.0f))
+                                  (do
+                                    (CanisterSystem.rupture-canister! state slot &pos true)
+                                    (set! popped? true))
+                                  (when (= cur-st 1)
+                                    ;; STAGE 1: Screaming 6-DOF Rocket Nozzle Jet + Recoil Thrust!
+                                    (let [rem-t (- @(Array.unsafe-nth (ActorBank.timer ab) slot) fdt)
+                                          next-fill (Float.clamp 0.05f 1.0f (- fill (* fdt 0.24f)))
+                                          burning? (or in-fire? (ActorSystem.has-flag? ab slot ActorFlags.BURNING))
+                                          ;; When held in [4] Gauntlet, player aims the screaming canister nozzle straight down sights (`cam-dir`)!
+                                          w-noz (if held?
+                                                  @cam-dir
+                                                  (ActorSystem.quat-rot-vec q
+                                                    @(Array.unsafe-nth (ActorBank.dir ab) b3)
+                                                    @(Array.unsafe-nth (ActorBank.dir ab) (+ b3 1))
+                                                    @(Array.unsafe-nth (ActorBank.dir ab) (+ b3 2))))
+                                          wnx (Double.to-float @(Vector3.x &w-noz))
+                                          wny (Double.to-float @(Vector3.y &w-noz))
+                                          wnz (Double.to-float @(Vector3.z &w-noz))
+                                          noz-x (+ fx (* wnx 0.58f))
+                                          noz-y (+ fy (* wny 0.58f))
+                                          noz-z (+ fz (* wnz 0.58f))
+                                          jet-mat (if (and burning? (or (Materials.flammable? cargo) (Materials.explosive? cargo)))
+                                                    28.0f
+                                                    cargo)
+                                          jpt (Materials.jet-ptype jet-mat)]
+                                      (if (<= rem-t 0.0f)
+                                        (do
+                                          (CanisterSystem.rupture-canister! state slot &pos burning?)
+                                          (set! popped? true))
+                                        (do
+                                          (Array.aset! (ActorBank.timer ab) slot rem-t)
+                                          (Array.aset! (ActorBank.fill ab) slot next-fill)
+                                          ;; High-velocity screaming particle jet from puncture nozzle
+                                          (ParticleSystem.emit! ps noz-x noz-y noz-z
+                                            (* wnx 24.0f) (* wny 24.0f) (* wnz 24.0f)
+                                            1.15f 5 jpt 0.22f 0.16f)
+                                          (when (= (Int.mod (+ fc slot) 4) 0)
+                                            (EngineState.push-voxel-action! state
+                                              (+ noz-x (* wnx 1.15f)) (+ noz-y (* wny 1.15f)) (+ noz-z (* wnz 1.15f))
+                                              1.75f jet-mat 0.72f (if (= (Float.round jet-mat) 28) 1.0f 0.0f)))
+                                          ;; Newtonian rocket recoil + off-axis tumble torque when free-flying!
+                                          (when (not held?)
+                                            (let [thrust (* 46.0 (Double.from-float next-fill))
+                                                  fx-t (* (- 0.0 @(Vector3.x &w-noz)) thrust)
+                                                  fy-t (+ (* (- 0.0 @(Vector3.y &w-noz)) thrust) 11.5)
+                                                  fz-t (* (- 0.0 @(Vector3.z &w-noz)) thrust)
+                                                  old-w @(Body.angular-velocity b)]
+                                              (do
+                                                (Body.set-body-type! b (BodyType.Dynamic))
+                                                (Body.set-is-sleeping! b false)
+                                                (Body.apply-force! b &(Vector3.init fx-t fy-t fz-t))
+                                                (Body.set-angular-velocity! b
+                                                  (Vector3.init (+ @(Vector3.x &old-w) (* (Double.from-float wnz) (* 9.5 dt)))
+                                                                (+ @(Vector3.y &old-w) (* 3.5 dt))
+                                                                (- @(Vector3.z &old-w) (* (Double.from-float wnx) (* 9.5 dt)))))
+                                                (RigidBody.set-body! rb @b)
+                                                (ECS.add-component! ecs &ent (CompBody.init @rb)))))))))))))
+
+                          (when (not popped?)
+                            (do
+                              (set! active-cnt (+ active-cnt 1))
+                              (Array.aset! (ActorBank.prev-spd ab) slot
+                                (Double.to-float (Vector3.mag (Body.velocity (RigidBody.body rb)))))))))))))))
+
+        (ActorBank.set-canister-count! ab active-cnt)
+
+        ;; Keep a handful of salvaged/industrial Pressurized Canisters seeded in Pipeworks & caverns!
+        (when (and (< active-cnt 5)
+                   (and (= (Int.mod (+ fc 13) 36) 0)
+                        (> (- fc @(ActorBank.last-canister-spawn ab)) 45)))
+          (CanisterSystem.try-natural-canister-spawn! state world cam-pos fc)))))
+)

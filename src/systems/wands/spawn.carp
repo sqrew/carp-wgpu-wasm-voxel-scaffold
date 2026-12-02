@@ -634,11 +634,6 @@
             dhy (Double.from-float hy)
             dhz (Double.from-float hz)
             r-snatch (+ 3.2 (* 1.1 (Double.from-int (WandSystem.clamp-int 1 3 inv))))
-            cbank (EngineState.critters state)
-            a-alive (CritterBank.alive cbank)
-            a-idx (CritterBank.idx cbank)
-            a-gen (CritterBank.gen cbank)
-            a-state (CritterBank.state cbank)
             snatched 0]
         (do
           (for [ri 0 3]
@@ -652,29 +647,8 @@
                     (set! wy (Float.clamp 2.6f 156.2f (+ wy (* (Double.to-float @(Vector3.y &gn)) push))))
                     (set! wz (Float.clamp 2.8f 157.2f (+ wz (* (Double.to-float @(Vector3.z &gn)) push)))))))))
           ;; Peel wall-clinging Slimes inside the snatch sphere first so they teleport cleanly!
-          (for [ak 0 16]
-            (when @(Array.unsafe-nth a-alive ak)
-              (let [aent (ECS.Entity.init (Handle.init @(Array.unsafe-nth a-idx ak) @(Array.unsafe-nth a-gen ak)))
-                    acb-opt (the (Maybe CompBody) (get-component ecs &aent))]
-                (match acb-opt
-                  (Maybe.Nothing) ()
-                  (Maybe.Just acb)
-                    (let [arb (CompBody.rb &acb)
-                          apos @(RigidBody.position arb)
-                          adx (- @(Vector3.x &apos) dhx)
-                          ady (- @(Vector3.y &apos) dhy)
-                          adz (- @(Vector3.z &apos) dhz)]
-                      (when (< (Double.sqrt (+ (+ (* adx adx) (* ady ady)) (* adz adz))) r-snatch)
-                        (let [ab (RigidBody.body arb)]
-                          (do
-                            (when (< @(Array.unsafe-nth a-state ak) 3)
-                              (Array.aset! a-state ak 4))
-                            (Body.set-body-type! ab (BodyType.Dynamic))
-                            (Body.set-inv-mass! ab 1.0)
-                            (Body.set-inv-inertia! ab 4.0)
-                            (RigidBody.set-body! arb @ab)
-                            (ECS.add-component! ecs &aent (CompBody.init @arb))))))))))
-          ;; Teleport up to 6 dynamic creatures/boulders/nuggets from `(hx, hy, hz)` right to `(wx, wy, wz)`!
+          (ActorSystem.peel-slimes-in-sphere! state ecs dhx dhy dhz r-snatch)
+          ;; Teleport up to 6 dynamic creatures/canisters/boulders/nuggets from `(hx, hy, hz)` right to `(wx, wy, wz)`!
           (query ecs (e (cb CompBody))
             (let [eidx (ECS.Entity.index &e)
                   eid (Long.to-int (Uint64.to-long eidx))]
@@ -693,11 +667,9 @@
                               j-rad (if (= snatched 0) 0.0 0.42)
                               dst (Vector3.init (+ (Double.from-float wx) (* (Double.cos j-ang) j-rad))
                                                 (+ (Double.from-float wy) (* 0.22 (Double.from-int snatched)))
-                                                (+ (Double.from-float wz) (* (Double.sin j-ang) j-rad)))
-                              hslot (EnemySystem.hopper-slot-by-idx state eidx)]
+                                                (+ (Double.from-float wz) (* (Double.sin j-ang) j-rad)))]
                           (do
-                            (when (>= hslot 0)
-                              (Array.aset! (EnemyBank.hurt-cd (EngineState.enemies state)) hslot 0.28f))
+                            (ActorSystem.arm-wall-splat! state eidx 0.28f -1.0f)
                             (Body.set-is-sleeping! b false)
                             (Body.set-velocity! b (Vector3.init 0.0 3.2 0.0))
                             (Transform.set-position! t dst)
@@ -711,74 +683,64 @@
               (ParticleSystem.emit! ps wx wy wz 0.0f 3.4f 0.0f 1.85f 16 PARTICLE-TYPE-MAGIC 0.40f 0.18f)
               (EngineState.push-wake-capsule! state hx hy hz wx wy wz 2.45f -1.85f 0.0f 1.2f 0.0f -1.35f)))))))
 
-  ;; Pre-cache live Mancers (4), Hoppers (16), and Slimes (16) once per frame for O(1) bolt homing, hit checks, & `🍯 Sticky` host IDs!
+  ;; Pre-cache live Mancers, Hoppers, and Slimes from `ActorBank` once per frame for O(1) bolt homing, hit checks, & `🍯 Sticky` host IDs!
+  ;;   `target-id` encoding: `1000 + slot` for Hostiles (`MANCER` / `HOPPER`), `2000 + slot` for `SLIME`s!
   (defn refresh-target-cache! [state]
     (let [ecs (EngineState.ecs-world state)
           wb (EngineState.wands state)
           tc (WandBelt.target-cache wb)
           tid (WandBelt.target-id wb)
           tcnt 0
-          mbk (EngineState.mancers state)
-          m-alive (MancerBank.alive mbk)
-          m-idx (MancerBank.idx mbk)
-          m-gen (MancerBank.gen mbk)
-          m-rad (MancerBank.rad mbk)
-          eb (EngineState.enemies state)
-          h-alive (EnemyBank.alive eb)
-          h-idx (EnemyBank.idx eb)
-          h-gen (EnemyBank.gen eb)
-          h-rad (EnemyBank.rad eb)
-          cbank (EngineState.critters state)
-          a-alive (CritterBank.alive cbank)
-          a-idx (CritterBank.idx cbank)
-          a-gen (CritterBank.gen cbank)
-          a-rad (CritterBank.rad cbank)]
+          ab (EngineState.actors state)
+          al (ActorBank.alive ab)
+          kd (ActorBank.kind ab)
+          a-idx (ActorBank.idx ab)
+          a-gen (ActorBank.gen ab)
+          a-rad (ActorBank.rad ab)]
       (do
-        (for [mk 0 4]
-          (when (and (< tcnt 38) @(Array.unsafe-nth m-alive mk))
-            (let [ment (ECS.Entity.init (Handle.init @(Array.unsafe-nth m-idx mk) @(Array.unsafe-nth m-gen mk)))
-                  mcb-opt (the (Maybe CompBody) (get-component ecs &ment))]
-              (match mcb-opt
-                (Maybe.Nothing) ()
-                (Maybe.Just mcb)
-                  (let [mpos (RigidBody.position (CompBody.rb &mcb))
-                        mx (Double.to-float @(Vector3.x mpos))
-                        my (Double.to-float @(Vector3.y mpos))
-                        mz (Double.to-float @(Vector3.z mpos))
-                        mr (+ @(Array.unsafe-nth m-rad mk) 0.22f)
-                        b0 (* tcnt 4)
-                        b1 (* (+ tcnt 1) 4)]
-                    (do
-                      (Array.aset! tc b0 mx)
-                      (Array.aset! tc (+ b0 1) my)
-                      (Array.aset! tc (+ b0 2) mz)
-                      (Array.aset! tc (+ b0 3) mr)
-                      (Array.aset! tid tcnt (+ 100 mk))
-                      (Array.aset! tc b1 mx)
-                      (Array.aset! tc (+ b1 1) (+ my 0.72f))
-                      (Array.aset! tc (+ b1 2) mz)
-                      (Array.aset! tc (+ b1 3) (+ mr 100.0f))
-                      (Array.aset! tid (+ tcnt 1) (+ 100 mk))
-                      (set! tcnt (+ tcnt 2))))))))
-        (for [hk 0 16]
-          (when (and (< tcnt 39) @(Array.unsafe-nth h-alive hk))
-            (let [hent (ECS.Entity.init (Handle.init @(Array.unsafe-nth h-idx hk) @(Array.unsafe-nth h-gen hk)))
-                  hcb-opt (the (Maybe CompBody) (get-component ecs &hent))]
-              (match hcb-opt
-                (Maybe.Nothing) ()
-                (Maybe.Just hcb)
-                  (let [hpos (RigidBody.position (CompBody.rb &hcb))
-                        b (* tcnt 4)]
-                    (do
-                      (Array.aset! tc b (Double.to-float @(Vector3.x hpos)))
-                      (Array.aset! tc (+ b 1) (Double.to-float @(Vector3.y hpos)))
-                      (Array.aset! tc (+ b 2) (Double.to-float @(Vector3.z hpos)))
-                      (Array.aset! tc (+ b 3) (+ @(Array.unsafe-nth h-rad hk) 0.16f))
-                      (Array.aset! tid tcnt (+ 200 hk))
-                      (set! tcnt (+ tcnt 1))))))))
-        (for [k 0 16]
-          (when (and (< tcnt 40) @(Array.unsafe-nth a-alive k))
-            (let [aent (ECS.Entity.init (Handle.init @(Array.unsafe-nth a-idx k) @(Array.unsafe-nth a-gen k)))
+        ;; Pass 1: Hostile Mancers & Hoppers prioritized first (`cid = 1000 + slot` -> `< 2000` for Chain-Lightning!)
+        (for [slot 0 MAX-ACTORS]
+          (when (and (< tcnt 38) @(Array.unsafe-nth al slot))
+            (let [k @(Array.unsafe-nth kd slot)]
+              (when (or (= k ActorKind.MANCER) (= k ActorKind.HOPPER))
+                (let [ent (ECS.Entity.init (Handle.init @(Array.unsafe-nth a-idx slot) @(Array.unsafe-nth a-gen slot)))
+                      cb-opt (the (Maybe CompBody) (get-component ecs &ent))]
+                  (match cb-opt
+                    (Maybe.Nothing) ()
+                    (Maybe.Just cb)
+                      (let [pos (RigidBody.position (CompBody.rb &cb))
+                            px (Double.to-float @(Vector3.x pos))
+                            py (Double.to-float @(Vector3.y pos))
+                            pz (Double.to-float @(Vector3.z pos))
+                            pr @(Array.unsafe-nth a-rad slot)
+                            b0 (* tcnt 4)]
+                        (if (= k ActorKind.MANCER)
+                          (let [mr (+ pr 0.22f)
+                                b1 (* (+ tcnt 1) 4)]
+                            (do
+                              (Array.aset! tc b0 px)
+                              (Array.aset! tc (+ b0 1) py)
+                              (Array.aset! tc (+ b0 2) pz)
+                              (Array.aset! tc (+ b0 3) mr)
+                              (Array.aset! tid tcnt (+ 1000 slot))
+                              (Array.aset! tc b1 px)
+                              (Array.aset! tc (+ b1 1) (+ py 0.72f))
+                              (Array.aset! tc (+ b1 2) pz)
+                              (Array.aset! tc (+ b1 3) (+ mr 100.0f))
+                              (Array.aset! tid (+ tcnt 1) (+ 1000 slot))
+                              (set! tcnt (+ tcnt 2))))
+                          (do
+                            (Array.aset! tc b0 px)
+                            (Array.aset! tc (+ b0 1) py)
+                            (Array.aset! tc (+ b0 2) pz)
+                            (Array.aset! tc (+ b0 3) (+ pr 0.16f))
+                            (Array.aset! tid tcnt (+ 1000 slot))
+                            (set! tcnt (+ tcnt 1)))))))))))
+        ;; Pass 2: Slimes (`cid = 2000 + slot`)
+        (for [slot 0 MAX-ACTORS]
+          (when (and (< tcnt 40)
+                     (and @(Array.unsafe-nth al slot) (= @(Array.unsafe-nth kd slot) ActorKind.SLIME)))
+            (let [aent (ECS.Entity.init (Handle.init @(Array.unsafe-nth a-idx slot) @(Array.unsafe-nth a-gen slot)))
                   acb-opt (the (Maybe CompBody) (get-component ecs &aent))]
               (match acb-opt
                 (Maybe.Nothing) ()
@@ -789,8 +751,8 @@
                       (Array.aset! tc b (Double.to-float @(Vector3.x apos)))
                       (Array.aset! tc (+ b 1) (Double.to-float @(Vector3.y apos)))
                       (Array.aset! tc (+ b 2) (Double.to-float @(Vector3.z apos)))
-                      (Array.aset! tc (+ b 3) (+ @(Array.unsafe-nth a-rad k) 0.14f))
-                      (Array.aset! tid tcnt (+ 300 k))
+                      (Array.aset! tc (+ b 3) (+ @(Array.unsafe-nth a-rad slot) 0.14f))
+                      (Array.aset! tid tcnt (+ 2000 slot))
                       (set! tcnt (+ tcnt 1))))))))
         (WandBelt.set-target-count! wb tcnt))))
 
@@ -914,42 +876,20 @@
   (defn check-entity-hit-cached [wb sx sy sz rad]
     (>= (WandSystem.find-entity-hit-cached wb sx sy sz rad) 0))
 
-  ;; Resolve live 3D root position of a `🍯 Sticky` creature host (`100..103` Mancer, `200..215` Hopper, `300..315` Slime)
+  ;; Resolve live 3D root position of a `🍯 Sticky` creature host (`1000+slot` Hostile, `2000+slot` Slime)
   (defn read-stuck-host [state sid]
-    (let [ecs (EngineState.ecs-world state)]
-      (if (>= sid 300)
-        (let [k (- sid 300)
-              cbank (EngineState.critters state)]
-          (if (and (>= k 0) (and (< k 16) @(Array.unsafe-nth (CritterBank.alive cbank) k)))
-            (let [aent (ECS.Entity.init (Handle.init @(Array.unsafe-nth (CritterBank.idx cbank) k)
-                                                     @(Array.unsafe-nth (CritterBank.gen cbank) k)))
-                  acb-opt (the (Maybe CompBody) (get-component ecs &aent))]
-              (match acb-opt
-                (Maybe.Nothing) (Pair.init false (Vector3.init 0.0 0.0 0.0))
-                (Maybe.Just acb) (Pair.init true @(RigidBody.position (CompBody.rb &acb)))))
-            (Pair.init false (Vector3.init 0.0 0.0 0.0))))
-        (if (>= sid 200)
-          (let [hk (- sid 200)
-                eb (EngineState.enemies state)]
-            (if (and (>= hk 0) (and (< hk 16) @(Array.unsafe-nth (EnemyBank.alive eb) hk)))
-              (let [hent (ECS.Entity.init (Handle.init @(Array.unsafe-nth (EnemyBank.idx eb) hk)
-                                                       @(Array.unsafe-nth (EnemyBank.gen eb) hk)))
-                    hcb-opt (the (Maybe CompBody) (get-component ecs &hent))]
-                (match hcb-opt
-                  (Maybe.Nothing) (Pair.init false (Vector3.init 0.0 0.0 0.0))
-                  (Maybe.Just hcb) (Pair.init true @(RigidBody.position (CompBody.rb &hcb)))))
-              (Pair.init false (Vector3.init 0.0 0.0 0.0))))
-          (if (>= sid 100)
-            (let [mk (- sid 100)
-                  mbk (EngineState.mancers state)]
-              (if (and (>= mk 0) (and (< mk 4) @(Array.unsafe-nth (MancerBank.alive mbk) mk)))
-                (let [ment (ECS.Entity.init (Handle.init @(Array.unsafe-nth (MancerBank.idx mbk) mk)
-                                                         @(Array.unsafe-nth (MancerBank.gen mbk) mk)))
-                      mcb-opt (the (Maybe CompBody) (get-component ecs &ment))]
-                  (match mcb-opt
-                    (Maybe.Nothing) (Pair.init false (Vector3.init 0.0 0.0 0.0))
-                    (Maybe.Just mcb) (Pair.init true @(RigidBody.position (CompBody.rb &mcb)))))
-                (Pair.init false (Vector3.init 0.0 0.0 0.0))))
-            (Pair.init false (Vector3.init 0.0 0.0 0.0)))))))
+    (let [ecs (EngineState.ecs-world state)
+          ab (EngineState.actors state)
+          slot (if (>= sid 2000) (- sid 2000) (- sid 1000))]
+      (if (and (>= slot 0)
+               (and (< slot MAX-ACTORS)
+                    @(Array.unsafe-nth (ActorBank.alive ab) slot)))
+        (let [ent (ECS.Entity.init (Handle.init @(Array.unsafe-nth (ActorBank.idx ab) slot)
+                                                 @(Array.unsafe-nth (ActorBank.gen ab) slot)))
+              cb-opt (the (Maybe CompBody) (get-component ecs &ent))]
+          (match cb-opt
+            (Maybe.Nothing) (Pair.init false (Vector3.init 0.0 0.0 0.0))
+            (Maybe.Just cb) (Pair.init true @(RigidBody.position (CompBody.rb &cb)))))
+        (Pair.init false (Vector3.init 0.0 0.0 0.0)))))
 
 )

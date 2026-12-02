@@ -114,6 +114,39 @@ const LIQUID_MASK: u32   = 0x03FC0000u;
 const GAS_MASK: u32      = 0x7C000000u;
 const SOLID_MASK: u32    = 0x8003FFFEu;
 
+const TAG_FLAMMABLE: u32      = 1u;
+const TAG_IGNITER: u32        = 2u;
+const TAG_EXPLOSIVE: u32      = 4u;
+const TAG_MELTABLE: u32       = 8u;
+const TAG_FREEZABLE: u32      = 16u;
+const TAG_EVAPORABLE: u32     = 32u;
+const TAG_CORRODIBLE: u32     = 64u;
+const TAG_ACIDIC: u32         = 128u;
+const TAG_SOLUBLE: u32        = 256u;
+const TAG_CONDUCTIVE: u32     = 512u;
+const TAG_SHOCKING: u32       = 1024u;
+const TAG_GRANULAR: u32       = 2048u;
+const TAG_LIGHT_FLUID: u32    = 4096u;
+const TAG_HEAVY_GAS: u32      = 8192u;
+const TAG_BRITTLE: u32        = 16384u;
+const TAG_TOXIC: u32          = 32768u;
+const TAG_HEALING: u32        = 65536u;
+const TAG_RADIOACTIVE: u32    = 131072u;
+const TAG_SLIPPERY: u32       = 262144u;
+const TAG_STICKY: u32         = 524288u;
+const TAG_BREATHABLE: u32     = 1048576u;
+const TAG_LUMINESCENT: u32    = 2097152u;
+const TAG_TRANSPARENT: u32    = 4194304u;
+const TAG_EXTINGUISHER: u32   = 8388608u;
+const TAG_INDESTRUCTIBLE: u32 = 16777216u;
+const TAG_ANTI_GRAVITY: u32   = 33554432u;
+const TAG_BOUNCY: u32         = 67108864u;
+const TAG_ABSORBENT: u32      = 134217728u;
+const TAG_DISSIPATES: u32     = 268435456u;
+const TAG_ORGANIC: u32        = 536870912u;
+const TAG_MAGNETIC: u32       = 1073741824u;
+const TAG_STAINABLE: u32      = 2147483648u;
+
 fn is_solid_id(id: u32) -> bool {
     return id >= 1u && (id <= 17u || id == 31u);
 }
@@ -122,60 +155,138 @@ fn is_liquid_id(id: u32) -> bool {
 }
 fn is_gas_id(id: u32) -> bool {
     return id >= 26u && id <= 30u;
+}
+fn clamp_mat_u(id: f32) -> u32 {
+    if (abs(id) < 0.5) { return 0u; }
+    return clamp(u32(round(abs(id))), 0u, 31u);
 }
 ")
 
-(def wgsl-material-entity-structs "
-const MAT_AIR: u32       = 0u;
-const MAT_STONE: u32     = 1u;
-const MAT_SOIL: u32      = 2u;
-const MAT_WOOD: u32      = 3u;
-const MAT_COAL: u32      = 4u;
-const MAT_STEEL: u32     = 5u;
-const MAT_ICE: u32       = 6u;
-const MAT_GLASS: u32     = 7u;
-const MAT_CRYSTAL: u32   = 8u;
-const MAT_OBSIDIAN: u32  = 9u;
-const MAT_GOLD: u32      = 10u;
-const MAT_SAND: u32      = 11u;
-const MAT_GUNPOWDER: u32 = 12u;
-const MAT_SLIME: u32     = 13u;
-const MAT_SPORE_POD: u32 = 14u;
-const MAT_FOLIAGE: u32   = 15u;
-const MAT_SEAL: u32      = 16u;
-const MAT_WATER: u32     = 18u;
-const MAT_OIL: u32       = 19u;
-const MAT_LAVA: u32      = 20u;
-const MAT_ACID: u32      = 21u;
-const MAT_BLOOD: u32     = 22u;
-const MAT_AMBROSIA: u32  = 23u;
-const MAT_CRYO: u32      = 24u;
-const MAT_MERCURY: u32   = 25u;
-const MAT_STEAM: u32     = 26u;
-const MAT_SMOKE: u32     = 27u;
-const MAT_FIRE: u32      = 28u;
-const MAT_FIREDAMP: u32  = 29u;
-const MAT_MIASMA: u32    = 30u;
-const MAT_BEDROCK: u32   = 31u;
-
-const LIQUID_ID_MIN: u32 = 18u;
-const LIQUID_ID_MAX: u32 = 25u;
-const GAS_ID_MIN: u32    = 26u;
-const GAS_ID_MAX: u32    = 30u;
-const LIQUID_MASK: u32   = 0x03FC0000u;
-const GAS_MASK: u32      = 0x7C000000u;
-const SOLID_MASK: u32    = 0x8003FFFEu;
-
-fn is_solid_id(id: u32) -> bool {
-    return id >= 1u && (id <= 17u || id == 31u);
-}
-fn is_liquid_id(id: u32) -> bool {
-    return id >= 18u && id <= 25u;
-}
-fn is_gas_id(id: u32) -> bool {
-    return id >= 26u && id <= 30u;
+(def wgsl-torus-math "
+fn positive_mod(n: i32, m: i32) -> i32 {
+    let r = n % m;
+    if (r < 0) {
+        return r + m;
+    }
+    return r;
 }
 
+fn wrap_ip_160(v: vec3<i32>) -> vec3<i32> {
+    return ((v % vec3<i32>(160)) + vec3<i32>(160)) % vec3<i32>(160);
+}
+
+fn wrap_torus_160(p: vec3<f32>) -> vec3<i32> {
+    let w = p - floor(p / 160.0) * 160.0;
+    return vec3<i32>(clamp(w, vec3<f32>(0.0), vec3<f32>(159.0)));
+}
+
+fn wrap_torus_uvw(p: vec3<f32>) -> vec3<f32> {
+    let w = p - floor(p / 160.0) * 160.0;
+    return clamp(w / 160.0, vec3<f32>(0.002), vec3<f32>(0.998));
+}
+
+fn torus_box_min_u(u_cd: vec4<f32>, u_cr: vec4<f32>, u_cu: vec4<f32>) -> vec3<f32> {
+    return vec3<f32>(round(u_cd.w) - 2.0, round(u_cr.w) - 2.0, round(u_cu.w) - 2.0) * 32.0;
+}
+
+fn torus_win_min_u(u_cd: vec4<f32>, u_cr: vec4<f32>, u_cu: vec4<f32>) -> vec3<i32> {
+    let cx = i32(round(u_cd.w)) - 2;
+    let cy = i32(round(u_cr.w)) - 2;
+    let cz = i32(round(u_cu.w)) - 2;
+    return vec3<i32>(
+        positive_mod(cx, 5) * 32,
+        positive_mod(cy, 5) * 32,
+        positive_mod(cz, 5) * 32
+    );
+}
+
+fn torus_world_pos_u(ip: vec3<i32>, u_cd: vec4<f32>, u_cr: vec4<f32>, u_cu: vec4<f32>) -> vec3<f32> {
+    let offset_cx = i32(round(u_cd.w)) - 2;
+    let offset_cy = i32(round(u_cr.w)) - 2;
+    let offset_cz = i32(round(u_cu.w)) - 2;
+    let slot_x = ip.x / 32;
+    let slot_y = ip.y / 32;
+    let slot_z = ip.z / 32;
+    let lx = ip.x % 32;
+    let ly = ip.y % 32;
+    let lz = ip.z % 32;
+    let qx = offset_cx + positive_mod(slot_x - positive_mod(offset_cx, 5), 5);
+    let qy = offset_cy + positive_mod(slot_y - positive_mod(offset_cy, 5), 5);
+    let qz = offset_cz + positive_mod(slot_z - positive_mod(offset_cz, 5), 5);
+    return vec3<f32>(f32(qx * 32 + lx), f32(qy * 32 + ly), f32(qz * 32 + lz));
+}
+
+fn is_slot_unstreamed_u(ip: vec3<i32>, sp: vec4<f32>, wm: vec4<f32>) -> bool {
+    if (sp.y < 0.5) { return false; }
+    let slot = u32((ip.x / 32) + (ip.y / 32) * 5 + (ip.z / 32) * 25);
+    let w_idx = slot / 21u;
+    let b_idx = slot % 21u;
+    var wf: f32 = 0.0;
+    switch (w_idx) {
+        case 0u: { wf = sp.z; }
+        case 1u: { wf = sp.w; }
+        case 2u: { wf = wm.x; }
+        case 3u: { wf = wm.y; }
+        case 4u: { wf = wm.z; }
+        default: { wf = wm.w; }
+    }
+    return ((u32(round(wf)) >> b_idx) & 1u) != 0u;
+}
+
+fn torus_step_in_window_u(base_ip: vec3<i32>, delta: vec3<i32>, win_min: vec3<i32>, sp: vec4<f32>, wm: vec4<f32>) -> bool {
+    let lp = (base_ip - win_min + vec3<i32>(160)) % 160;
+    let nlp = lp + delta;
+    if (nlp.x < 0 || nlp.x >= 160 || nlp.y < 0 || nlp.y >= 160 || nlp.z < 0 || nlp.z >= 160) {
+        return false;
+    }
+    let nip = (base_ip + delta + vec3<i32>(160)) % 160;
+    return !is_slot_unstreamed_u(nip, sp, wm);
+}
+
+fn pack_pair(a: f32, b: f32) -> f32 {
+    let qa = floor(clamp(a, 0.0, 1.0) * 4095.0 + 0.5);
+    let qb = clamp(b, 0.0, 1.0) * 0.9992;
+    return qa + qb;
+}
+
+fn unpack_pair(p: f32) -> vec2<f32> {
+    let cp = max(0.0, p);
+    let qa = floor(cp);
+    let qb = (cp - qa) / 0.9992;
+    return vec2<f32>(clamp(qa / 4095.0, 0.0, 1.0), clamp(qb, 0.0, 1.0));
+}
+
+fn pack_quartet(v: vec4<f32>) -> f32 {
+    let q = floor(clamp(v, vec4<f32>(0.0), vec4<f32>(1.0)) * 63.0 + vec4<f32>(0.5));
+    return q.x + q.y * 64.0 + q.z * 4096.0 + q.w * 262144.0;
+}
+
+fn unpack_quartet(p: f32) -> vec4<f32> {
+    let cp = max(0.0, floor(p + 0.5));
+    let qx = cp % 64.0;
+    let qy = floor(cp / 64.0) % 64.0;
+    let qz = floor(cp / 4096.0) % 64.0;
+    let qw = floor(cp / 262144.0) % 64.0;
+    return clamp(vec4<f32>(qx, qy, qz, qw) / 63.0, vec4<f32>(0.0), vec4<f32>(1.0));
+}
+
+fn unpack_air_tp(f: vec4<f32>) -> vec2<f32> {
+    if (f.w > -0.5) { return vec2<f32>(0.20, 0.0); }
+    return unpack_pair(f.x);
+}
+
+fn unpack_air_vm(f: vec4<f32>) -> vec2<f32> {
+    if (f.w > -0.5) { return vec2<f32>(0.0, 0.0); }
+    return unpack_pair(f.y);
+}
+
+fn unpack_air_tg(f: vec4<f32>) -> vec2<f32> {
+    if (f.w > -0.5) { return vec2<f32>(0.50, 0.50); }
+    return unpack_pair(f.z);
+}
+")
+
+(def wgsl-material-struct "
 struct Material {
     id: f32,
     r: f32,
@@ -194,12 +305,29 @@ struct Material {
     roughness: f32,
     ior_decay: f32,
 }
+")
+
+(def wgsl-entity-struct "
 struct Entity {
     pos_type: vec4<f32>,
     extents_rad: vec4<f32>,
     color: vec4<f32>,
 }
 ")
+
+(def wgsl-particle-struct "
+struct Particle {
+    pos: vec3<f32>,
+    life: f32,
+    vel: vec3<f32>,
+    max_life_type: f32,
+}
+")
+
+(def wgsl-material-entity-structs
+  (let [s0 (String.append wgsl-mat-id-constants wgsl-torus-math)
+        s1 (String.append &s0 wgsl-material-struct)]
+    (String.append &s1 wgsl-entity-struct)))
 
 (def wgsl-uniforms-struct "
 struct Uniforms {

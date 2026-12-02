@@ -21,16 +21,20 @@
         ;; === Mode 4: `🌀 Mag-Lev Wall-Skimmer` (`[🧲 Magnet + 🔄 Invert]`) ===
         (do
           (when do-em?
-            (let [mbk4 (EngineState.mancers state)
-                  o-st4 (MancerBank.orb-state mbk4)
-                  o-id4 (MancerBank.orb-idx mbk4)
-                  o-gn4 (MancerBank.orb-gen mbk4)
+            (let [ab4 (EngineState.actors state)
+                  al4 (ActorBank.alive ab4)
+                  kd4 (ActorBank.kind ab4)
+                  o-st4 (ActorBank.state ab4)
+                  o-id4 (ActorBank.idx ab4)
+                  o-gn4 (ActorBank.gen ab4)
                   grab4 @(RigBelt.grab-idx (EngineState.rig state))
                   dpx4 (Double.from-float px)
                   dpy4 (Double.from-float py)
                   dpz4 (Double.from-float pz)]
-              (for [ok 0 20]
-                (when (> @(Array.unsafe-nth o-st4 ok) 0)
+              (for [ok 0 MAX-ACTORS]
+                (when (and @(Array.unsafe-nth al4 ok)
+                           (and (= @(Array.unsafe-nth kd4 ok) ActorKind.ORB)
+                                (> @(Array.unsafe-nth o-st4 ok) 0)))
                   (let [oidx @(Array.unsafe-nth o-id4 ok)]
                     (when (not (Uint64.= grab4 oidx))
                       (let [oent (ECS.Entity.init (Handle.init oidx @(Array.unsafe-nth o-gn4 ok)))
@@ -121,26 +125,29 @@
                                            (Double.to-float @(Vector3.y &nvec))
                                            (Double.to-float @(Vector3.z &nvec)))
                 grab-idx @(RigBelt.grab-idx (EngineState.rig state))
-                mbk (EngineState.mancers state)
-                o-state (MancerBank.orb-state mbk)
-                o-owner (MancerBank.orb-owner mbk)
-                o-idx (MancerBank.orb-idx mbk)
-                o-gen (MancerBank.orb-gen mbk)
-                m-alive (MancerBank.alive mbk)
-                m-idx (MancerBank.idx mbk)
-                m-gen (MancerBank.gen mbk)
-                cbank (EngineState.critters state)
-                a-alive (CritterBank.alive cbank)
-                a-idx (CritterBank.idx cbank)
-                a-gen (CritterBank.gen cbank)
-                a-state (CritterBank.state cbank)
+                ab (EngineState.actors state)
+                al (ActorBank.alive ab)
+                kd (ActorBank.kind ab)
+                a-state (ActorBank.state ab)
+                o-owner (ActorBank.owner ab)
+                a-idx (ActorBank.idx ab)
+                a-gen (ActorBank.gen ab)
+                fallback-m (let [fm -1]
+                             (do
+                               (for [mi 0 MAX-ACTORS]
+                                 (when (and (< fm 0)
+                                            (and @(Array.unsafe-nth al mi) (= @(Array.unsafe-nth kd mi) ActorKind.MANCER)))
+                                   (set! fm mi)))
+                               fm))
                 alpha (Physics.clamp 0.22 0.68 (* (Double.from-float fdt) 10.5))]
             (do
               ;; 1. Ecomancer Halo Orb Hijack (`mgm = 1, 3, 5, 6`) & Return-to-Sender Sniper Parry (`mgm = 2, 6`)!
-              (for [ok 0 20]
-                (when (> @(Array.unsafe-nth o-state ok) 0)
-                  (let [oidx @(Array.unsafe-nth o-idx ok)
-                        ogen @(Array.unsafe-nth o-gen ok)
+              (for [ok 0 MAX-ACTORS]
+                (when (and @(Array.unsafe-nth al ok)
+                           (and (= @(Array.unsafe-nth kd ok) ActorKind.ORB)
+                                (> @(Array.unsafe-nth a-state ok) 0)))
+                  (let [oidx @(Array.unsafe-nth a-idx ok)
+                        ogen @(Array.unsafe-nth a-gen ok)
                         prev-owner @(Array.unsafe-nth o-owner ok)]
                     (when (not (Uint64.= grab-idx oidx))
                       (let [oent (ECS.Entity.init (Handle.init oidx ogen))
@@ -158,17 +165,17 @@
                                 (do
                                   (MancerSystem.hijack-orb-by-idx! state oidx)
                                   (when (or (= mgm 2) (and (= mgm 6) (= (Int.mod ok 2) 0)))
-                                    (let [tgt-m (if (and (>= prev-owner 0) (and (< prev-owner 4) @(Array.unsafe-nth m-alive prev-owner)))
+                                    (let [tgt-m (if (and (>= prev-owner 0)
+                                                         (and (< prev-owner MAX-ACTORS)
+                                                              (and @(Array.unsafe-nth al prev-owner)
+                                                                   (= @(Array.unsafe-nth kd prev-owner) ActorKind.MANCER))))
                                                   prev-owner
-                                                  (if @(Array.unsafe-nth m-alive 0) 0
-                                                  (if @(Array.unsafe-nth m-alive 1) 1
-                                                  (if @(Array.unsafe-nth m-alive 2) 2
-                                                  (if @(Array.unsafe-nth m-alive 3) 3 -1)))))
+                                                  fallback-m)
                                           parry-spd (if (= mgm 6) 84.0 62.0)
                                           ob (RigidBody.body orb)]
                                       (if (>= tgt-m 0)
-                                        (let [ment (ECS.Entity.init (Handle.init @(Array.unsafe-nth m-idx tgt-m)
-                                                                                 @(Array.unsafe-nth m-gen tgt-m)))
+                                        (let [ment (ECS.Entity.init (Handle.init @(Array.unsafe-nth a-idx tgt-m)
+                                                                                 @(Array.unsafe-nth a-gen tgt-m)))
                                               mcb-opt (the (Maybe CompBody) (get-component ecs &ment))]
                                           (match mcb-opt
                                             (Maybe.Nothing) ()
@@ -202,20 +209,7 @@
 
               ;; 2. Peel clinging wall/ceiling Slimes into dynamic magnetic flight (`mgm = 1, 3, 5, 6`)!
               (when (/= mgm 2)
-                (for [ak 0 16]
-                  (when (and @(Array.unsafe-nth a-alive ak) (< @(Array.unsafe-nth a-state ak) 3))
-                    (let [aent (ECS.Entity.init (Handle.init @(Array.unsafe-nth a-idx ak) @(Array.unsafe-nth a-gen ak)))
-                          acb-opt (the (Maybe CompBody) (get-component ecs &aent))]
-                      (match acb-opt
-                        (Maybe.Nothing) ()
-                        (Maybe.Just acb)
-                          (let [apos @(RigidBody.position (CompBody.rb &acb))
-                                adx (- @(Vector3.x &apos) dpx)
-                                ady (- @(Vector3.y &apos) dpy)
-                                adz (- @(Vector3.z &apos) dpz)
-                                ad (Double.sqrt (+ (+ (* adx adx) (* ady ady)) (* adz adz)))]
-                            (when (< ad dem-r)
-                              (Array.aset! a-state ak 4))))))))
+                (ActorSystem.peel-slimes-in-sphere! state ecs dpx dpy dpz dem-r))
 
               ;; 3. `🌩️ MAGNETAR` (`mgm == 6`): Wrenches live `24k` Gold Nuggets & Boulders directly out of nearby cave walls!
               (when (and (= mgm 6) (= (Int.mod (+ fc (* bi 3)) 8) 0))
@@ -340,18 +334,10 @@
                                        (Physics.clamp -88.0 88.0 (+ (* @(Vector3.x &old-v) keep) (* @(Vector3.x &tv) blend)))
                                        (Physics.clamp -72.0 72.0 (+ (* @(Vector3.y &old-v) keep) (* @(Vector3.y &tv) blend)))
                                        (Physics.clamp -88.0 88.0 (+ (* @(Vector3.z &old-v) keep) (* @(Vector3.z &tv) blend))))
-                                  nspd (Double.to-float (Vector3.mag &nv))
-                                  hslot (EnemySystem.hopper-slot-by-idx state eidx)
-                                  mslot (if (>= hslot 0) -1 (MancerSystem.mancer-slot-by-idx state eidx))]
+                                  nspd (Double.to-float (Vector3.mag &nv))]
                               (do
-                                (when (and (>= hslot 0) (> nspd 16.0f))
-                                  (do
-                                    (Array.aset! (EnemyBank.hurt-cd (EngineState.enemies state)) hslot 0.22f)
-                                    (Array.aset! (EnemyBank.prev-spd (EngineState.enemies state)) hslot nspd)))
-                                (when (and (>= mslot 0) (> nspd 16.0f))
-                                  (do
-                                    (Array.aset! (MancerBank.hurt-cd mbk) mslot 0.22f)
-                                    (Array.aset! (MancerBank.prev-spd mbk) mslot nspd)))
+                                (when (> nspd 16.0f)
+                                  (ActorSystem.arm-wall-splat! state eidx 0.22f nspd))
                                 (Body.set-body-type! b (BodyType.Dynamic))
                                 (Body.set-inv-mass! b 1.0)
                                 (Body.set-is-sleeping! b false)

@@ -1,19 +1,104 @@
+;; =============================================================================
+;; systems/spawning.carp — Off-Hand Flint Matches (`ActorKind.MATCH` in `ActorBank`)
+;;   Thrown & Mancer-flicked matches are first-class actors (`hull=MAT_WOOD`,
+;;   `cargo=MAT_FIRE`, `flags = GRABBABLE | BURNING`) with GPU wind drift & snuffing!
+;; =============================================================================
+
 (defmodule SpawningSystem
-  (defn char-match-entity! [ecs idx gen]
-    (when (> (Uint64.to-long idx) 0l)
-      (let [ent (ECS.Entity.init (Handle.init idx gen))
-            cb-opt (the (Maybe CompBody) (get-component ecs &ent))]
-        (match cb-opt
-          (Maybe.Just _)
-            (ECS.add-component! ecs &ent (CompColor.init (Vector3.init 0.14 0.11 0.09)))
-          (Maybe.Nothing) ()))))
+  ;; Char an active burning matchstick into an inert wooden stick (stays grab/throwable until 22s age!)
+  (defn char-match-slot! [state slot]
+    (let [ab (EngineState.actors state)
+          ecs (EngineState.ecs-world state)]
+      (when (and (>= slot 0)
+                 (and (< slot MAX-ACTORS)
+                      (and @(Array.unsafe-nth (ActorBank.alive ab) slot)
+                           (= @(Array.unsafe-nth (ActorBank.kind ab) slot) ActorKind.MATCH))))
+        (let [ent (ECS.Entity.init (Handle.init @(Array.unsafe-nth (ActorBank.idx ab) slot)
+                                                @(Array.unsafe-nth (ActorBank.gen ab) slot)))]
+          (do
+            (ActorSystem.clear-flag! ab slot ActorFlags.BURNING)
+            (Array.aset! (ActorBank.hp ab) slot 0.0f)
+            (Array.aset! (ActorBank.fill ab) slot 0.0f)
+            (Array.aset! (ActorBank.cargo-mat ab) slot 0.0f)
+            (when (Maybe.just? &(the (Maybe CompBody) (get-component ecs &ent)))
+              (ECS.add-component! ecs &ent (CompColor.init (Vector3.init 0.14 0.11 0.09)))))))))
+
+  ;; Snuff a lit match with Water/Extinguisher/Gust -> steam puff + smoke!
+  (defn snuff-match-slot! [state slot]
+    (let [ab (EngineState.actors state)]
+      (when (and (>= slot 0)
+                 (and (< slot MAX-ACTORS)
+                      (and @(Array.unsafe-nth (ActorBank.alive ab) slot)
+                           (and (= @(Array.unsafe-nth (ActorBank.kind ab) slot) ActorKind.MATCH)
+                                (ActorSystem.has-flag? ab slot ActorFlags.BURNING)))))
+        (let [ps (EngineState.particles state)
+              b3 (* slot 3)
+              mx @(Array.unsafe-nth (ActorBank.vec-a ab) b3)
+              my @(Array.unsafe-nth (ActorBank.vec-a ab) (+ b3 1))
+              mz @(Array.unsafe-nth (ActorBank.vec-a ab) (+ b3 2))]
+          (do
+            (SpawningSystem.char-match-slot! state slot)
+            (ActorBank.set-match-flash! ab -1.0f)
+            (ParticleSystem.emit! ps mx my mz 0.0f 3.2f 0.0f 1.4f 22 226.0f 0.55f 0.0f)
+            (ParticleSystem.emit-smoke! ps mx my mz 8))))))
+
+  ;; Keep at most 8 lit matches so `uniforms.matches[0..7]` services every burning match 1:1!
+  (defn cap-lit-matches! [state]
+    (let [ab (EngineState.actors state)
+          al (ActorBank.alive ab)
+          kd (ActorBank.kind ab)
+          tm (ActorBank.timer ab)
+          lit-cnt 0
+          oldest-lit -1
+          oldest-age -1.0f]
+      (do
+        (for [i 0 MAX-ACTORS]
+          (when (and @(Array.unsafe-nth al i)
+                     (and (= @(Array.unsafe-nth kd i) ActorKind.MATCH)
+                          (ActorSystem.has-flag? ab i ActorFlags.BURNING)))
+            (let [a @(Array.unsafe-nth tm i)]
+              (do
+                (set! lit-cnt (+ lit-cnt 1))
+                (when (> a oldest-age)
+                  (do
+                    (set! oldest-age a)
+                    (set! oldest-lit i)))))))
+        (when (and (>= lit-cnt 8) (>= oldest-lit 0))
+          (SpawningSystem.char-match-slot! state oldest-lit)))))
+
+  ;; Shared spawner for both Player [Z]/MMB flint strikes and Ecomancer igniter-match flicks!
+  (defn spawn-lit-match! [state spawn-pos vel radius]
+    (do
+      (SpawningSystem.cap-lit-matches! state)
+      (let [slot (ActorSystem.alloc-slot! state)]
+        (if (< slot 0)
+          -1
+          (let [ab (EngineState.actors state)
+                ecs (EngineState.ecs-world state)
+                e (GameWorld.create-entity! ecs)
+                rb (RigidBody.new @&spawn-pos (Quaternion.identity) 0.95 0.50 0.58 0.14 0.14 0.14)
+                vol (Volume.Ball (Sphere.init @&spawn-pos radius))
+                hdr-col (Vector3.init 2.85 1.48 0.32)
+                b3 (* slot 3)]
+            (do
+              (Body.set-velocity! (RigidBody.body &rb) vel)
+              (add-component! ecs &e (CompBody.init rb))
+              (add-component! ecs &e (CompVolume.init vol))
+              (add-component! ecs &e (CompColor.init hdr-col))
+              (ActorSystem.bind-entity! ab slot &e ActorKind.MATCH
+                (Int.bit-or ActorFlags.GRABBABLE ActorFlags.BURNING) 0
+                3.0f 28.0f 1.0f (Double.to-float radius) 14.0f 14.0f)
+              (Array.aset! (ActorBank.vec-a ab) b3 (Double.to-float @(Vector3.x &spawn-pos)))
+              (Array.aset! (ActorBank.vec-a ab) (+ b3 1) (Double.to-float @(Vector3.y &spawn-pos)))
+              (Array.aset! (ActorBank.vec-a ab) (+ b3 2) (Double.to-float @(Vector3.z &spawn-pos)))
+              slot))))))
 
   (defn update! [state input dt]
     (let [player (EngineState.player state)
           cam (Player.camera player)
           ps (EngineState.particles state)
           ecs (EngineState.ecs-world state)
-          mb (EngineState.matches state)
+          ab (EngineState.actors state)
           fc @(EngineState.frame-count state)
           fdt (Double.to-float dt)]
       (do
@@ -47,146 +132,121 @@
         ;; Off-Hand Matchbox / Flint Snap (Z or Middle Mouse Button)
         (when (and (or (InputManager.action-pressed? input "strike-match")
                        (InputManager.action-pressed? input "strike-match-mmb"))
-                   (> (- fc @(MatchBook.last-frame mb)) 10))
-          (do
-            (MatchBook.set-last-frame! mb fc)
-            (let [slot (Int.mod @(MatchBook.slot mb) 8)
-                  m-idx (MatchBook.idx mb)
-                  m-gen (MatchBook.gen mb)
-                  m-life (MatchBook.life mb)
-                  m-pos (MatchBook.pos mb)
-                  old-life @(Array.unsafe-nth m-life slot)
-                  pos (Camera.pos cam)
-                  dir (Camera.front cam)
-                  right (Camera.right cam)
-                  up (Camera.up cam)
-                  sx-d (- (+ (- @(Vector3.x pos) (* @(Vector3.x right) 0.30)) (* @(Vector3.x dir) 0.70)) (* @(Vector3.x up) 0.12))
-                  sy-d (- (+ (- @(Vector3.y pos) (* @(Vector3.y right) 0.30)) (* @(Vector3.y dir) 0.70)) (* @(Vector3.y up) 0.12))
-                  sz-d (- (+ (- @(Vector3.z pos) (* @(Vector3.z right) 0.30)) (* @(Vector3.z dir) 0.70)) (* @(Vector3.z up) 0.12))
-                  vx-d (+ (* @(Vector3.x dir) 16.5) (* @(Vector3.x up) 2.4))
-                  vy-d (+ (* @(Vector3.y dir) 16.5) (* @(Vector3.y up) 2.4))
-                  vz-d (+ (* @(Vector3.z dir) 16.5) (* @(Vector3.z up) 2.4))
-                  spawn-pos (Vector3.init sx-d sy-d sz-d)
-                  vel (Vector3.init vx-d vy-d vz-d)
-                  sx (Double.to-float sx-d)
-                  sy (Double.to-float sy-d)
-                  sz (Double.to-float sz-d)
-                  fx (Double.to-float @(Vector3.x dir))
-                  fy (Double.to-float @(Vector3.y dir))
-                  fz (Double.to-float @(Vector3.z dir))]
-              (do
-                (when (> old-life 0.0f)
-                  (SpawningSystem.char-match-entity! ecs @(Array.unsafe-nth m-idx slot) @(Array.unsafe-nth m-gen slot)))
-                (MatchBook.set-slot! mb (inc slot))
-                ;; Flint-strike spark shower right at the off-hand
-                (ParticleSystem.emit-sparks! ps sx sy sz fx fy fz 22)
-                (let [e (GameWorld.create-entity! ecs)
-                      rb (RigidBody.new @&spawn-pos (Quaternion.identity) 0.95 0.50 0.58 0.14 0.14 0.14)
-                      vol (Volume.Ball (Sphere.init spawn-pos 0.16))
-                      hdr-col (Vector3.init 2.85 1.48 0.32)]
-                  (do
-                    (Body.set-velocity! (RigidBody.body &rb) vel)
-                    (add-component! ecs &e (CompBody.init rb))
-                    (add-component! ecs &e (CompVolume.init vol))
-                    (add-component! ecs &e (CompColor.init hdr-col))
-                    (let [idx (ECS.Entity.index &e)
-                          gen (ECS.Entity.generation &e)
-                          ecs-ptr (Unsafe.coerce (EngineState.ecs-world state))
-                          base (* slot 3)]
-                      (do
-                        (Array.aset! m-idx slot idx)
-                        (Array.aset! m-gen slot gen)
-                        (Array.aset! m-life slot 14.0f)
-                        (Array.aset! m-pos base sx)
-                        (Array.aset! m-pos (+ base 1) sy)
-                        (Array.aset! m-pos (+ base 2) sz)
-                        (MatchBook.set-flash! mb 1.0f)
-                        (let [_ (Coordinator.schedule! (EngineState.coord state) (AppEvent.DespawnEntity ecs-ptr idx gen) 22000l)] ())
-                        ()))))))))
+                   (> (- fc @(ActorBank.match-last-frame ab)) 10))
+          (let [pos (Camera.pos cam)
+                dir (Camera.front cam)
+                right (Camera.right cam)
+                up (Camera.up cam)
+                sx-d (- (+ (- @(Vector3.x pos) (* @(Vector3.x right) 0.30)) (* @(Vector3.x dir) 0.70)) (* @(Vector3.x up) 0.12))
+                sy-d (- (+ (- @(Vector3.y pos) (* @(Vector3.y right) 0.30)) (* @(Vector3.y dir) 0.70)) (* @(Vector3.y up) 0.12))
+                sz-d (- (+ (- @(Vector3.z pos) (* @(Vector3.z right) 0.30)) (* @(Vector3.z dir) 0.70)) (* @(Vector3.z up) 0.12))
+                vx-d (+ (* @(Vector3.x dir) 16.5) (* @(Vector3.x up) 2.4))
+                vy-d (+ (* @(Vector3.y dir) 16.5) (* @(Vector3.y up) 2.4))
+                vz-d (+ (* @(Vector3.z dir) 16.5) (* @(Vector3.z up) 2.4))
+                spawn-pos (Vector3.init sx-d sy-d sz-d)
+                vel (Vector3.init vx-d vy-d vz-d)
+                sx (Double.to-float sx-d)
+                sy (Double.to-float sy-d)
+                sz (Double.to-float sz-d)
+                fx (Double.to-float @(Vector3.x dir))
+                fy (Double.to-float @(Vector3.y dir))
+                fz (Double.to-float @(Vector3.z dir))]
+            (do
+              (ActorBank.set-match-last-frame! ab fc)
+              (ParticleSystem.emit-sparks! ps sx sy sz fx fy fz 22)
+              (when (>= (SpawningSystem.spawn-lit-match! state spawn-pos vel 0.16) 0)
+                (ActorBank.set-match-flash! ab 1.0f)))))
 
-        ;; Update up to 8 active burning matches (positions, GPU wind drift, ember trails, burnout, and Water/Vacuum/Gust snuffing)
-        (let [m-idx (MatchBook.idx mb)
-              m-gen (MatchBook.gen mb)
-              m-life (MatchBook.life mb)
-              m-pos (MatchBook.pos mb)
+        ;; Step all active Match actors (`ActorKind.MATCH`): GPU wind drift, ember trails, snuffing, burnout, & 22s stick despawn!
+        (let [al (ActorBank.alive ab)
+              kd (ActorBank.kind ab)
+              a-idx (ActorBank.idx ab)
+              a-gen (ActorBank.gen ab)
+              a-hp (ActorBank.hp ab)
+              a-fill (ActorBank.fill ab)
+              a-timer (ActorBank.timer ab)
+              a-veca (ActorBank.vec-a ab)
+              a-pslot (ActorBank.probe-slot ab)
               raw-rb (gpu-readback-get-raw)
               snuff-bits (Float.round (gpu-readback-get-match-snuff))
               lit-count 0]
           (do
-            (for [i 0 8]
-              (let [life @(Array.unsafe-nth m-life i)]
-                (when (> life 0.0f)
-                  (let [idx @(Array.unsafe-nth m-idx i)
-                        gen @(Array.unsafe-nth m-gen i)
-                        ent (ECS.Entity.init (Handle.init idx gen))
-                        cb-opt (the (Maybe CompBody) (get-component ecs &ent))]
-                    (match cb-opt
-                      (Maybe.Nothing)
-                        (Array.aset! m-life i 0.0f)
-                      (Maybe.Just cb)
+            (for [slot 0 MAX-ACTORS]
+              (when (and @(Array.unsafe-nth al slot)
+                         (= @(Array.unsafe-nth kd slot) ActorKind.MATCH))
+                (let [idx @(Array.unsafe-nth a-idx slot)
+                      gen @(Array.unsafe-nth a-gen slot)
+                      ent (ECS.Entity.init (Handle.init idx gen))
+                      cb-opt (the (Maybe CompBody) (get-component ecs &ent))
+                      next-age (+ @(Array.unsafe-nth a-timer slot) fdt)]
+                  (match cb-opt
+                    (Maybe.Nothing)
+                      (ActorSystem.clear-slot-ex! state slot false)
+                    (Maybe.Just cb)
+                      (if (> next-age 22.0f)
+                        (ActorSystem.destroy-slot! state slot)
                         (let [rb (CompBody.rb &cb)
                               pos (RigidBody.position rb)
                               mx (Double.to-float @(Vector3.x pos))
                               my (Double.to-float @(Vector3.y pos))
                               mz (Double.to-float @(Vector3.z pos))
-                              base (* i 3)
-                              vbase (+ 384 (* i 4))
-                              mvx (Pointer.to-value (Pointer.add raw-rb (Long.from-int vbase)))
-                              mvy (Pointer.to-value (Pointer.add raw-rb (Long.from-int (+ vbase 1))))
-                              mvz (Pointer.to-value (Pointer.add raw-rb (Long.from-int (+ vbase 2))))
+                              b3 (* slot 3)
+                              lit? (ActorSystem.has-flag? ab slot ActorFlags.BURNING)
+                              pslot @(Array.unsafe-nth a-pslot slot)
+                              has-p? (and (>= pslot 0) (< pslot 8))
+                              vbase (+ 384 (* pslot 4))
+                              mvx (if has-p? (Pointer.to-value (Pointer.add raw-rb (Long.from-int vbase))) 0.0f)
+                              mvy (if has-p? (Pointer.to-value (Pointer.add raw-rb (Long.from-int (+ vbase 1)))) 0.0f)
+                              mvz (if has-p? (Pointer.to-value (Pointer.add raw-rb (Long.from-int (+ vbase 2)))) 0.0f)
                               mspd2 (+ (+ (* mvx mvx) (* mvy mvy)) (* mvz mvz))
-                              snuffed? (/= 0 (Int.bit-and snuff-bits (Int.bit-shift-left 1 i)))]
+                              snuffed? (and has-p? (/= 0 (Int.bit-and snuff-bits (Int.bit-shift-left 1 pslot))))]
                           (do
-                            (Array.aset! m-pos base mx)
-                            (Array.aset! m-pos (+ base 1) my)
-                            (Array.aset! m-pos (+ base 2) mz)
-                            ;; Lightweight matchsticks roll and curve along 3D cave winds & Bellows drafts!
-                            (when (> mspd2 0.12f)
-                              (let [b (RigidBody.body rb)
-                                    ov @(Body.velocity b)
-                                    wg (* 8.2 dt)
-                                    nv (Vector3.init (+ @(Vector3.x &ov) (* (Double.from-float mvx) wg))
-                                                     (+ @(Vector3.y &ov) (* (Double.from-float mvy) (* wg 0.75)))
-                                                     (+ @(Vector3.z &ov) (* (Double.from-float mvz) wg)))]
-                                (do
-                                  (Body.set-is-sleeping! b false)
-                                  (Body.set-velocity! b nv)
-                                  (RigidBody.set-body! rb @b)
-                                  (ECS.add-component! ecs &ent (CompBody.init @rb)))))
-                            (if snuffed?
-                              ;; Water, Baromancer Vacuum, or Hurricane Gust snuffed the match (*tssst!* / *fwoosh!* -> charred stick)
+                            (Array.aset! a-timer slot next-age)
+                            (Array.aset! a-veca b3 mx)
+                            (Array.aset! a-veca (+ b3 1) my)
+                            (Array.aset! a-veca (+ b3 2) mz)
+                            (when lit?
                               (do
-                                (Array.aset! m-life i 0.0f)
-                                (MatchBook.set-flash! mb -1.0f)
-                                (ECS.add-component! ecs &ent (CompColor.init (Vector3.init 0.14 0.11 0.09)))
-                                (ParticleSystem.emit! ps mx my mz (* mvx 1.6f) 3.2f (* mvz 1.6f) 1.4f 22 226.0f 0.55f 0.0f)
-                                (ParticleSystem.emit-smoke! ps mx my mz 8))
-                              (let [new-life (- life fdt)]
-                                (if (<= new-life 0.0f)
-                                  ;; Natural burnout after ~14s
-                                  (do
-                                    (Array.aset! m-life i 0.0f)
-                                    (ECS.add-component! ecs &ent (CompColor.init (Vector3.init 0.14 0.11 0.09)))
-                                    (ParticleSystem.emit-smoke! ps mx my mz 6))
-                                  (let [norm (Float.clamp 0.0f 1.0f (/ new-life 14.0f))
-                                        cr (Double.from-float (+ 2.15f (* 0.80f norm)))
-                                        cg (Double.from-float (+ 1.02f (* 0.48f norm)))]
+                                ;; Lightweight matchsticks roll and curve along 3D cave winds & Bellows drafts!
+                                (when (> mspd2 0.12f)
+                                  (let [b (RigidBody.body rb)
+                                        ov @(Body.velocity b)
+                                        wg (* 8.2 dt)
+                                        nv (Vector3.init (+ @(Vector3.x &ov) (* (Double.from-float mvx) wg))
+                                                         (+ @(Vector3.y &ov) (* (Double.from-float mvy) (* wg 0.75)))
+                                                         (+ @(Vector3.z &ov) (* (Double.from-float mvz) wg)))]
                                     (do
-                                      (Array.aset! m-life i new-life)
-                                      (set! lit-count (inc lit-count))
-                                      (ECS.add-component! ecs &ent (CompColor.init (Vector3.init cr cg 0.22)))
-                                      (when (= (Int.mod (+ fc i) 2) 0)
-                                        (ParticleSystem.emit! ps mx (+ my 0.08f) mz (* mvx 1.8f) (+ 1.4f (* mvy 1.2f)) (* mvz 1.8f) 0.42f 2 PARTICLE-TYPE-SPARKS 0.65f 0.4f))
-                                      (when (= (Int.mod (+ fc (* i 3)) 7) 0)
-                                        (ParticleSystem.emit-smoke! ps mx (+ my 0.12f) mz 1))))))))))))))
-            (MatchBook.set-lit-count! mb lit-count)
-            (let [fl @(MatchBook.flash mb)
+                                      (Body.set-is-sleeping! b false)
+                                      (Body.set-velocity! b nv)
+                                      (RigidBody.set-body! rb @b)
+                                      (ECS.add-component! ecs &ent (CompBody.init @rb)))))
+                                (if snuffed?
+                                  (SpawningSystem.snuff-match-slot! state slot)
+                                  (let [new-life (- @(Array.unsafe-nth a-hp slot) fdt)]
+                                    (if (<= new-life 0.0f)
+                                      (do
+                                        (SpawningSystem.char-match-slot! state slot)
+                                        (ParticleSystem.emit-smoke! ps mx my mz 6))
+                                      (let [norm (Float.clamp 0.0f 1.0f (/ new-life 14.0f))
+                                            cr (Double.from-float (+ 2.15f (* 0.80f norm)))
+                                            cg (Double.from-float (+ 1.02f (* 0.48f norm)))]
+                                        (do
+                                          (Array.aset! a-hp slot new-life)
+                                          (Array.aset! a-fill slot norm)
+                                          (set! lit-count (inc lit-count))
+                                          (ECS.add-component! ecs &ent (CompColor.init (Vector3.init cr cg 0.22)))
+                                          (when (= (Int.mod (+ fc slot) 2) 0)
+                                            (ParticleSystem.emit! ps mx (+ my 0.08f) mz (* mvx 1.8f) (+ 1.4f (* mvy 1.2f)) (* mvz 1.8f) 0.42f 2 PARTICLE-TYPE-SPARKS 0.65f 0.4f))
+                                          (when (= (Int.mod (+ fc (* slot 3)) 7) 0)
+                                            (ParticleSystem.emit-smoke! ps mx (+ my 0.12f) mz 1))))))))))))))))
+            (ActorBank.set-match-lit-count! ab lit-count)
+            (let [fl @(ActorBank.match-flash ab)
                   next-fl (if (> fl 0.02f)
                             (Float.clamp 0.0f 1.0f (- fl (* fdt 3.2f)))
                             (if (< fl -0.02f)
                               (Float.clamp -1.0f 0.0f (+ fl (* fdt 2.2f)))
                               0.0f))]
               (do
-                (MatchBook.set-flash! mb next-fl)
+                (ActorBank.set-match-flash! ab next-fl)
                 (js-sync-match lit-count fl))))))))
 )

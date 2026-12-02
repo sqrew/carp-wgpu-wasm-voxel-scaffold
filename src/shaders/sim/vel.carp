@@ -20,66 +20,6 @@ fn write_vel(idx: u32, v: vec4<f32>) {
     vel_half_out[idx] = vec2<u32>(pack2x16float(v.xy), pack2x16float(v.zw));
 }
 
-fn positive_mod(n: i32, m: i32) -> i32 {
-    let r = n % m;
-    if (r < 0) {
-        return r + m;
-    }
-    return r;
-}
-
-fn get_win_min() -> vec3<i32> {
-    let cx = i32(round(u.cam_dir.w)) - 2;
-    let cy = i32(round(u.cam_right.w)) - 2;
-    let cz = i32(round(u.cam_up.w)) - 2;
-    return vec3<i32>(
-        positive_mod(cx, 5) * 32,
-        positive_mod(cy, 5) * 32,
-        positive_mod(cz, 5) * 32
-    );
-}
-
-fn get_world_pos(ip: vec3<i32>, _cam_pos: vec3<f32>) -> vec3<f32> {
-    let cx = i32(round(u.cam_dir.w));
-    let cy = i32(round(u.cam_right.w));
-    let cz = i32(round(u.cam_up.w));
-    let offset_cx = cx - 2;
-    let offset_cy = cy - 2;
-    let offset_cz = cz - 2;
-    let slot_x = ip.x / 32;
-    let slot_y = ip.y / 32;
-    let slot_z = ip.z / 32;
-    let lx = ip.x % 32;
-    let ly = ip.y % 32;
-    let lz = ip.z % 32;
-    let qx = offset_cx + positive_mod(slot_x - positive_mod(offset_cx, 5), 5);
-    let qy = offset_cy + positive_mod(slot_y - positive_mod(offset_cy, 5), 5);
-    let qz = offset_cz + positive_mod(slot_z - positive_mod(offset_cz, 5), 5);
-    return vec3<f32>(f32(qx * 32 + lx), f32(qy * 32 + ly), f32(qz * 32 + lz));
-}
-
-fn unpack_pair_v(p: f32) -> vec2<f32> {
-    let cp = max(0.0, p);
-    let qa = floor(cp);
-    let qb = (cp - qa) / 0.9992;
-    return vec2<f32>(clamp(qa / 4095.0, 0.0, 1.0), clamp(qb, 0.0, 1.0));
-}
-
-fn unpack_air_tp_v(f: vec4<f32>) -> vec2<f32> {
-    if (f.w > -0.5) { return vec2<f32>(0.20, 0.0); }
-    return unpack_pair_v(f.x);
-}
-
-fn unpack_air_vm_v(f: vec4<f32>) -> vec2<f32> {
-    if (f.w > -0.5) { return vec2<f32>(0.0, 0.0); }
-    return unpack_pair_v(f.y);
-}
-
-fn unpack_air_tg_v(f: vec4<f32>) -> vec2<f32> {
-    if (f.w > -0.5) { return vec2<f32>(0.50, 0.50); }
-    return unpack_pair_v(f.z);
-}
-
 fn is_solid_ip(c_ip: vec3<i32>) -> bool {
     return textureLoad(solid_texture, c_ip, 0).g * 0.5 < 0.008;
 }
@@ -228,7 +168,7 @@ fn main(
             var max_shock = abs(self_v.w);
             let sf = field_in[idx];
             if (sf.w <= -0.5) {
-                if (unpack_air_tp_v(sf).x > 0.78 || unpack_air_vm_v(sf).x > 0.74) { ignited = true; }
+                if (unpack_air_tp(sf).x > 0.78 || unpack_air_vm(sf).x > 0.74) { ignited = true; }
             }
             if (raw_gas.g > 0.12 && (get_mat_tags(abs(raw_gas.r), 0u) & TAG_IGNITER) != 0u) { ignited = true; }
             if (raw_liq.g > 0.12 && (get_mat_tags(abs(raw_liq.r), 0u) & TAG_IGNITER) != 0u) { ignited = true; }
@@ -278,8 +218,8 @@ fn main(
 
     // Read local Master Ambient Field (T, P, tau, G) for two-way thermodynamic/barometric/chrono/gravitational coupling!
     let self_f = field_in[idx];
-    let self_tp = unpack_air_tp_v(self_f);
-    let self_tg = unpack_air_tg_v(self_f);
+    let self_tp = unpack_air_tp(self_f);
+    let self_tg = unpack_air_tg(self_f);
     let time_scale = clamp(self_tg.x * 2.0, 0.05, 1.85);
     let in_breeze_zone = (world_p.y > 20.0) && (raw_sol.g < 8.5 || raw_gas.g > 0.01 || distance(world_p, u.cam_pos.xyz) < 34.0);
 
@@ -361,12 +301,12 @@ fn main(
 
     var grad_field_P = vec3<f32>(0.0);
     if (!(far_air && abs(self_tp.x - 0.20) <= 0.04 && self_tp.y < 0.002 && u.pad1 < 0.5 && bh_calm_v)) {
-        let f_xm = select(unpack_air_tp_v(field_in[u32(ip_xm.x) + u32(ip_xm.y) * 160u + u32(ip_xm.z) * 25600u]).y, self_tp.y, s_xm);
-        let f_xp = select(unpack_air_tp_v(field_in[u32(ip_xp.x) + u32(ip_xp.y) * 160u + u32(ip_xp.z) * 25600u]).y, self_tp.y, s_xp);
-        let f_ym = select(unpack_air_tp_v(field_in[u32(ip_ym.x) + u32(ip_ym.y) * 160u + u32(ip_ym.z) * 25600u]).y, self_tp.y, s_ym);
-        let f_yp = select(unpack_air_tp_v(field_in[u32(ip_yp.x) + u32(ip_yp.y) * 160u + u32(ip_yp.z) * 25600u]).y, self_tp.y, s_yp);
-        let f_zm = select(unpack_air_tp_v(field_in[u32(ip_zm.x) + u32(ip_zm.y) * 160u + u32(ip_zm.z) * 25600u]).y, self_tp.y, s_zm);
-        let f_zp = select(unpack_air_tp_v(field_in[u32(ip_zp.x) + u32(ip_zp.y) * 160u + u32(ip_zp.z) * 25600u]).y, self_tp.y, s_zp);
+        let f_xm = select(unpack_air_tp(field_in[u32(ip_xm.x) + u32(ip_xm.y) * 160u + u32(ip_xm.z) * 25600u]).y, self_tp.y, s_xm);
+        let f_xp = select(unpack_air_tp(field_in[u32(ip_xp.x) + u32(ip_xp.y) * 160u + u32(ip_xp.z) * 25600u]).y, self_tp.y, s_xp);
+        let f_ym = select(unpack_air_tp(field_in[u32(ip_ym.x) + u32(ip_ym.y) * 160u + u32(ip_ym.z) * 25600u]).y, self_tp.y, s_ym);
+        let f_yp = select(unpack_air_tp(field_in[u32(ip_yp.x) + u32(ip_yp.y) * 160u + u32(ip_yp.z) * 25600u]).y, self_tp.y, s_yp);
+        let f_zm = select(unpack_air_tp(field_in[u32(ip_zm.x) + u32(ip_zm.y) * 160u + u32(ip_zm.z) * 25600u]).y, self_tp.y, s_zm);
+        let f_zp = select(unpack_air_tp(field_in[u32(ip_zp.x) + u32(ip_zp.y) * 160u + u32(ip_zp.z) * 25600u]).y, self_tp.y, s_zp);
         grad_field_P = vec3<f32>(f_xp - f_xm, f_yp - f_ym, f_zp - f_zm) * 0.5;
     }
 

@@ -46,33 +46,12 @@
 )
 
 (defmodule VoxelRasterHook
-  (def wgsl "
-struct Material {
-    id: f32,
-    r: f32,
-    g: f32,
-    b: f32,
-    a: f32,
-    density: f32,
-    toughness: f32,
-    tags: u32,
-    viscosity: f32,
-    conductivity: f32,
-    melt_temp: f32,
-    boil_temp: f32,
-    ignition_temp: f32,
-    transitions: u32,
-    roughness: f32,
-    ior_decay: f32,
-}
-
+  (def wgsl
+    (let [h0 (String.append wgsl-mat-id-constants wgsl-torus-math)
+          h1 (String.append &h0 wgsl-material-struct)]
+      (String.append &h1 "
 @group(0) @binding(2) var light_texture: texture_3d<f32>;
 @group(0) @binding(3) var<storage, read> materials: array<Material>;
-
-fn raster_wrap_160(p: vec3<f32>) -> vec3<i32> {
-    let w = p - floor(p / 160.0) * 160.0;
-    return vec3<i32>(clamp(w, vec3<f32>(0.0), vec3<f32>(159.0)));
-}
 
 fn host_resolve_material(mat_id: u32, prim_rgba: vec4<f32>, trim_rgba: vec4<f32>, part_tint: f32) -> vec4<f32> {
     let t = clamp(part_tint, 0.0, 1.0);
@@ -81,7 +60,7 @@ fn host_resolve_material(mat_id: u32, prim_rgba: vec4<f32>, trim_rgba: vec4<f32>
         return vec4<f32>(mix(prim_rgba.rgb, trim_rgba.rgb, t), _keep_mat);
     }
     let m = materials[clamp(mat_id, 0u, 31u)];
-    let is_lum = select(0.0, 1.0, (m.tags & 2097152u) != 0u);
+    let is_lum = select(0.0, 1.0, (m.tags & TAG_LUMINESCENT) != 0u);
     let base = vec4<f32>(m.r, m.g, m.b, is_lum);
     let has_trim = (trim_rgba.r + trim_rgba.g + trim_rgba.b) > 0.02;
     let trim_c = select(base.rgb * 1.28, trim_rgba.rgb, has_trim);
@@ -92,19 +71,19 @@ fn host_sample_gi(world_pos: vec3<f32>, world_norm: vec3<f32>) -> vec3<f32> {
     let b = (world_pos + world_norm * 0.35) - vec3<f32>(0.5);
     let b0 = floor(b);
     let f = b - b0;
-    let c000 = textureLoad(light_texture, raster_wrap_160(b0 + vec3<f32>(0.0, 0.0, 0.0)), 0).rgb;
-    let c100 = textureLoad(light_texture, raster_wrap_160(b0 + vec3<f32>(1.0, 0.0, 0.0)), 0).rgb;
-    let c010 = textureLoad(light_texture, raster_wrap_160(b0 + vec3<f32>(0.0, 1.0, 0.0)), 0).rgb;
-    let c110 = textureLoad(light_texture, raster_wrap_160(b0 + vec3<f32>(1.0, 1.0, 0.0)), 0).rgb;
-    let c001 = textureLoad(light_texture, raster_wrap_160(b0 + vec3<f32>(0.0, 0.0, 1.0)), 0).rgb;
-    let c101 = textureLoad(light_texture, raster_wrap_160(b0 + vec3<f32>(1.0, 0.0, 1.0)), 0).rgb;
-    let c011 = textureLoad(light_texture, raster_wrap_160(b0 + vec3<f32>(0.0, 1.0, 1.0)), 0).rgb;
-    let c111 = textureLoad(light_texture, raster_wrap_160(b0 + vec3<f32>(1.0, 1.0, 1.0)), 0).rgb;
+    let c000 = textureLoad(light_texture, wrap_torus_160(b0 + vec3<f32>(0.0, 0.0, 0.0)), 0).rgb;
+    let c100 = textureLoad(light_texture, wrap_torus_160(b0 + vec3<f32>(1.0, 0.0, 0.0)), 0).rgb;
+    let c010 = textureLoad(light_texture, wrap_torus_160(b0 + vec3<f32>(0.0, 1.0, 0.0)), 0).rgb;
+    let c110 = textureLoad(light_texture, wrap_torus_160(b0 + vec3<f32>(1.0, 1.0, 0.0)), 0).rgb;
+    let c001 = textureLoad(light_texture, wrap_torus_160(b0 + vec3<f32>(0.0, 0.0, 1.0)), 0).rgb;
+    let c101 = textureLoad(light_texture, wrap_torus_160(b0 + vec3<f32>(1.0, 0.0, 1.0)), 0).rgb;
+    let c011 = textureLoad(light_texture, wrap_torus_160(b0 + vec3<f32>(0.0, 1.0, 1.0)), 0).rgb;
+    let c111 = textureLoad(light_texture, wrap_torus_160(b0 + vec3<f32>(1.0, 1.0, 1.0)), 0).rgb;
     let cx00 = mix(c000, c100, f.x);
     let cx10 = mix(c010, c110, f.x);
     let cx01 = mix(c001, c101, f.x);
     let cx11 = mix(c011, c111, f.x);
     return mix(mix(cx00, cx10, f.y), mix(cx01, cx11, f.y), f.z);
 }
-")
+")))
 )

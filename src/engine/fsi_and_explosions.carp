@@ -13,7 +13,7 @@
           f-gen (EngineState.fsi-gen state)
           f-rho (EngineState.fsi-rho state)
           cnt @(EngineState.fsi-count state)
-          o-state (MancerBank.orb-state (EngineState.mancers state))
+          ab (EngineState.actors state)
           raw-rb (gpu-readback-get-raw)
           safe-dt (if (> dt 0.001) dt 0.016)]
       (for [ei 0 cnt]
@@ -44,14 +44,13 @@
                                    (BodyType.Dynamic) (> @(Body.inv-mass b) 0.0)
                                    _ false)]
                       (when (and is-dyn (not (has-component? ecs &ent CompPlayer)))
-                        (let [aslot (CritterSystem.amoeba-slot-by-idx state eidx)
-                              hslot (if (>= aslot 0) -1 (EnemySystem.hopper-slot-by-idx state eidx))
-                              mslot (if (or (>= aslot 0) (>= hslot 0)) -1 (MancerSystem.mancer-slot-by-idx state eidx))
-                              oslot (MancerSystem.orb-slot-by-idx state eidx)
-                              halo-orb? (and (>= oslot 0)
-                                             (let [ost @(Array.unsafe-nth o-state oslot)]
+                        (let [aslot (ActorSystem.slot-by-idx state eidx)
+                              akind (if (>= aslot 0) @(Array.unsafe-nth (ActorBank.kind ab) aslot) 0)
+                              halo-orb? (and (= akind ActorKind.ORB)
+                                             (let [ost @(Array.unsafe-nth (ActorBank.state ab) aslot)]
                                                (or (= ost 1) (= ost 2))))
-                              ai-creature? (or (>= aslot 0) (or (>= hslot 0) (>= mslot 0)))
+                              ai-creature? (or (= akind ActorKind.SLIME)
+                                               (or (= akind ActorKind.HOPPER) (= akind ActorKind.MANCER)))
                               fspd (Double.sqrt (+ (+ (* fvx fvx) (* fvy fvy)) (* fvz fvz)))
                               gmag (Double.sqrt (+ (+ (* gpx gpx) (* gpy gpy)) (* gpz gpz)))]
                           (when (not halo-orb?)
@@ -161,9 +160,7 @@
           p-spike (Float.clamp 1.55f 2.45f (+ 1.45f (* 1.00f clamped-yld)))
           shock-r (Double.from-float (+ (* carve-r 2.05f) (* 2.20f clamped-yld)))
           chain-r (* shock-r 0.72)
-          mbk (EngineState.mancers state)
-          eb (EngineState.enemies state)
-          cbank (EngineState.critters state)]
+          ab (EngineState.actors state)]
       (do
         ;; Debounce GPU readback around this crater so async readback never echoes our own blast
         (EngineState.record-expl-cd! vq x y z 0.48f)
@@ -181,129 +178,18 @@
         ;; 3. Multi-Layer GPU Particle Explosion (sparks, shrapnel, shock-dust, rising smoke)
         (ParticleSystem.emit-explosion! ps x y z clamped-yld)
 
-        ;; 4a. Mancer Damage & Sympathetic Volatile Halo Orb Chain-Detonations
-        (for [mk 0 4]
-          (when @(Array.unsafe-nth (MancerBank.alive mbk) mk)
-            (let [midx @(Array.unsafe-nth (MancerBank.idx mbk) mk)
-                  meid (Long.to-int (Uint64.to-long midx))]
-              (when (/= meid skip-eid)
-                (let [ment (ECS.Entity.init (Handle.init midx @(Array.unsafe-nth (MancerBank.gen mbk) mk)))
-                      mcb-opt (the (Maybe CompBody) (get-component ecs &ment))]
-                  (match mcb-opt
-                    (Maybe.Nothing) ()
-                    (Maybe.Just mcb)
-                      (let [mpos @(RigidBody.position (CompBody.rb &mcb))
-                            mdx (- @(Vector3.x &mpos) px)
-                            mdy (- @(Vector3.y &mpos) py)
-                            mdz (- @(Vector3.z &mpos) pz)
-                            md (Double.sqrt (+ (+ (* mdx mdx) (* mdy mdy)) (* mdz mdz)))]
-                        (when (< md shock-r)
-                          (let [inv-m (if (> md 0.12) (/ 1.0 md) 0.0)
-                                atten (Double.to-float (- 1.0 (/ md (+ shock-r 0.6))))]
-                            (ignore (MancerSystem.damage-mancer! state mk
-                                      (* (+ 46.0f (* 42.0f clamped-yld)) atten)
-                                      (Double.to-float (* mdx inv-m))
-                                      (Double.to-float (* mdy inv-m))
-                                      (Double.to-float (* mdz inv-m))
-                                      (* (+ 15.0f (* 11.0f clamped-yld)) atten) 2)))))))))))
+        ;; 4a. Unified Actor Damage, Canister Cook-Off, Slime Peel & Sympathetic Orb Chain-Detonation!
+        (ActorSystem.apply-explosion-blast! state px py pz shock-r chain-r clamped-yld skip-eid)
 
-        (let [o-state (MancerBank.orb-state mbk)
-              o-idx (MancerBank.orb-idx mbk)
-              o-gen (MancerBank.orb-gen mbk)
-              o-mat (MancerBank.orb-mat mbk)]
-          (for [ok 0 20]
-            (when (> @(Array.unsafe-nth o-state ok) 0)
-              (let [oidx @(Array.unsafe-nth o-idx ok)
-                    oeid (Long.to-int (Uint64.to-long oidx))
-                    omat @(Array.unsafe-nth o-mat ok)]
-                (when (and (/= oeid skip-eid) (Materials.explosive? omat))
-                  (let [oent (ECS.Entity.init (Handle.init oidx @(Array.unsafe-nth o-gen ok)))
-                        ocb-opt (the (Maybe CompBody) (get-component ecs &oent))]
-                    (match ocb-opt
-                      (Maybe.Nothing) ()
-                      (Maybe.Just ocb)
-                        (let [opos @(RigidBody.position (CompBody.rb &ocb))
-                              odx (- @(Vector3.x &opos) px)
-                              ody (- @(Vector3.y &opos) py)
-                              odz (- @(Vector3.z &opos) pz)
-                              od (Double.sqrt (+ (+ (* odx odx) (* ody ody)) (* odz odz)))]
-                          (when (< od chain-r)
-                            (MancerSystem.detonate-orb-slot! state ok))))))))))
-
-        ;; 4b. Cave Hopper Damage (explosive Hoppers automatically chain-detonate via elem-tag 2!)
-        (for [hk 0 16]
-          (when @(Array.unsafe-nth (EnemyBank.alive eb) hk)
-            (let [hidx @(Array.unsafe-nth (EnemyBank.idx eb) hk)
-                  heid (Long.to-int (Uint64.to-long hidx))]
-              (when (/= heid skip-eid)
-                (let [hent (ECS.Entity.init (Handle.init hidx @(Array.unsafe-nth (EnemyBank.gen eb) hk)))
-                      hcb-opt (the (Maybe CompBody) (get-component ecs &hent))]
-                  (match hcb-opt
-                    (Maybe.Nothing) ()
-                    (Maybe.Just hcb)
-                      (let [hpos @(RigidBody.position (CompBody.rb &hcb))
-                            hdx (- @(Vector3.x &hpos) px)
-                            hdy (- @(Vector3.y &hpos) py)
-                            hdz (- @(Vector3.z &hpos) pz)
-                            hd (Double.sqrt (+ (+ (* hdx hdx) (* hdy hdy)) (* hdz hdz)))]
-                        (when (< hd shock-r)
-                          (let [inv-h (if (> hd 0.12) (/ 1.0 hd) 0.0)
-                                atten (Double.to-float (- 1.0 (/ hd (+ shock-r 0.6))))]
-                            (ignore (EnemySystem.damage-hopper! state hk
-                                      (* (+ 44.0f (* 44.0f clamped-yld)) atten)
-                                      (Double.to-float (* hdx inv-h))
-                                      (Double.to-float (* hdy inv-h))
-                                      (Double.to-float (* hdz inv-h))
-                                      (* (+ 16.0f (* 12.0f clamped-yld)) atten) 2)))))))))))
-
-        ;; 4c. Ditto-Amoebas: sympathetic chain-detonation for explosive slimes, wall-peel + ignition for others!
-        (let [a-alive (CritterBank.alive cbank)
-              a-idx (CritterBank.idx cbank)
-              a-gen (CritterBank.gen cbank)
-              a-mat (CritterBank.mat cbank)
-              a-state (CritterBank.state cbank)]
-          (for [ak 0 16]
-            (when @(Array.unsafe-nth a-alive ak)
-              (let [aidx @(Array.unsafe-nth a-idx ak)
-                    aeid (Long.to-int (Uint64.to-long aidx))]
-                (when (/= aeid skip-eid)
-                  (let [aent (ECS.Entity.init (Handle.init aidx @(Array.unsafe-nth a-gen ak)))
-                        acb-opt (the (Maybe CompBody) (get-component ecs &aent))]
-                    (match acb-opt
-                      (Maybe.Nothing) ()
-                      (Maybe.Just acb)
-                        (let [arb (CompBody.rb &acb)
-                              apos @(RigidBody.position arb)
-                              adx (- @(Vector3.x &apos) px)
-                              ady (- @(Vector3.y &apos) py)
-                              adz (- @(Vector3.z &apos) pz)
-                              ad (Double.sqrt (+ (+ (* adx adx) (* ady ady)) (* adz adz)))
-                              amat @(Array.unsafe-nth a-mat ak)]
-                          (when (< ad shock-r)
-                            (if (and (< ad chain-r) (Materials.explosive? amat))
-                              (CritterSystem.detonate-amoeba! state world ps ecs &apos ak)
-                              (let [ab (RigidBody.body arb)
-                                    burn? (Materials.flammable? amat)]
-                                (do
-                                  (Array.aset! a-state ak (if burn? 3 4))
-                                  (when burn?
-                                    (do
-                                      (Array.aset! (CritterBank.timer cbank) ak 0.0f)
-                                      (ECS.add-component! ecs &aent (CompColor.init (Materials.slime-color amat 3)))))
-                                  (Body.set-body-type! ab (BodyType.Dynamic))
-                                  (Body.set-inv-mass! ab 1.0)
-                                  (Body.set-inv-inertia! ab 4.0)
-                                  (Body.set-is-sleeping! ab false)
-                                  (RigidBody.set-body! arb @ab)
-                                  (ECS.add-component! ecs &aent (CompBody.init @arb))))))))))))))
-
-        ;; 4d. Player Blast Damage/Rocket-Jump + Dynamic RigidBody Impulse (Boulders, Nuggets, Matches, Peeled Slimes)
+        ;; 4b. Player Blast Damage/Rocket-Jump + Dynamic RigidBody Impulse (Boulders, Nuggets, Matches, Peeled Slimes)
         (query ecs (e (cb CompBody))
           (let [eidx (ECS.Entity.index &e)
-                eid (Long.to-int (Uint64.to-long eidx))]
+                eid (Long.to-int (Uint64.to-long eidx))
+                aslot (ActorSystem.slot-by-idx state eidx)
+                akind (if (>= aslot 0) @(Array.unsafe-nth (ActorBank.kind ab) aslot) 0)]
             (when (and (/= eid skip-eid)
-                       (and (< (EnemySystem.hopper-slot-by-idx state eidx) 0)
-                            (< (MancerSystem.mancer-slot-by-idx state eidx) 0)))
+                       (not (or (= akind ActorKind.HOPPER)
+                                (or (= akind ActorKind.MANCER) (= akind ActorKind.CANISTER)))))
               (let [rb (CompBody.rb cb)
                     epos (RigidBody.position rb)
                     dx (- @(Vector3.x epos) px)

@@ -12,51 +12,12 @@
   ;; Spell-Rune Emitters:
   ;;   1 = Sparkbolt, 2 = Bullet, 3 = Minimortar, 4 = Luminous Drill, 5 = Buckshot, 6 = Spitter
 
-  ;; True iff `e-idx` is a loose physics Boulder (not Player, Gauntlet-held, Gold Nugget, Match, Slime, Hopper, Mancer, or Halo Orb!)
+  ;; True iff `e-idx` is a loose physics Boulder (not Player, Gauntlet-held, or any `ActorBank` inhabitant!)
   (defn boulder-entity? [state e-idx]
     (let [eid (Long.to-int (Uint64.to-long e-idx))]
-      (if (= eid @(EngineState.player-ent-id state))
-        false
-        (let [rig (EngineState.rig state)]
-          (if (Uint64.= @(RigBelt.grab-idx rig) e-idx)
-            false
-            (let [gb (EngineState.gold state)
-                  g-alive (GoldBank.alive gb)
-                  g-idx (GoldBank.idx gb)
-                  mb (EngineState.matches state)
-                  mt-life (MatchBook.life mb)
-                  mt-idx (MatchBook.idx mb)
-                  cb (EngineState.critters state)
-                  c-alive (CritterBank.alive cb)
-                  c-idx (CritterBank.idx cb)
-                  eb (EngineState.enemies state)
-                  h-alive (EnemyBank.alive eb)
-                  h-idx (EnemyBank.idx eb)
-                  mbk (EngineState.mancers state)
-                  m-alive (MancerBank.alive mbk)
-                  m-idx (MancerBank.idx mbk)
-                  o-state (MancerBank.orb-state mbk)
-                  o-idx (MancerBank.orb-idx mbk)
-                  prot? false]
-              (do
-                (for [i 0 16]
-                  (do
-                    (when (and @(Array.unsafe-nth g-alive i) (Uint64.= @(Array.unsafe-nth g-idx i) e-idx))
-                      (set! prot? true))
-                    (when (and @(Array.unsafe-nth c-alive i) (Uint64.= @(Array.unsafe-nth c-idx i) e-idx))
-                      (set! prot? true))
-                    (when (and @(Array.unsafe-nth h-alive i) (Uint64.= @(Array.unsafe-nth h-idx i) e-idx))
-                      (set! prot? true))))
-                (for [i 0 8]
-                  (when (and (> @(Array.unsafe-nth mt-life i) 0.0f) (Uint64.= @(Array.unsafe-nth mt-idx i) e-idx))
-                    (set! prot? true)))
-                (for [i 0 4]
-                  (when (and @(Array.unsafe-nth m-alive i) (Uint64.= @(Array.unsafe-nth m-idx i) e-idx))
-                    (set! prot? true)))
-                (for [i 0 20]
-                  (when (and (> @(Array.unsafe-nth o-state i) 0) (Uint64.= @(Array.unsafe-nth o-idx i) e-idx))
-                    (set! prot? true)))
-                (not prot?))))))))
+      (and (/= eid @(EngineState.player-ent-id state))
+           (and (not (Uint64.= @(RigBelt.grab-idx (EngineState.rig state)) e-idx))
+                (< (ActorSystem.slot-by-idx state e-idx) 0)))))
 
 
   ;; Pulverize a shredded Boulder, Wall Quarry chunk, or Mancer Orb into supersonic shrapnel along Ophanim's +/-45 deg X-planes!
@@ -102,14 +63,13 @@
           msc-d (Double.from-float m-sc)
           r-pull (* 14.5 msc-d)
           r-shred (* 3.85 msc-d)
-          mbk (EngineState.mancers state)
-          o-state (MancerBank.orb-state mbk)
-          o-idx (MancerBank.orb-idx mbk)
-          o-gen (MancerBank.orb-gen mbk)
-          o-mat (MancerBank.orb-mat mbk)
-          eb (EngineState.enemies state)
-          h-hurt (EnemyBank.hurt-cd eb)
-          h-pspd (EnemyBank.prev-spd eb)
+          ab (EngineState.actors state)
+          al (ActorBank.alive ab)
+          kd (ActorBank.kind ab)
+          o-state (ActorBank.state ab)
+          o-idx (ActorBank.idx ab)
+          o-gen (ActorBank.gen ab)
+          o-mat (ActorBank.cargo-mat ab)
           shred1? false
           shred1-idx (Uint64.from-long 0l)
           shred1-gen (Uint32.from-long 0l)
@@ -127,74 +87,49 @@
         (ParticleSystem.trigger-player-parry! ps px py pz (* 4.25f m-sc) hx-a 0.18f hz-a 4.0f 0.05f)
         ;; A. Peel wall/ceiling-clinging Slimes inside `r-pull` so they get yanked straight into the Cuisinart!
         (when (= (Int.mod fc 4) 0)
-          (let [cbank (EngineState.critters state)
-                a-alive (CritterBank.alive cbank)
-                a-idx (CritterBank.idx cbank)
-                a-gen (CritterBank.gen cbank)
-                a-state (CritterBank.state cbank)]
-            (for [ak 0 16]
-              (when @(Array.unsafe-nth a-alive ak)
-                (let [aent (ECS.Entity.init (Handle.init @(Array.unsafe-nth a-idx ak) @(Array.unsafe-nth a-gen ak)))
-                      acb-opt (the (Maybe CompBody) (get-component ecs &aent))]
-                  (match acb-opt
-                    (Maybe.Nothing) ()
-                    (Maybe.Just acb)
-                      (let [arb (CompBody.rb &acb)
-                            apos @(RigidBody.position arb)
-                            adx (- @(Vector3.x &apos) dpx)
-                            ady (- @(Vector3.y &apos) dpy)
-                            adz (- @(Vector3.z &apos) dpz)]
-                        (when (< (Double.sqrt (+ (+ (* adx adx) (* ady ady)) (* adz adz))) r-pull)
-                          (let [ab (RigidBody.body arb)]
-                            (do
-                              (when (< @(Array.unsafe-nth a-state ak) 3)
-                                (Array.aset! a-state ak 4))
-                              (Body.set-body-type! ab (BodyType.Dynamic))
-                              (Body.set-inv-mass! ab 1.0)
-                              (Body.set-inv-inertia! ab 4.0)
-                              (RigidBody.set-body! arb @ab)
-                              (ECS.add-component! ecs &aent (CompBody.init @arb))))))))))))
+          (ActorSystem.peel-slimes-in-sphere! state ecs dpx dpy dpz r-pull))
 
         ;; B. Rip Ecomancer Halo Orbs out of orbit from 15.5m & shred them into 12 Mach-2 shrapnel bolts!
-        (for [ok 0 20]
-          (let [ost @(Array.unsafe-nth o-state ok)]
-            (when (> ost 0)
-              (let [oent (ECS.Entity.init (Handle.init @(Array.unsafe-nth o-idx ok) @(Array.unsafe-nth o-gen ok)))
-                    ocb-opt (the (Maybe CompBody) (get-component ecs &oent))]
-                (match ocb-opt
-                  (Maybe.Nothing) ()
-                  (Maybe.Just ocb)
-                    (let [orb (CompBody.rb &ocb)
-                          ob (RigidBody.body orb)
-                          opos @(RigidBody.position orb)
-                          gx (- dpx @(Vector3.x &opos))
-                          gy (- dpy @(Vector3.y &opos))
-                          gz (- dpz @(Vector3.z &opos))
-                          gd (Double.sqrt (+ (+ (* gx gx) (* gy gy)) (* gz gz)))
-                          omat @(Array.unsafe-nth o-mat ok)]
-                      (if (and (<= inv 0) (< gd (+ r-shred 0.45)))
-                        (if (Materials.explosive? omat)
-                          (MancerSystem.detonate-orb-slot! state ok)
-                          (let [ox (Double.to-float @(Vector3.x &opos))
-                                oy (Double.to-float @(Vector3.y &opos))
-                                oz (Double.to-float @(Vector3.z &opos))]
-                            (do
-                              (MancerSystem.destroy-orb-slot! state ok false)
-                              (WandSystem.ophanim-shred-burst! state ps ox oy oz hx-a hz-a v1x v1y v1z v2x v2y v2z
-                                omat 12 74.0f sh-dmg sh-bls sh-fx fc))))
-                        (when (and (> gd 0.20) (< gd (+ r-pull 1.5)))
-                          (let [inv-g (/ 1.0 gd)
-                                pull-s (* (if (> inv 0) (* -40.0 (Double.from-float inv-m)) 38.0) (Double.from-float imp-w))
-                                nv (Vector3.init (* (* gx inv-g) pull-s)
-                                                 (* (* gy inv-g) pull-s)
-                                                 (* (* gz inv-g) pull-s))]
-                            (do
-                              (when (or (= ost 1) (= ost 2))
-                                (Array.aset! o-state ok 3))
-                              (Body.set-is-sleeping! ob false)
-                              (Body.set-velocity! ob nv)
-                              (RigidBody.set-body! orb @ob)
-                              (ECS.add-component! ecs &oent (CompBody.init @orb))))))))))))
+        (for [ok 0 MAX-ACTORS]
+          (when (and @(Array.unsafe-nth al ok) (= @(Array.unsafe-nth kd ok) ActorKind.ORB))
+            (let [ost @(Array.unsafe-nth o-state ok)]
+              (when (> ost 0)
+                (let [oent (ECS.Entity.init (Handle.init @(Array.unsafe-nth o-idx ok) @(Array.unsafe-nth o-gen ok)))
+                      ocb-opt (the (Maybe CompBody) (get-component ecs &oent))]
+                  (match ocb-opt
+                    (Maybe.Nothing) ()
+                    (Maybe.Just ocb)
+                      (let [orb (CompBody.rb &ocb)
+                            ob (RigidBody.body orb)
+                            opos @(RigidBody.position orb)
+                            gx (- dpx @(Vector3.x &opos))
+                            gy (- dpy @(Vector3.y &opos))
+                            gz (- dpz @(Vector3.z &opos))
+                            gd (Double.sqrt (+ (+ (* gx gx) (* gy gy)) (* gz gz)))
+                            omat @(Array.unsafe-nth o-mat ok)]
+                        (if (and (<= inv 0) (< gd (+ r-shred 0.45)))
+                          (if (Materials.explosive? omat)
+                            (MancerSystem.detonate-orb-slot! state ok)
+                            (let [ox (Double.to-float @(Vector3.x &opos))
+                                  oy (Double.to-float @(Vector3.y &opos))
+                                  oz (Double.to-float @(Vector3.z &opos))]
+                              (do
+                                (MancerSystem.destroy-orb-slot! state ok false)
+                                (WandSystem.ophanim-shred-burst! state ps ox oy oz hx-a hz-a v1x v1y v1z v2x v2y v2z
+                                  omat 12 74.0f sh-dmg sh-bls sh-fx fc))))
+                          (when (and (> gd 0.20) (< gd (+ r-pull 1.5)))
+                            (let [inv-g (/ 1.0 gd)
+                                  pull-s (* (if (> inv 0) (* -40.0 (Double.from-float inv-m)) 38.0) (Double.from-float imp-w))
+                                  nv (Vector3.init (* (* gx inv-g) pull-s)
+                                                   (* (* gy inv-g) pull-s)
+                                                   (* (* gz inv-g) pull-s))]
+                              (do
+                                (when (or (= ost 1) (= ost 2))
+                                  (Array.aset! o-state ok 3))
+                                (Body.set-is-sleeping! ob false)
+                                (Body.set-velocity! ob nv)
+                                (RigidBody.set-body! orb @ob)
+                                (ECS.add-component! ecs &oent (CompBody.init @orb)))))))))))))
 
         ;; C. Ferocious 14.5m Cross-Plane Blender Suction on Creatures + Capture up to 2 Boulders per frame!
         (let [k-bl (Physics.clamp 0.0 0.56 (Double.from-float (* 11.5f fdt)))
@@ -251,13 +186,9 @@
                                      (Vector3.init
                                        (Physics.clamp -46.0 46.0 (+ @(Vector3.x &old-v) (* (- tvx @(Vector3.x &old-v)) k-bl)))
                                        (Physics.clamp -36.0 38.0 (+ @(Vector3.y &old-v) (* (- tvy @(Vector3.y &old-v)) k-bl)))
-                                       (Physics.clamp -46.0 46.0 (+ @(Vector3.z &old-v) (* (- tvz @(Vector3.z &old-v)) k-bl)))))
-                                hslot (EnemySystem.hopper-slot-by-idx state e-idx)]
+                                       (Physics.clamp -46.0 46.0 (+ @(Vector3.z &old-v) (* (- tvz @(Vector3.z &old-v)) k-bl)))))]
                             (do
-                              (when (and (>= hslot 0) (< @(Array.unsafe-nth h-hurt hslot) 0.22f))
-                                (do
-                                  (Array.aset! h-hurt hslot 0.22f)
-                                  (Array.aset! h-pspd hslot (Double.to-float (Vector3.mag &nv)))))
+                              (ActorSystem.arm-wall-splat! state e-idx 0.22f (Double.to-float (Vector3.mag &nv)))
                               (Body.set-is-sleeping! b false)
                               (Body.set-velocity! b nv)
                               (RigidBody.set-body! rb @b)
@@ -337,14 +268,13 @@
           r-eat (if is-bh?
                   (+ (* brad-d 0.25) 0.38)
                   (+ (* brad-d 0.72) 0.95))
-          mbk (EngineState.mancers state)
-          o-state (MancerBank.orb-state mbk)
-          o-idx (MancerBank.orb-idx mbk)
-          o-gen (MancerBank.orb-gen mbk)
-          o-mat (MancerBank.orb-mat mbk)
-          eb (EngineState.enemies state)
-          h-hurt (EnemyBank.hurt-cd eb)
-          h-pspd (EnemyBank.prev-spd eb)
+          ab (EngineState.actors state)
+          al (ActorBank.alive ab)
+          kd (ActorBank.kind ab)
+          o-state (ActorBank.state ab)
+          o-idx (ActorBank.idx ab)
+          o-gen (ActorBank.gen ab)
+          o-mat (ActorBank.cargo-mat ab)
           eaten 0
           eat1? false
           eat1-idx (Uint64.from-long 0l)
@@ -373,76 +303,51 @@
       (do
         ;; A. Peel wall/ceiling-clinging Slimes inside `r-well`!
         (when (= (Int.mod fc 4) 0)
-          (let [cbank (EngineState.critters state)
-                a-alive (CritterBank.alive cbank)
-                a-idx (CritterBank.idx cbank)
-                a-gen (CritterBank.gen cbank)
-                a-state (CritterBank.state cbank)]
-            (for [ak 0 16]
-              (when @(Array.unsafe-nth a-alive ak)
-                (let [aent (ECS.Entity.init (Handle.init @(Array.unsafe-nth a-idx ak) @(Array.unsafe-nth a-gen ak)))
-                      acb-opt (the (Maybe CompBody) (get-component ecs &aent))]
-                  (match acb-opt
-                    (Maybe.Nothing) ()
-                    (Maybe.Just acb)
-                      (let [arb (CompBody.rb &acb)
-                            apos @(RigidBody.position arb)
-                            adx (- @(Vector3.x &apos) dpx)
-                            ady (- @(Vector3.y &apos) dpy)
-                            adz (- @(Vector3.z &apos) dpz)]
-                        (when (< (Double.sqrt (+ (+ (* adx adx) (* ady ady)) (* adz adz))) r-well)
-                          (let [ab (RigidBody.body arb)]
-                            (do
-                              (when (< @(Array.unsafe-nth a-state ak) 3)
-                                (Array.aset! a-state ak 4))
-                              (Body.set-body-type! ab (BodyType.Dynamic))
-                              (Body.set-inv-mass! ab 1.0)
-                              (Body.set-inv-inertia! ab 4.0)
-                              (RigidBody.set-body! arb @ab)
-                              (ECS.add-component! ecs &aent (CompBody.init @arb))))))))))))
+          (ActorSystem.peel-slimes-in-sphere! state ecs dpx dpy dpz r-well))
 
         ;; B. Rip Mancer Halo Orbs out of orbit & devour them across the Event Horizon / Solar Core!
-        (for [ok 0 20]
-          (let [ost @(Array.unsafe-nth o-state ok)]
-            (when (> ost 0)
-              (let [oent (ECS.Entity.init (Handle.init @(Array.unsafe-nth o-idx ok) @(Array.unsafe-nth o-gen ok)))
-                    ocb-opt (the (Maybe CompBody) (get-component ecs &oent))]
-                (match ocb-opt
-                  (Maybe.Nothing) ()
-                  (Maybe.Just ocb)
-                    (let [orb (CompBody.rb &ocb)
-                          ob (RigidBody.body orb)
-                          opos @(RigidBody.position orb)
-                          gx (- dpx @(Vector3.x &opos))
-                          gy (- dpy @(Vector3.y &opos))
-                          gz (- dpz @(Vector3.z &opos))
-                          gd (Double.sqrt (+ (+ (* gx gx) (* gy gy)) (* gz gz)))
-                          omat @(Array.unsafe-nth o-mat ok)]
-                      (if (< gd r-eat)
-                        (do
-                          (if (and (not is-bh?) (Materials.explosive? omat))
-                            (MancerSystem.detonate-orb-slot! state ok)
-                            (MancerSystem.destroy-orb-slot! state ok false))
-                          (ParticleSystem.emit-sparks! ps
-                            (Double.to-float @(Vector3.x &opos))
-                            (Double.to-float @(Vector3.y &opos))
-                            (Double.to-float @(Vector3.z &opos))
-                            0.0f 1.0f 0.0f 16)
-                          (set! eaten (+ eaten 1)))
-                        (when (and (> gd 0.20) (< gd (+ r-well 1.5)))
-                          (let [inv-g (/ 1.0 gd)
-                                pull-s (* (if (or is-bh? pinch?) (* 42.0 (Double.from-float inv-m)) -28.0)
-                                          (Double.from-float imp-w))
-                                nv (Vector3.init (* (* gx inv-g) pull-s)
-                                                 (+ (* (* gy inv-g) pull-s) (if (or is-bh? pinch?) 0.0 6.5))
-                                                 (* (* gz inv-g) pull-s))]
-                            (do
-                              (when (or (= ost 1) (= ost 2))
-                                (Array.aset! o-state ok 3))
-                              (Body.set-is-sleeping! ob false)
-                              (Body.set-velocity! ob nv)
-                              (RigidBody.set-body! orb @ob)
-                              (ECS.add-component! ecs &oent (CompBody.init @orb))))))))))))
+        (for [ok 0 MAX-ACTORS]
+          (when (and @(Array.unsafe-nth al ok) (= @(Array.unsafe-nth kd ok) ActorKind.ORB))
+            (let [ost @(Array.unsafe-nth o-state ok)]
+              (when (> ost 0)
+                (let [oent (ECS.Entity.init (Handle.init @(Array.unsafe-nth o-idx ok) @(Array.unsafe-nth o-gen ok)))
+                      ocb-opt (the (Maybe CompBody) (get-component ecs &oent))]
+                  (match ocb-opt
+                    (Maybe.Nothing) ()
+                    (Maybe.Just ocb)
+                      (let [orb (CompBody.rb &ocb)
+                            ob (RigidBody.body orb)
+                            opos @(RigidBody.position orb)
+                            gx (- dpx @(Vector3.x &opos))
+                            gy (- dpy @(Vector3.y &opos))
+                            gz (- dpz @(Vector3.z &opos))
+                            gd (Double.sqrt (+ (+ (* gx gx) (* gy gy)) (* gz gz)))
+                            omat @(Array.unsafe-nth o-mat ok)]
+                        (if (< gd r-eat)
+                          (do
+                            (if (and (not is-bh?) (Materials.explosive? omat))
+                              (MancerSystem.detonate-orb-slot! state ok)
+                              (MancerSystem.destroy-orb-slot! state ok false))
+                            (ParticleSystem.emit-sparks! ps
+                              (Double.to-float @(Vector3.x &opos))
+                              (Double.to-float @(Vector3.y &opos))
+                              (Double.to-float @(Vector3.z &opos))
+                              0.0f 1.0f 0.0f 16)
+                            (set! eaten (+ eaten 1)))
+                          (when (and (> gd 0.20) (< gd (+ r-well 1.5)))
+                            (let [inv-g (/ 1.0 gd)
+                                  pull-s (* (if (or is-bh? pinch?) (* 42.0 (Double.from-float inv-m)) -28.0)
+                                            (Double.from-float imp-w))
+                                  nv (Vector3.init (* (* gx inv-g) pull-s)
+                                                   (+ (* (* gy inv-g) pull-s) (if (or is-bh? pinch?) 0.0 6.5))
+                                                   (* (* gz inv-g) pull-s))]
+                              (do
+                                (when (or (= ost 1) (= ost 2))
+                                  (Array.aset! o-state ok 3))
+                                (Body.set-is-sleeping! ob false)
+                                (Body.set-velocity! ob nv)
+                                (RigidBody.set-body! orb @ob)
+                                (ECS.add-component! ecs &oent (CompBody.init @orb)))))))))))))
 
         ;; C. Tilted `15.5-deg` Kerr Accretion Spiral (`is-bh?`) OR Radial Outward Solar Radiation-Pressure Gale (`not is-bh?`) on `CompBody`!
         (let [k-bl (Physics.clamp 0.0 0.58 (Double.from-float (* (if (or is-bh? pinch?) 12.5f 11.2f) fdt)))
@@ -542,13 +447,9 @@
                                   nv (Vector3.init
                                        (Physics.clamp -52.0 52.0 (+ @(Vector3.x &old-v) (* (- tvx @(Vector3.x &old-v)) k-bl)))
                                        (Physics.clamp -40.0 44.0 (+ @(Vector3.y &old-v) (* (- tvy @(Vector3.y &old-v)) k-bl)))
-                                       (Physics.clamp -52.0 52.0 (+ @(Vector3.z &old-v) (* (- tvz @(Vector3.z &old-v)) k-bl))))
-                                  hslot (EnemySystem.hopper-slot-by-idx state e-idx)]
+                                       (Physics.clamp -52.0 52.0 (+ @(Vector3.z &old-v) (* (- tvz @(Vector3.z &old-v)) k-bl))))]
                               (do
-                                (when (and (>= hslot 0) (< @(Array.unsafe-nth h-hurt hslot) 0.22f))
-                                  (do
-                                    (Array.aset! h-hurt hslot 0.22f)
-                                    (Array.aset! h-pspd hslot (Double.to-float (Vector3.mag &nv)))))
+                                (ActorSystem.arm-wall-splat! state e-idx 0.22f (Double.to-float (Vector3.mag &nv)))
                                 (Body.set-is-sleeping! b false)
                                 (Body.set-velocity! b nv)
                                 (RigidBody.set-body! rb @b)
@@ -580,101 +481,70 @@
               (ParticleSystem.emit-sparks! ps eat4-x eat4-y eat4-z 0.0f 1.0f 0.0f 14)
               (set! eaten (+ eaten 1)))))
 
-        ;; D. Event-Horizon Creature Spaghettification Climax + Relativistic `MAT_BLOOD` Marinara Polar Jets!
+        ;; D. Event-Horizon Creature & Canister Spaghettification Climax + Relativistic Polar Jets!
         (when (or is-bh? pinch?)
           (let [az-j (WandSystem.bh-az-angle state az-idx)
                 jx (* (WandSystem.fcos az-j) 0.26811f)
                 jy 0.96339f
-                jz (* (WandSystem.fsin az-j) 0.26811f)
-                h-alive (EnemyBank.alive eb)
-                h-idx (EnemyBank.idx eb)
-                h-gen (EnemyBank.gen eb)
-                m-alive (MancerBank.alive mbk)
-                m-idx (MancerBank.idx mbk)
-                m-gen (MancerBank.gen mbk)
-                m-mat (MancerBank.mat mbk)
-                cbank (EngineState.critters state)
-                c-alive (CritterBank.alive cbank)
-                c-idx (CritterBank.idx cbank)
-                c-gen (CritterBank.gen cbank)
-                c-mat (CritterBank.mat cbank)]
-            (do
-              ;; 1. Cave Hoppers: squirt tidal-shear blood while stretching, then snap across the horizon into polar marinara jets!
-              (for [hk 0 16]
-                (when @(Array.unsafe-nth h-alive hk)
-                  (let [hent (ECS.Entity.init (Handle.init @(Array.unsafe-nth h-idx hk) @(Array.unsafe-nth h-gen hk)))
-                        hcb-opt (the (Maybe CompBody) (get-component ecs &hent))]
-                    (match hcb-opt
-                      (Maybe.Nothing) ()
-                      (Maybe.Just hcb)
-                        (let [hrb (CompBody.rb &hcb)
-                              hpos @(RigidBody.position hrb)
-                              hdx (- dpx @(Vector3.x &hpos))
-                              hdy (- dpy @(Vector3.y &hpos))
-                              hdz (- dpz @(Vector3.z &hpos))
-                              hd (Double.sqrt (+ (+ (* hdx hdx) (* hdy hdy)) (* hdz hdz)))]
-                          (if (< hd (+ r-eat 0.24))
-                            (do
-                              (WandSystem.emit-bh-marinara-jets! state ps px py pz brad 22.0f 1.05f az-idx)
-                              (EnemySystem.kill-hopper! state hk &hpos jx jy jz)
-                              (set! eaten (+ eaten 2)))
-                            (when (and (< hd (* r-eat 3.8)) (= (Int.mod (+ fc hk) 7) 0))
-                              (EnemySystem.squirt-blood! state ps
-                                (Double.to-float @(Vector3.x &hpos))
-                                (Double.to-float @(Vector3.y &hpos))
-                                (Double.to-float @(Vector3.z &hpos))
-                                jx jy jz 0.55f))))))))
-
-              ;; 2. Phase-Bender Warlocks & Geometric Lawmancers: jumbo marinara / arcane quasar eruption on horizon crossing!
-              (for [mk 0 4]
-                (when @(Array.unsafe-nth m-alive mk)
-                  (let [ment (ECS.Entity.init (Handle.init @(Array.unsafe-nth m-idx mk) @(Array.unsafe-nth m-gen mk)))
-                        mcb-opt (the (Maybe CompBody) (get-component ecs &ment))]
-                    (match mcb-opt
-                      (Maybe.Nothing) ()
-                      (Maybe.Just mcb)
-                        (let [mrb (CompBody.rb &mcb)
-                              mpos @(RigidBody.position mrb)
-                              mdx (- dpx @(Vector3.x &mpos))
-                              mdy (- dpy @(Vector3.y &mpos))
-                              mdz (- dpz @(Vector3.z &mpos))
-                              md (Double.sqrt (+ (+ (* mdx mdx) (* mdy mdy)) (* mdz mdz)))
-                              mmat @(Array.unsafe-nth m-mat mk)
-                              is-law? (MancerSystem.lawmancer? mmat)]
-                          (if (< md (+ r-eat 0.30))
-                            (do
-                              (WandSystem.emit-bh-marinara-jets! state ps px py pz brad
-                                (if is-law? 0.0f 22.0f) 1.45f az-idx)
-                              (MancerSystem.kill-mancer! state mk &mpos jx jy jz)
-                              (set! eaten (+ eaten 4)))
-                            (when (and (not is-law?) (and (< md (* r-eat 3.8)) (= (Int.mod (+ fc mk) 7) 0)))
-                              (EnemySystem.squirt-blood! state ps
-                                (Double.to-float @(Vector3.x &mpos))
-                                (Double.to-float @(Vector3.y &mpos))
-                                (Double.to-float @(Vector3.z &mpos))
-                                jx jy jz 0.65f))))))))
-
-              ;; 3. Ditto-Amoebas: slurp gummy-worm slime ribbon across the horizon & fountain its stomach reagent out the poles!
-              (for [ak 0 16]
-                (when @(Array.unsafe-nth c-alive ak)
-                  (let [aent (ECS.Entity.init (Handle.init @(Array.unsafe-nth c-idx ak) @(Array.unsafe-nth c-gen ak)))
-                        acb-opt (the (Maybe CompBody) (get-component ecs &aent))]
-                    (match acb-opt
-                      (Maybe.Nothing) ()
-                      (Maybe.Just acb)
-                        (let [arb (CompBody.rb &acb)
-                              apos @(RigidBody.position arb)
-                              adx (- dpx @(Vector3.x &apos))
-                              ady (- dpy @(Vector3.y &apos))
-                              adz (- dpz @(Vector3.z &apos))
-                              ad (Double.sqrt (+ (+ (* adx adx) (* ady ady)) (* adz adz)))
-                              amat @(Array.unsafe-nth c-mat ak)
-                              s-liq (if (Materials.liquid? amat) amat 18.0f)]
-                          (when (< ad (+ r-eat 0.22))
-                            (do
-                              (WandSystem.emit-bh-marinara-jets! state ps px py pz brad s-liq 0.88f az-idx)
-                              (CritterSystem.destroy-amoeba-slot! state ak)
-                              (set! eaten (+ eaten 1))))))))))))
+                jz (* (WandSystem.fsin az-j) 0.26811f)]
+            (for [slot 0 MAX-ACTORS]
+              (when @(Array.unsafe-nth al slot)
+                (let [k @(Array.unsafe-nth kd slot)]
+                  (when (or (= k ActorKind.HOPPER)
+                            (or (= k ActorKind.MANCER)
+                                (or (= k ActorKind.SLIME) (= k ActorKind.CANISTER))))
+                    (let [ent (ECS.Entity.init (Handle.init @(Array.unsafe-nth o-idx slot) @(Array.unsafe-nth o-gen slot)))
+                          cb-opt (the (Maybe CompBody) (get-component ecs &ent))]
+                      (match cb-opt
+                        (Maybe.Nothing) ()
+                        (Maybe.Just cb)
+                          (let [rb (CompBody.rb &cb)
+                                pos @(RigidBody.position rb)
+                                dx (- dpx @(Vector3.x &pos))
+                                dy (- dpy @(Vector3.y &pos))
+                                dz (- dpz @(Vector3.z &pos))
+                                d (Double.sqrt (+ (+ (* dx dx) (* dy dy)) (* dz dz)))
+                                cmat @(Array.unsafe-nth o-mat slot)]
+                            (if (= k ActorKind.HOPPER)
+                              (if (< d (+ r-eat 0.24))
+                                (do
+                                  (WandSystem.emit-bh-marinara-jets! state ps px py pz brad 22.0f 1.05f az-idx)
+                                  (EnemySystem.kill-hopper! state slot &pos jx jy jz)
+                                  (set! eaten (+ eaten 2)))
+                                (when (and (< d (* r-eat 3.8)) (= (Int.mod (+ fc slot) 7) 0))
+                                  (EnemySystem.squirt-blood! state ps
+                                    (Double.to-float @(Vector3.x &pos))
+                                    (Double.to-float @(Vector3.y &pos))
+                                    (Double.to-float @(Vector3.z &pos))
+                                    jx jy jz 0.55f)))
+                              (if (= k ActorKind.MANCER)
+                                (let [mmat @(Array.unsafe-nth (ActorBank.hull-mat ab) slot)
+                                      is-law? (MancerSystem.lawmancer? mmat)]
+                                  (if (< d (+ r-eat 0.30))
+                                    (do
+                                      (WandSystem.emit-bh-marinara-jets! state ps px py pz brad
+                                        (if is-law? 0.0f 22.0f) 1.45f az-idx)
+                                      (MancerSystem.kill-mancer! state slot &pos jx jy jz)
+                                      (set! eaten (+ eaten 4)))
+                                    (when (and (not is-law?) (and (< d (* r-eat 3.8)) (= (Int.mod (+ fc slot) 7) 0)))
+                                      (EnemySystem.squirt-blood! state ps
+                                        (Double.to-float @(Vector3.x &pos))
+                                        (Double.to-float @(Vector3.y &pos))
+                                        (Double.to-float @(Vector3.z &pos))
+                                        jx jy jz 0.65f))))
+                                (if (= k ActorKind.SLIME)
+                                  (when (< d (+ r-eat 0.22))
+                                    (let [s-liq (if (Materials.liquid? cmat) cmat 18.0f)]
+                                      (do
+                                        (WandSystem.emit-bh-marinara-jets! state ps px py pz brad s-liq 0.88f az-idx)
+                                        (CritterSystem.destroy-amoeba-slot! state slot)
+                                        (set! eaten (+ eaten 1)))))
+                                  ;; Spaghettified Pressurized Canister snaps across the Event Horizon into relativistic cargo jets!
+                                  (when (< d (+ r-eat 0.26))
+                                    (do
+                                      (WandSystem.emit-bh-marinara-jets! state ps px py pz brad cmat 1.15f az-idx)
+                                      (ActorSystem.destroy-slot! state slot)
+                                      (set! eaten (+ eaten 2))))))))))))))))
         eaten)))
 
 
@@ -807,13 +677,9 @@
                               nv (Vector3.init
                                    (Physics.clamp -54.0 54.0 (+ (* @(Vector3.x &old-v) 0.20) (* ux fspd)))
                                    (Physics.clamp -38.0 48.0 (+ (* @(Vector3.y &old-v) 0.20) (+ (* uy fspd) 9.5)))
-                                   (Physics.clamp -54.0 54.0 (+ (* @(Vector3.z &old-v) 0.20) (* uz fspd))))
-                              hslot (EnemySystem.hopper-slot-by-idx state e-idx)]
+                                   (Physics.clamp -54.0 54.0 (+ (* @(Vector3.z &old-v) 0.20) (* uz fspd))))]
                           (do
-                            (when (>= hslot 0)
-                              (do
-                                (Array.aset! (EnemyBank.hurt-cd (EngineState.enemies state)) hslot 0.32f)
-                                (Array.aset! (EnemyBank.prev-spd (EngineState.enemies state)) hslot (Double.to-float (Vector3.mag &nv)))))
+                            (ActorSystem.arm-wall-splat! state e-idx 0.32f (Double.to-float (Vector3.mag &nv)))
                             (Body.set-is-sleeping! b false)
                             (Body.set-velocity! b nv)
                             (RigidBody.set-body! rb @b)
@@ -1453,37 +1319,9 @@
 
           ;; Peel ceiling/wall-clinging Slimes inside Gravity Anvil so they slam into the floor too!
           (when (and (> inv 0) (= (Int.mod (+ fc bi) 6) 0))
-            (let [cbank (EngineState.critters state)
-                  a-alive (CritterBank.alive cbank)
-                  a-idx (CritterBank.idx cbank)
-                  a-gen (CritterBank.gen cbank)
-                  a-state (CritterBank.state cbank)
-                  dpx0 (Double.from-float px)
-                  dpy0 (Double.from-float py)
-                  dpz0 (Double.from-float pz)
-                  r-peel (* 11.5 (Double.from-float m-sc))]
-              (for [ak 0 16]
-                (when @(Array.unsafe-nth a-alive ak)
-                  (let [aent (ECS.Entity.init (Handle.init @(Array.unsafe-nth a-idx ak) @(Array.unsafe-nth a-gen ak)))
-                        acb-opt (the (Maybe CompBody) (get-component ecs &aent))]
-                    (match acb-opt
-                      (Maybe.Nothing) ()
-                      (Maybe.Just acb)
-                        (let [arb (CompBody.rb &acb)
-                              apos @(RigidBody.position arb)
-                              adx (- @(Vector3.x &apos) dpx0)
-                              ady (- @(Vector3.y &apos) dpy0)
-                              adz (- @(Vector3.z &apos) dpz0)]
-                          (when (< (Double.sqrt (+ (+ (* adx adx) (* ady ady)) (* adz adz))) r-peel)
-                            (let [ab (RigidBody.body arb)]
-                              (do
-                                (when (< @(Array.unsafe-nth a-state ak) 3)
-                                  (Array.aset! a-state ak 4))
-                                (Body.set-body-type! ab (BodyType.Dynamic))
-                                (Body.set-inv-mass! ab 1.0)
-                                (Body.set-inv-inertia! ab 4.0)
-                                (RigidBody.set-body! arb @ab)
-                                (ECS.add-component! ecs &aent (CompBody.init @arb))))))))))))
+            (ActorSystem.peel-slimes-in-sphere! state ecs
+              (Double.from-float px) (Double.from-float py) (Double.from-float pz)
+              (* 11.5 (Double.from-float m-sc))))
 
           ;; 5. 15-Meter RigidBody Cyclone — OR `🔄 Invert` GRAVITY ANVIL smashing all bodies into the floor at -28 m/s!
           (let [dpx (Double.from-float px)
@@ -1537,9 +1375,7 @@
                                      (+ @(Vector3.z &old-v) (* (- tvz @(Vector3.z &old-v)) k-bl)))]
                             (do
                               (when (> inv 0)
-                                (let [hslot (EnemySystem.hopper-slot-by-idx state eidx)]
-                                  (when (>= hslot 0)
-                                    (Array.aset! (EnemyBank.hurt-cd (EngineState.enemies state)) hslot 0.18f))))
+                                (ActorSystem.arm-wall-splat! state eidx 0.18f -1.0f))
                               (Body.set-is-sleeping! b false)
                               (Body.set-velocity! b nv)
                               (RigidBody.set-body! rb @b)
@@ -1678,10 +1514,7 @@
                   dwz (Double.from-float wcz)
                   r-carry (Double.from-float (+ 4.25f (* new-t 3.2f)))
                   c-push (* (Double.from-float (* (if w-sol? 18.0f (if w-liq? 21.0f 23.0f)) imp-w))
-                            (Double.from-float fdt))
-                  eb (EngineState.enemies state)
-                  h-hurt (EnemyBank.hurt-cd eb)
-                  h-pspd (EnemyBank.prev-spd eb)]
+                            (Double.from-float fdt))]
               (query ecs (e (cb CompBody))
                 (let [e-idx (ECS.Entity.index &e)
                       eid (Long.to-int (Uint64.to-long e-idx))]
@@ -1700,13 +1533,9 @@
                                   nv (Vector3.init
                                        (Physics.clamp -42.0 42.0 (+ @(Vector3.x &old-v) (* (Double.from-float ux) c-push)))
                                        (Physics.clamp -32.0 34.0 (+ @(Vector3.y &old-v) (* (+ (Double.from-float uy) up-k) c-push)))
-                                       (Physics.clamp -42.0 42.0 (+ @(Vector3.z &old-v) (* (Double.from-float uz) c-push))))
-                                  hslot (EnemySystem.hopper-slot-by-idx state e-idx)]
+                                       (Physics.clamp -42.0 42.0 (+ @(Vector3.z &old-v) (* (Double.from-float uz) c-push))))]
                               (do
-                                (when (and (>= hslot 0) (< @(Array.unsafe-nth h-hurt hslot) 0.18f))
-                                  (do
-                                    (Array.aset! h-hurt hslot 0.18f)
-                                    (Array.aset! h-pspd hslot (Double.to-float (Vector3.mag &nv)))))
+                                (ActorSystem.arm-wall-splat! state e-idx 0.18f (Double.to-float (Vector3.mag &nv)))
                                 (Body.set-is-sleeping! b false)
                                 (Body.set-velocity! b nv)
                                 (RigidBody.set-body! rb @b)

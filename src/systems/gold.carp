@@ -1,68 +1,71 @@
 ;; =============================================================================
-;; Physical 24-Karat Gold System: Voxel Vein Harvesting, Clinking Nuggets,
-;; Magnetic Pouch Pickup, [4] Gauntlet Yank/Punt, & Gold Dittamoeba Ranching!
+;; Physical 24-Karat Gold System (`ActorKind.NUGGET` in `ActorBank`):
+;; Voxel Vein Harvesting, Clinking Nuggets, Magnetic Pouch Pickup,
+;; [4] Gauntlet Yank/Punt, & Gold Dittamoeba Ranching!
 ;; =============================================================================
 
 (defmodule GoldSystem
   (defn fsin [x] (Double.to-float (sin (Double.from-float x))))
   (defn fcos [x] (Double.to-float (cos (Double.from-float x))))
 
-  (defn destroy-nugget-slot! [state slot]
-    (let [gb (EngineState.gold state)
-          n-alive (GoldBank.alive gb)
-          n-idx (GoldBank.idx gb)
-          n-gen (GoldBank.gen gb)
-          ecs (EngineState.ecs-world state)]
-      (when @(Array.unsafe-nth n-alive slot)
-        (let [idx @(Array.unsafe-nth n-idx slot)
-              gen @(Array.unsafe-nth n-gen slot)
-              ent (ECS.Entity.init (Handle.init idx gen))]
-          (do
-            (GameWorld.destroy-entity! ecs &ent)
-            (Array.aset! n-alive slot false)
-            (Array.aset! (GoldBank.val gb) slot 0)
-            (Array.aset! (GoldBank.age gb) slot 0.0f))))))
-
-  (defn spawn-nugget! [state spawn-pos vel radius val]
-    (let [gb (EngineState.gold state)
-          slot (Int.mod @(GoldBank.slot gb) 16)
-          ecs (EngineState.ecs-world state)
-          col (Vector3.init 1.48 1.14 0.24)
-          rb (RigidBody.new @&spawn-pos (Quaternion.identity) 15.0 0.56 0.36 0.06 0.10 1.25)
-          vol (Volume.Ball (Sphere.init @&spawn-pos radius))]
-      (do
-        (GoldSystem.destroy-nugget-slot! state slot)
-        (GoldBank.set-slot! gb (+ slot 1))
-        (let [e (GameWorld.create-entity! ecs)]
-          (do
-            (Body.set-velocity! (RigidBody.body &rb) vel)
-            (add-component! ecs &e (CompBody.init rb))
-            (add-component! ecs &e (CompVolume.init vol))
-            (add-component! ecs &e (CompColor.init col))
-            (Array.aset! (GoldBank.alive gb) slot true)
-            (Array.aset! (GoldBank.idx gb) slot (ECS.Entity.index &e))
-            (Array.aset! (GoldBank.gen gb) slot (ECS.Entity.generation &e))
-            (Array.aset! (GoldBank.val gb) slot val)
-            (Array.aset! (GoldBank.age gb) slot 0.0f)
-            e)))))
-
   (defn nugget-slot-by-idx [state idx]
-    (let [gb (EngineState.gold state)
-          n-alive (GoldBank.alive gb)
-          n-idx (GoldBank.idx gb)
-          found -1]
-      (do
-        (for [i 0 16]
-          (when (and (< found 0)
-                     (and @(Array.unsafe-nth n-alive i)
-                          (Uint64.= idx @(Array.unsafe-nth n-idx i))))
-            (set! found i)))
-        found)))
+    (ActorSystem.slot-of-kind state idx ActorKind.NUGGET))
 
   (defn nugget-val-at [state slot]
-    (if (and (>= slot 0) (< slot 16))
-      @(Array.unsafe-nth (GoldBank.val (EngineState.gold state)) slot)
+    (if (and (>= slot 0) (< slot MAX-ACTORS))
+      (let [v (Float.round @(Array.unsafe-nth (ActorBank.fill (EngineState.actors state)) slot))]
+        (if (> v 0) v 10))
       10))
+
+  (defn destroy-nugget-slot! [state slot]
+    (let [ab (EngineState.actors state)]
+      (when (and (>= slot 0)
+                 (and (< slot MAX-ACTORS)
+                      (and @(Array.unsafe-nth (ActorBank.alive ab) slot)
+                           (= @(Array.unsafe-nth (ActorBank.kind ab) slot) ActorKind.NUGGET))))
+        (ActorSystem.destroy-slot! state slot))))
+
+  (defn evict-oldest-nugget-if-capped! [state]
+    (let [ab (EngineState.actors state)]
+      (when (>= (ActorSystem.count-kind ab ActorKind.NUGGET) 24)
+        (let [g-idx @(RigBelt.grab-idx (EngineState.rig state))
+              al (ActorBank.alive ab)
+              kd (ActorBank.kind ab)
+              tm (ActorBank.timer ab)
+              best-s -1
+              best-age -1.0f]
+          (do
+            (for [i 0 MAX-ACTORS]
+              (when (and @(Array.unsafe-nth al i)
+                         (and (= @(Array.unsafe-nth kd i) ActorKind.NUGGET)
+                              (not (Uint64.= g-idx @(Array.unsafe-nth (ActorBank.idx ab) i)))))
+                (let [a @(Array.unsafe-nth tm i)]
+                  (when (> a best-age)
+                    (do
+                      (set! best-age a)
+                      (set! best-s i))))))
+            (when (>= best-s 0)
+              (ActorSystem.destroy-slot! state best-s)))))))
+
+  (defn spawn-nugget! [state spawn-pos vel radius val]
+    (do
+      (GoldSystem.evict-oldest-nugget-if-capped! state)
+      (let [slot (ActorSystem.alloc-slot! state)
+            ab (EngineState.actors state)
+            ecs (EngineState.ecs-world state)
+            col (Vector3.init 1.48 1.14 0.24)
+            rb (RigidBody.new @&spawn-pos (Quaternion.identity) 15.0 0.56 0.36 0.06 0.10 1.25)
+            vol (Volume.Ball (Sphere.init @&spawn-pos radius))
+            e (GameWorld.create-entity! ecs)]
+        (do
+          (Body.set-velocity! (RigidBody.body &rb) vel)
+          (add-component! ecs &e (CompBody.init rb))
+          (add-component! ecs &e (CompVolume.init vol))
+          (add-component! ecs &e (CompColor.init col))
+          (when (>= slot 0)
+            (ActorSystem.bind-entity! ab slot &e ActorKind.NUGGET ActorFlags.GRABBABLE 0
+              10.0f 10.0f (Float.from-int val) (Double.to-float radius) 1.0f 1.0f))
+          e))))
 
   ;; Convert any MAT_GOLD voxels liberated by World.edit-sdf! this frame into physical nuggets!
   (defn harvest-carved-gold! [state]
@@ -109,43 +112,37 @@
           fdt (Double.to-float dt)
           fc @(EngineState.frame-count state)
           g-idx @(RigBelt.grab-idx (EngineState.rig state))
-          gb (EngineState.gold state)
-          cbank (EngineState.critters state)
-          n-alive (GoldBank.alive gb)
-          n-idx (GoldBank.idx gb)
-          n-gen (GoldBank.gen gb)
-          n-val (GoldBank.val gb)
-          n-age (GoldBank.age gb)
-          next-flash (Float.clamp 0.0f 1.0f (* @(GoldBank.flash gb) 0.88f))
-          a-alive (CritterBank.alive cbank)
-          a-idx (CritterBank.idx cbank)
-          a-gen (CritterBank.gen cbank)
-          a-mat (CritterBank.mat cbank)
-          a-fill (CritterBank.fill cbank)
-          a-rad (CritterBank.rad cbank)
-          a-state (CritterBank.state cbank)]
+          ab (EngineState.actors state)
+          al (ActorBank.alive ab)
+          kd (ActorBank.kind ab)
+          a-idx (ActorBank.idx ab)
+          a-gen (ActorBank.gen ab)
+          a-cmat (ActorBank.cargo-mat ab)
+          a-fill (ActorBank.fill ab)
+          a-rad (ActorBank.rad ab)
+          a-state (ActorBank.state ab)
+          a-timer (ActorBank.timer ab)
+          next-flash (Float.clamp 0.0f 1.0f (* @(ActorBank.gold-flash ab) 0.88f))]
       (do
         ;; 1. Spawn physical Gold Nuggets from any gold veins carved this frame
         (GoldSystem.harvest-carved-gold! state)
 
         ;; 2. Step active Gold Nuggets: Grey/Gold Slime schlorping + Magnetic Pouch Swoop!
-        (for [i 0 16]
-          (when @(Array.unsafe-nth n-alive i)
-            (let [idx @(Array.unsafe-nth n-idx i)
-                  gen @(Array.unsafe-nth n-gen i)
+        (for [i 0 MAX-ACTORS]
+          (when (and @(Array.unsafe-nth al i)
+                     (= @(Array.unsafe-nth kd i) ActorKind.NUGGET))
+            (let [idx @(Array.unsafe-nth a-idx i)
+                  gen @(Array.unsafe-nth a-gen i)
                   ent (ECS.Entity.init (Handle.init idx gen))
                   cb-opt (the (Maybe CompBody) (get-component ecs &ent))
-                  age (+ @(Array.unsafe-nth n-age i) fdt)
+                  age (+ @(Array.unsafe-nth a-timer i) fdt)
                   held-by-player? (and (> (Uint64.to-long g-idx) 0l) (Uint64.= g-idx idx))]
               (match cb-opt
                 (Maybe.Nothing)
-                  (do
-                    (Array.aset! n-alive i false)
-                    (Array.aset! n-val i 0)
-                    (Array.aset! n-age i 0.0f))
+                  (ActorSystem.clear-slot-ex! state i false)
                 (Maybe.Just cb)
                   (if (> age 75.0f)
-                    (GoldSystem.destroy-nugget-slot! state i)
+                    (ActorSystem.destroy-slot! state i)
                     (let [rb (CompBody.rb &cb)
                           b (RigidBody.body rb)
                           epos @(RigidBody.position rb)
@@ -156,10 +153,10 @@
                           dy (- py ey)
                           dz (- pz ez)
                           pdist (Double.sqrt (+ (+ (* dx dx) (* dy dy)) (* dz dz)))
-                          val @(Array.unsafe-nth n-val i)
+                          val (GoldSystem.nugget-val-at state i)
                           eaten-by-slime? false]
                       (do
-                        (Array.aset! n-age i age)
+                        (Array.aset! a-timer i age)
 
                         ;; Subtle cave-glint sparkle every ~0.5s so nuggets catch the eye in dark pits
                         (when (= (Int.mod (+ fc (* i 7)) 28) 0)
@@ -168,47 +165,49 @@
 
                         ;; Only Grey stem-cell Slimes (imprinting -> Gold!) or already Gold-locked Slimes schlorp nuggets!
                         (when (and (not held-by-player?) (> age 1.35f))
-                          (for [k 0 16]
-                            (let [km (Float.round @(Array.unsafe-nth a-mat k))]
-                              (when (and (not eaten-by-slime?)
-                                         (and @(Array.unsafe-nth a-alive k)
-                                              (and (or (<= km 0) (= km 10))
-                                                   (and (/= @(Array.unsafe-nth a-state k) 2)
-                                                        (< @(Array.unsafe-nth a-fill k) 0.99f)))))
-                                (let [aent (ECS.Entity.init (Handle.init @(Array.unsafe-nth a-idx k) @(Array.unsafe-nth a-gen k)))
-                                      acb-opt (the (Maybe CompBody) (get-component ecs &aent))]
-                                  (match acb-opt
-                                    (Maybe.Nothing) ()
-                                    (Maybe.Just acb)
-                                      (let [apos (RigidBody.position (CompBody.rb &acb))
-                                            sx (- @(Vector3.x apos) ex)
-                                            sy (- @(Vector3.y apos) ey)
-                                            sz (- @(Vector3.z apos) ez)
-                                            sd2 (+ (+ (* sx sx) (* sy sy)) (* sz sz))
-                                            reach (+ (Double.from-float @(Array.unsafe-nth a-rad k)) 0.65)
-                                            reach2 (* reach reach)]
-                                        (when (< sd2 reach2)
-                                          (let [new-fill (Float.clamp 0.0f 1.0f (+ @(Array.unsafe-nth a-fill k) 0.36f))
-                                                new-rad (+ 0.42f (* 0.50f new-fill))]
-                                            (do
-                                              (Array.aset! a-mat k 10.0f)
-                                              (Array.aset! a-fill k new-fill)
-                                              (Array.aset! a-rad k new-rad)
-                                              (ECS.add-component! ecs &aent (CompColor.init (Vector3.init 1.35 1.04 0.24)))
-                                              (ParticleSystem.emit-sparks! ps (Double.to-float ex) (Double.to-float ey) (Double.to-float ez) 0.0f 1.0f 0.0f 12)
-                                              (GoldSystem.destroy-nugget-slot! state i)
-                                              (set! eaten-by-slime? true)))))))))))
+                          (for [k 0 MAX-ACTORS]
+                            (when (and (not eaten-by-slime?)
+                                       (and @(Array.unsafe-nth al k)
+                                            (= @(Array.unsafe-nth kd k) ActorKind.SLIME)))
+                              (let [km (Float.round @(Array.unsafe-nth a-cmat k))]
+                                (when (and (or (<= km 0) (= km 10))
+                                           (and (/= @(Array.unsafe-nth a-state k) 2)
+                                                (< @(Array.unsafe-nth a-fill k) 0.99f)))
+                                  (let [aent (ECS.Entity.init (Handle.init @(Array.unsafe-nth a-idx k) @(Array.unsafe-nth a-gen k)))
+                                        acb-opt (the (Maybe CompBody) (get-component ecs &aent))]
+                                    (match acb-opt
+                                      (Maybe.Nothing) ()
+                                      (Maybe.Just acb)
+                                        (let [apos (RigidBody.position (CompBody.rb &acb))
+                                              sx (- @(Vector3.x apos) ex)
+                                              sy (- @(Vector3.y apos) ey)
+                                              sz (- @(Vector3.z apos) ez)
+                                              sd2 (+ (+ (* sx sx) (* sy sy)) (* sz sz))
+                                              reach (+ (Double.from-float @(Array.unsafe-nth a-rad k)) 0.65)
+                                              reach2 (* reach reach)]
+                                          (when (< sd2 reach2)
+                                            (let [new-fill (Float.clamp 0.0f 1.0f (+ @(Array.unsafe-nth a-fill k) 0.36f))
+                                                  new-rad (+ 0.42f (* 0.50f new-fill))]
+                                              (do
+                                                (Array.aset! (ActorBank.hull-mat ab) k 10.0f)
+                                                (Array.aset! a-cmat k 10.0f)
+                                                (Array.aset! a-fill k new-fill)
+                                                (Array.aset! a-rad k new-rad)
+                                                (ECS.add-component! ecs &aent (CompColor.init (Vector3.init 1.35 1.04 0.24)))
+                                                (ParticleSystem.emit-sparks! ps (Double.to-float ex) (Double.to-float ey) (Double.to-float ez) 0.0f 1.0f 0.0f 12)
+                                                (ActorSystem.destroy-slot! state i)
+                                                (set! eaten-by-slime? true))))))))))))
 
                         ;; Magnetic Pouch Swoop & Pickup (after brief 0.36s pop bounce, when not held in [4])
                         (when (and (not eaten-by-slime?) (and (not held-by-player?) (> age 0.36f)))
                           (if (<= pdist 1.48)
-                            (let [new-tot (+ @(GoldBank.total gb) val)]
+                            (let [new-tot (+ @(ActorBank.gold-total ab) val)]
                               (do
-                                (GoldBank.set-total! gb new-tot)
-                                (GoldBank.set-last-gain! gb val)
+                                (ActorBank.set-gold-total! ab new-tot)
+                                (ActorBank.set-gold-last-gain! ab val)
                                 (set! next-flash 1.0f)
                                 (ParticleSystem.emit-sparks! ps (Double.to-float ex) (Double.to-float ey) (Double.to-float ez) 0.0f 1.0f 0.0f 14)
-                                (GoldSystem.destroy-nugget-slot! state i)))
+                                (ActorSystem.destroy-slot! state i)))
                             (when (<= pdist 4.15)
                               (let [inv-d (if (> pdist 0.05) (/ 1.0 pdist) 0.0)
                                     pull-spd (+ 14.0 (* 18.0 (- 1.0 (/ pdist 4.15))))
@@ -223,6 +222,6 @@
                                   (ECS.add-component! ecs &ent (CompBody.init @rb))))))))))))))
 
         ;; 3. Persist flash & sync Gold Pouch HUD
-        (GoldBank.set-flash! gb next-flash)
-        (js-sync-gold @(GoldBank.total gb) @(GoldBank.last-gain gb) next-flash))))
+        (ActorBank.set-gold-flash! ab next-flash)
+        (js-sync-gold @(ActorBank.gold-total ab) @(ActorBank.gold-last-gain ab) next-flash))))
 )

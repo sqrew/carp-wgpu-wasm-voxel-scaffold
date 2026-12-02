@@ -1,28 +1,6 @@
 ;; =============================================================================
-;; engine/banks.carp — SoA Gameplay Banks, VoxelQueue, RigBelt & EngineState
+;; engine/banks.carp — SoA Gameplay Banks, ActorBank, VoxelQueue, RigBelt & EngineState
 ;; =============================================================================
-
-(deftype GoldBank [
-  total Int
-  last-gain Int
-  flash Float
-  slot Int
-  alive (Array Bool)
-  idx (Array Uint64)
-  gen (Array Uint32)
-  val (Array Int)
-  age (Array Float)
-])
-
-(defmodule GoldBank
-  (defn make []
-    (GoldBank.init 0 0 0.0f 0
-      (Array.replicate 16 &false)
-      (Array.replicate 16 &(Uint64.from-long 0l))
-      (Array.replicate 16 &(Uint32.from-long 0l))
-      (Array.replicate 16 &0)
-      (Array.replicate 16 &0.0f)))
-)
 
 (deftype VoxelQueue [
   count Int
@@ -162,6 +140,7 @@
   grab-idx Uint64
   grab-gen Uint32
   grab-mat Float
+  grab-actor Int
   last-kick-frame Int
   last-wrench-frame Int
 ])
@@ -171,7 +150,14 @@
     (RigBelt.init 0 0 0 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f 0.0f false false 0
       (Uint64.from-long 0l)
       (Uint32.from-long 0l)
-      0.0f 0 0))
+      0.0f -1 0 0))
+
+  (defn clear-grab! [rig]
+    (do
+      (RigBelt.set-grab-idx! rig (Uint64.from-long 0l))
+      (RigBelt.set-grab-gen! rig (Uint32.from-long 0l))
+      (RigBelt.set-grab-mat! rig 0.0f)
+      (RigBelt.set-grab-actor! rig -1)))
 
   (defn phase-of-mat [m]
     (Materials.phase-of m))
@@ -212,164 +198,95 @@
         0.0f)))
 )
 
-(deftype MatchBook [
-  idx (Array Uint64)
-  gen (Array Uint32)
-  life (Array Float)
-  pos (Array Float)
-  slot Int
-  lit-count Int
-  flash Float
-  last-frame Int
-  last-spawn-frame Int
-])
-
-(defmodule MatchBook
-  (defn make []
-    (MatchBook.init
-      (Array.replicate 8 &(Uint64.from-long 0l))
-      (Array.replicate 8 &(Uint32.from-long 0l))
-      (Array.replicate 8 &0.0f)
-      (Array.replicate 24 &0.0f)
-      0 0 0.0f 0 0))
-)
-
-(deftype CritterBank [
+;; =============================================================================
+;; Unified 256-Slot `ActorBank` + O(1) ECS Reverse-Index (`ecs-map`)
+;;   Replaces `CritterBank`, `EnemyBank`, `MancerBank`, `GoldBank`, & `MatchBook`!
+;; =============================================================================
+(deftype ActorBank [
   alive (Array Bool)
+  kind (Array Int)
+  flags (Array Int)
+  faction (Array Int)
+  owner (Array Int)
   idx (Array Uint64)
   gen (Array Uint32)
-  mat (Array Float)
+  hull-mat (Array Float)
+  cargo-mat (Array Float)
   fill (Array Float)
   rad (Array Float)
-  state (Array Int)
-  timer (Array Float)
-  phase (Array Float)
-  pod (Array Float)
-  norm (Array Float)
-  goal (Array Float)
-  count Int
-  last-spawn-frame Int
-  last-bite-frame Int
-  last-hurt-frame Int
-])
-
-(defmodule CritterBank
-  (defn make []
-    (CritterBank.init
-      (Array.replicate 16 &false)
-      (Array.replicate 16 &(Uint64.from-long 0l))
-      (Array.replicate 16 &(Uint32.from-long 0l))
-      (Array.replicate 16 &0.0f)
-      (Array.replicate 16 &0.0f)
-      (Array.replicate 16 &0.5f)
-      (Array.replicate 16 &0)
-      (Array.replicate 16 &0.0f)
-      (Array.replicate 16 &0.0f)
-      (Array.replicate 48 &0.0f)
-      (Array.replicate 48 &0.0f)
-      (Array.replicate 48 &0.0f)
-      0 0 0 0))
-)
-
-(deftype EnemyBank [
-  alive (Array Bool)
-  idx (Array Uint64)
-  gen (Array Uint32)
-  mat (Array Float)
   hp (Array Float)
   max-hp (Array Float)
-  rad (Array Float)
-  hop-cd (Array Float)
   flash (Array Float)
   hurt-cd (Array Float)
-  dir (Array Float)
-  prev-spd (Array Float)
-  state (Array Int)
-  count Int
-  last-spawn-frame Int
-])
-
-(defmodule EnemyBank
-  (defn make []
-    (EnemyBank.init
-      (Array.replicate 16 &false)
-      (Array.replicate 16 &(Uint64.from-long 0l))
-      (Array.replicate 16 &(Uint32.from-long 0l))
-      (Array.replicate 16 &1.0f)
-      (Array.replicate 16 &55.0f)
-      (Array.replicate 16 &55.0f)
-      (Array.replicate 16 &0.54f)
-      (Array.replicate 16 &0.5f)
-      (Array.replicate 16 &0.0f)
-      (Array.replicate 16 &0.0f)
-      (Array.replicate 48 &0.0f)
-      (Array.replicate 16 &0.0f)
-      (Array.replicate 16 &0)
-      0 0))
-)
-
-(deftype MancerBank [
-  alive (Array Bool)
-  idx (Array Uint64)
-  gen (Array Uint32)
-  mat (Array Float)
-  hp (Array Float)
-  max-hp (Array Float)
-  rad (Array Float)
-  cast-cd (Array Float)
-  siphon-cd (Array Float)
-  flash (Array Float)
-  hurt-cd (Array Float)
-  dir (Array Float)
   prev-spd (Array Float)
   state (Array Int)
   timer (Array Float)
+  cd0 (Array Float)
+  cd1 (Array Float)
+  cd2 (Array Float)
   phase (Array Float)
-  sup-pos (Array Float)
-  sup-age (Array Float)
-  trap-timer (Array Float)
-  orb-state (Array Int)
-  orb-owner (Array Int)
-  orb-idx (Array Uint64)
-  orb-gen (Array Uint32)
-  orb-mat (Array Float)
-  orb-rad (Array Float)
-  orb-age (Array Float)
-  count Int
-  last-spawn-frame Int
+  dir (Array Float)
+  vec-a (Array Float)
+  vec-b (Array Float)
+  probe-slot (Array Int)
+  ecs-map (Array Int)
+  parry-actor (Array Int)
+  mancer-rr Int
+  gold-total Int
+  gold-last-gain Int
+  gold-flash Float
+  match-lit-count Int
+  match-flash Float
+  match-last-frame Int
+  slime-count Int
+  hopper-count Int
+  mancer-count Int
+  canister-count Int
+  last-slime-spawn Int
+  last-slime-bite Int
+  last-slime-hurt Int
+  last-hopper-spawn Int
+  last-mancer-spawn Int
+  last-canister-spawn Int
   law-seq Int
 ])
 
-(defmodule MancerBank
+(defmodule ActorBank
   (defn make []
-    (MancerBank.init
-      (Array.replicate 4 &false)
-      (Array.replicate 4 &(Uint64.from-long 0l))
-      (Array.replicate 4 &(Uint32.from-long 0l))
-      (Array.replicate 4 &1.0f)
-      (Array.replicate 4 &145.0f)
-      (Array.replicate 4 &145.0f)
-      (Array.replicate 4 &0.66f)
-      (Array.replicate 4 &0.5f)
-      (Array.replicate 4 &0.5f)
-      (Array.replicate 4 &0.0f)
-      (Array.replicate 4 &0.0f)
-      (Array.replicate 12 &0.0f)
-      (Array.replicate 4 &0.0f)
-      (Array.replicate 4 &0)
-      (Array.replicate 4 &0.0f)
-      (Array.replicate 4 &0.0f)
-      (Array.replicate 12 &0.0f)
-      (Array.replicate 4 &0.0f)
-      (Array.replicate 4 &0.0f)
-      (Array.replicate 20 &0)
-      (Array.replicate 20 &-1)
-      (Array.replicate 20 &(Uint64.from-long 0l))
-      (Array.replicate 20 &(Uint32.from-long 0l))
-      (Array.replicate 20 &1.0f)
-      (Array.replicate 20 &0.68f)
-      (Array.replicate 20 &0.0f)
-      0 0 0))
+    (ActorBank.init
+      (Array.replicate MAX-ACTORS &false)
+      (Array.replicate MAX-ACTORS &0)
+      (Array.replicate MAX-ACTORS &0)
+      (Array.replicate MAX-ACTORS &0)
+      (Array.replicate MAX-ACTORS &-1)
+      (Array.replicate MAX-ACTORS &(Uint64.from-long 0l))
+      (Array.replicate MAX-ACTORS &(Uint32.from-long 0l))
+      (Array.replicate MAX-ACTORS &0.0f)
+      (Array.replicate MAX-ACTORS &0.0f)
+      (Array.replicate MAX-ACTORS &0.0f)
+      (Array.replicate MAX-ACTORS &0.5f)
+      (Array.replicate MAX-ACTORS &1.0f)
+      (Array.replicate MAX-ACTORS &1.0f)
+      (Array.replicate MAX-ACTORS &0.0f)
+      (Array.replicate MAX-ACTORS &0.0f)
+      (Array.replicate MAX-ACTORS &0.0f)
+      (Array.replicate MAX-ACTORS &0)
+      (Array.replicate MAX-ACTORS &0.0f)
+      (Array.replicate MAX-ACTORS &0.0f)
+      (Array.replicate MAX-ACTORS &0.0f)
+      (Array.replicate MAX-ACTORS &0.0f)
+      (Array.replicate MAX-ACTORS &0.0f)
+      (Array.replicate (* MAX-ACTORS 3) &0.0f)
+      (Array.replicate (* MAX-ACTORS 3) &0.0f)
+      (Array.replicate (* MAX-ACTORS 3) &0.0f)
+      (Array.replicate MAX-ACTORS &-1)
+      (Array.replicate MAX-ECS-MAP &-1)
+      (Array.replicate 4 &-1)
+      0
+      0 0 0.0f
+      0 0.0f 0
+      0 0 0 0
+      0 0 0 0 0 0 0))
 )
 
 (def MAX-BOLTS 8192)
@@ -643,16 +560,11 @@
   accumulator Double
   particles ParticleSystem
   rig RigBelt
-  matches MatchBook
-  critters CritterBank
-  enemies EnemyBank
-  mancers MancerBank
+  actors ActorBank
   wands WandBelt
   projectiles ProjectileBank
-  gold GoldBank
   fsi-idx (Array Uint64)
   fsi-gen (Array Uint32)
   fsi-rho (Array Float)
   fsi-count Int
 ])
-

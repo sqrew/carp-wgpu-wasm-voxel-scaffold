@@ -1,0 +1,218 @@
+;; =============================================================================
+;; systems/actors/bank.carp — O(1) ECS<->ActorBank Registry & Lifecycle Helpers
+;; =============================================================================
+
+(defmodule ActorSystem
+  (defn fmax [a b] (if (> a b) a b))
+  (defn fmin [a b] (if (< a b) a b))
+  (defn fsin [x] (Double.to-float (sin (Double.from-float x))))
+  (defn fcos [x] (Double.to-float (cos (Double.from-float x))))
+  (defn ffloor [x] (Double.to-float (Double.floor (Double.from-float x))))
+
+  ;; O(1) Reverse Lookup: ECS Entity.index -> ActorBank slot (`-1` if raw boulder/terrain/player)
+  (defn slot-by-idx [state eidx]
+    (let [ei (Long.to-int (Uint64.to-long eidx))]
+      (if (or (< ei 0) (>= ei MAX-ECS-MAP))
+        -1
+        (let [ab (EngineState.actors state)
+              s @(Array.unsafe-nth (ActorBank.ecs-map ab) ei)]
+          (if (and (>= s 0)
+                   (and (< s MAX-ACTORS)
+                        (and @(Array.unsafe-nth (ActorBank.alive ab) s)
+                             (Uint64.= eidx @(Array.unsafe-nth (ActorBank.idx ab) s)))))
+            s
+            -1)))))
+
+  (defn slot-of-kind [state eidx target-kind]
+    (let [s (ActorSystem.slot-by-idx state eidx)]
+      (if (and (>= s 0) (= @(Array.unsafe-nth (ActorBank.kind (EngineState.actors state)) s) target-kind))
+        s
+        -1)))
+
+  (defn has-flag? [ab slot flag]
+    (/= 0 (Int.bit-and @(Array.unsafe-nth (ActorBank.flags ab) slot) flag)))
+
+  (defn add-flag! [ab slot flag]
+    (let [fl (ActorBank.flags ab)]
+      (Array.aset! fl slot (Int.bit-or @(Array.unsafe-nth fl slot) flag))))
+
+  (defn clear-flag! [ab slot flag]
+    (let [fl (ActorBank.flags ab)
+          cur @(Array.unsafe-nth fl slot)]
+      (Array.aset! fl slot (- cur (Int.bit-and cur flag)))))
+
+  (defn count-kind [ab target-kind]
+    (let [al (ActorBank.alive ab)
+          kd (ActorBank.kind ab)
+          cnt 0]
+      (do
+        (for [i 0 MAX-ACTORS]
+          (when (and @(Array.unsafe-nth al i)
+                     (= @(Array.unsafe-nth kd i) target-kind))
+            (set! cnt (+ cnt 1))))
+        cnt)))
+
+  (defn unmap-idx! [ab eidx slot]
+    (let [ei (Long.to-int (Uint64.to-long eidx))
+          emap (ActorBank.ecs-map ab)]
+      (when (and (>= ei 0)
+                 (and (< ei MAX-ECS-MAP)
+                      (= @(Array.unsafe-nth emap ei) slot)))
+        (Array.aset! emap ei -1))))
+
+  ;; Clear an ActorBank slot (and optionally destroy its ECS entity unless `keep-ecs?` is true)
+  (defn clear-slot-ex! [state slot destroy-ecs?]
+    (when (and (>= slot 0) (< slot MAX-ACTORS))
+      (let [ab (EngineState.actors state)
+            al (ActorBank.alive ab)]
+        (when @(Array.unsafe-nth al slot)
+          (let [rig (EngineState.rig state)
+                ecs (EngineState.ecs-world state)
+                idx @(Array.unsafe-nth (ActorBank.idx ab) slot)
+                gen @(Array.unsafe-nth (ActorBank.gen ab) slot)
+                b3 (* slot 3)]
+            (do
+              (ActorSystem.unmap-idx! ab idx slot)
+              (when (and destroy-ecs? (Uint64.= @(RigBelt.grab-idx rig) idx))
+                (RigBelt.clear-grab! rig))
+              (when (and (not destroy-ecs?) (= @(RigBelt.grab-actor rig) slot))
+                (RigBelt.set-grab-actor! rig -1))
+              (when destroy-ecs?
+                (let [ent (ECS.Entity.init (Handle.init idx gen))]
+                  (GameWorld.destroy-entity! ecs &ent)))
+              (Array.aset! al slot false)
+              (Array.aset! (ActorBank.kind ab) slot ActorKind.NONE)
+              (Array.aset! (ActorBank.flags ab) slot 0)
+              (Array.aset! (ActorBank.faction ab) slot 0)
+              (Array.aset! (ActorBank.owner ab) slot -1)
+              (Array.aset! (ActorBank.hull-mat ab) slot 0.0f)
+              (Array.aset! (ActorBank.cargo-mat ab) slot 0.0f)
+              (Array.aset! (ActorBank.fill ab) slot 0.0f)
+              (Array.aset! (ActorBank.hp ab) slot 0.0f)
+              (Array.aset! (ActorBank.max-hp ab) slot 0.0f)
+              (Array.aset! (ActorBank.flash ab) slot 0.0f)
+              (Array.aset! (ActorBank.hurt-cd ab) slot 0.0f)
+              (Array.aset! (ActorBank.prev-spd ab) slot 0.0f)
+              (Array.aset! (ActorBank.state ab) slot 0)
+              (Array.aset! (ActorBank.timer ab) slot 0.0f)
+              (Array.aset! (ActorBank.cd0 ab) slot 0.0f)
+              (Array.aset! (ActorBank.cd1 ab) slot 0.0f)
+              (Array.aset! (ActorBank.cd2 ab) slot 0.0f)
+              (Array.aset! (ActorBank.phase ab) slot 0.0f)
+              (Array.aset! (ActorBank.probe-slot ab) slot -1)
+              (for [c 0 3]
+                (do
+                  (Array.aset! (ActorBank.dir ab) (+ b3 c) 0.0f)
+                  (Array.aset! (ActorBank.vec-a ab) (+ b3 c) 0.0f)
+                  (Array.aset! (ActorBank.vec-b ab) (+ b3 c) 0.0f)))))))))
+
+  (defn destroy-slot! [state slot]
+    (ActorSystem.clear-slot-ex! state slot true))
+
+  ;; Allocate a free slot in `0..255`; if full, evict the oldest unheld prop (`MATCH` / `NUGGET`) so actors never stall!
+  (defn alloc-slot! [state]
+    (let [ab (EngineState.actors state)
+          al (ActorBank.alive ab)
+          found -1]
+      (do
+        (for [i 0 MAX-ACTORS]
+          (when (and (< found 0) (not @(Array.unsafe-nth al i)))
+            (set! found i)))
+        (if (>= found 0)
+          found
+          (let [rig (EngineState.rig state)
+                g-idx @(RigBelt.grab-idx rig)
+                kd (ActorBank.kind ab)
+                tm (ActorBank.timer ab)
+                best-s -1
+                best-score -1.0f]
+            (do
+              (for [i 0 MAX-ACTORS]
+                (when (not (Uint64.= g-idx @(Array.unsafe-nth (ActorBank.idx ab) i)))
+                  (let [k @(Array.unsafe-nth kd i)
+                        sc (if (= k ActorKind.MATCH) (+ 1000.0f @(Array.unsafe-nth tm i))
+                           (if (= k ActorKind.NUGGET) (+ 500.0f @(Array.unsafe-nth tm i))
+                           (if (= k ActorKind.CANISTER) (+ 100.0f @(Array.unsafe-nth tm i))
+                             -1.0f)))]
+                    (when (> sc best-score)
+                      (do
+                        (set! best-score sc)
+                        (set! best-s i))))))
+              (if (>= best-s 0)
+                (do
+                  (ActorSystem.destroy-slot! state best-s)
+                  best-s)
+                -1)))))))
+
+  ;; Register a newly created `ECS.Entity` in `ActorBank` at `slot` with O(1) `ecs-map` link!
+  (defn bind-entity! [ab slot ent kind flags faction hull-mat cargo-mat fill rad hp max-hp]
+    (let [idx (ECS.Entity.index ent)
+          gen (ECS.Entity.generation ent)
+          ei (Long.to-int (Uint64.to-long idx))
+          b3 (* slot 3)]
+      (do
+        (Array.aset! (ActorBank.alive ab) slot true)
+        (Array.aset! (ActorBank.kind ab) slot kind)
+        (Array.aset! (ActorBank.flags ab) slot flags)
+        (Array.aset! (ActorBank.faction ab) slot faction)
+        (Array.aset! (ActorBank.owner ab) slot -1)
+        (Array.aset! (ActorBank.idx ab) slot idx)
+        (Array.aset! (ActorBank.gen ab) slot gen)
+        (Array.aset! (ActorBank.hull-mat ab) slot hull-mat)
+        (Array.aset! (ActorBank.cargo-mat ab) slot cargo-mat)
+        (Array.aset! (ActorBank.fill ab) slot fill)
+        (Array.aset! (ActorBank.rad ab) slot rad)
+        (Array.aset! (ActorBank.hp ab) slot hp)
+        (Array.aset! (ActorBank.max-hp ab) slot max-hp)
+        (Array.aset! (ActorBank.flash ab) slot 0.0f)
+        (Array.aset! (ActorBank.hurt-cd ab) slot 0.0f)
+        (Array.aset! (ActorBank.prev-spd ab) slot 0.0f)
+        (Array.aset! (ActorBank.state ab) slot 0)
+        (Array.aset! (ActorBank.timer ab) slot 0.0f)
+        (Array.aset! (ActorBank.cd0 ab) slot 0.0f)
+        (Array.aset! (ActorBank.cd1 ab) slot 0.0f)
+        (Array.aset! (ActorBank.cd2 ab) slot 0.0f)
+        (Array.aset! (ActorBank.phase ab) slot 0.0f)
+        (Array.aset! (ActorBank.probe-slot ab) slot -1)
+        (for [c 0 3]
+          (do
+            (Array.aset! (ActorBank.dir ab) (+ b3 c) 0.0f)
+            (Array.aset! (ActorBank.vec-a ab) (+ b3 c) 0.0f)
+            (Array.aset! (ActorBank.vec-b ab) (+ b3 c) 0.0f)))
+        (when (and (>= ei 0) (< ei MAX-ECS-MAP))
+          (Array.aset! (ActorBank.ecs-map ab) ei slot)))))
+
+  ;; Rotate a 3D float vector `(vx, vy, vz)` by unit Quaternion `q` (`v' = v + 2*qw*(q x v) + 2*(q x (q x v))`)
+  (defn quat-rot-vec [q vx vy vz]
+    (let [qx (Double.to-float @(Quaternion.x q))
+          qy (Double.to-float @(Quaternion.y q))
+          qz (Double.to-float @(Quaternion.z q))
+          qw (Double.to-float @(Quaternion.w q))
+          tx (* 2.0f (- (* qy vz) (* qz vy)))
+          ty (* 2.0f (- (* qz vx) (* qx vz)))
+          tz (* 2.0f (- (* qx vy) (* qy vx)))
+          cx (- (* qy tz) (* qz ty))
+          cy (- (* qz tx) (* qx tz))
+          cz (- (* qx ty) (* qy tx))]
+      (Vector3.init
+        (Double.from-float (+ vx (+ (* qw tx) cx)))
+        (Double.from-float (+ vy (+ (* qw ty) cy)))
+        (Double.from-float (+ vz (+ (* qw tz) cz))))))
+
+  ;; Inverse-rotate a world 3D float vector `(wx, wy, wz)` into body-local space (`q* = (-qx, -qy, -qz, qw)`)
+  (defn quat-inv-rot-vec [q wx wy wz]
+    (let [qx (- 0.0f (Double.to-float @(Quaternion.x q)))
+          qy (- 0.0f (Double.to-float @(Quaternion.y q)))
+          qz (- 0.0f (Double.to-float @(Quaternion.z q)))
+          qw (Double.to-float @(Quaternion.w q))
+          tx (* 2.0f (- (* qy wz) (* qz wy)))
+          ty (* 2.0f (- (* qz wx) (* qx wz)))
+          tz (* 2.0f (- (* qx wy) (* qy wx)))
+          cx (- (* qy tz) (* qz ty))
+          cy (- (* qz tx) (* qx tz))
+          cz (- (* qx ty) (* qy tx))]
+      (Vector3.init
+        (Double.from-float (+ wx (+ (* qw tx) cx)))
+        (Double.from-float (+ wy (+ (* qw ty) cy)))
+        (Double.from-float (+ wz (+ (* qw tz) cz))))))
+)

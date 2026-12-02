@@ -1,15 +1,6 @@
 (defmodule EditingSystem
   (defn match-entity? [state idx gen]
-    (let [mb (EngineState.matches state)
-          m-idx (MatchBook.idx mb)
-          m-life (MatchBook.life mb)
-          found false]
-      (do
-        (for [i 0 8]
-          (when (and (> @(Array.unsafe-nth m-life i) 0.0f)
-                     (Uint64.= idx @(Array.unsafe-nth m-idx i)))
-            (set! found true)))
-        found)))
+    (>= (ActorSystem.slot-of-kind state idx ActorKind.MATCH) 0))
 
   (defn sink-boulder-step! [ecs ent rb b pos base-r sink-dy scale-r]
     (let [nx @(Vector3.x pos)
@@ -211,9 +202,8 @@
                         ex (Double.to-float @(Vector3.x epos))
                         ey (Double.to-float @(Vector3.y epos))
                         ez (Double.to-float @(Vector3.z epos))
-                        hslot (EnemySystem.hopper-slot-by-idx state eidx)
-                        mslot (if (>= hslot 0) -1 (MancerSystem.mancer-slot-by-idx state eidx))
-                        oslot (MancerSystem.orb-slot-by-idx state eidx)]
+                        aslot (ActorSystem.slot-by-idx state eidx)
+                        akind (if (>= aslot 0) @(Array.unsafe-nth (ActorBank.kind (EngineState.actors state)) aslot) 0)]
                     (do
                       (Body.set-is-sleeping! b false)
                       (Body.set-velocity! b new-v)
@@ -221,18 +211,14 @@
                       (ECS.add-component! ecs &e (CompBody.init @rb))
                       (ParticleSystem.emit-sparks! ps ex ey ez fxf fyf fzf 14)
                       (ParticleSystem.emit-dust! ps ex ey ez 8)
-                      (when (>= oslot 0)
+                      (when (= akind ActorKind.ORB)
                         (MancerSystem.hijack-orb-by-idx! state eidx))
-                      (when (>= hslot 0)
+                      (when (or (= akind ActorKind.HOPPER)
+                                (or (= akind ActorKind.MANCER) (= akind ActorKind.CANISTER)))
                         (do
-                          (ignore (EnemySystem.damage-hopper! state hslot 22.0f fxf fyf fzf 0.0f 0))
-                          (Array.aset! (EnemyBank.hurt-cd (EngineState.enemies state)) hslot 0.0f)
-                          (Array.aset! (EnemyBank.prev-spd (EngineState.enemies state)) hslot 29.0f)))
-                      (when (>= mslot 0)
-                        (do
-                          (ignore (MancerSystem.damage-mancer! state mslot 24.0f fxf fyf fzf 0.0f 0))
-                          (Array.aset! (MancerBank.hurt-cd (EngineState.mancers state)) mslot 0.0f)
-                          (Array.aset! (MancerBank.prev-spd (EngineState.mancers state)) mslot 29.0f)))
+                          (ignore (ActorSystem.damage-actor! state aslot
+                                    (if (= akind ActorKind.MANCER) 24.0f 22.0f) fxf fyf fzf 0.0f 0))
+                          (ActorSystem.arm-wall-splat! state eidx 0.0f 29.0f)))
                       (set! punted-count (+ punted-count 1)))))))))
         punted-count)))
 
@@ -328,15 +314,13 @@
                     (do
                       (Body.set-velocity! b (Vector3.init vx vy vz))
                       (RigidBody.set-body! rb @b)))))
-              (RigBelt.set-grab-idx! rig (Uint64.from-long 0l))
-              (RigBelt.set-grab-mat! rig 0.0f))
+              (RigBelt.clear-grab! rig))
 
             ;; Holding RMB: Check for LMB Power-Punt Combo (30.5 m/s cannonball!) or continue Tug / Spring Hold
             (if (or (InputManager.action-pressed? input "click-left")
                     (and left-pressed (>= (- fc @(RigBelt.last-kick-frame rig)) 16)))
-              (let [hslot (EnemySystem.hopper-slot-by-idx state g-idx)
-                    mslot (if (>= hslot 0) -1 (MancerSystem.mancer-slot-by-idx state g-idx))
-                    oslot (MancerSystem.orb-slot-by-idx state g-idx)]
+              (let [aslot (ActorSystem.slot-by-idx state g-idx)
+                    akind (if (>= aslot 0) @(Array.unsafe-nth (ActorBank.kind (EngineState.actors state)) aslot) 0)]
                 (do
                   (query ecs (e (cb CompBody) (cv CompVolume) (cc CompColor))
                     (when (Uint64.= (ECS.Entity.index &e) g-idx)
@@ -352,20 +336,15 @@
                           (RigidBody.set-body! rb @b)
                           (ParticleSystem.emit-sparks! ps ex ey ez fxf fyf fzf 22)
                           (ParticleSystem.emit-dust! ps ex ey ez 14)))))
-                  (when (>= oslot 0)
+                  (when (= akind ActorKind.ORB)
                     (MancerSystem.hijack-orb-by-idx! state g-idx))
-                  (when (>= hslot 0)
+                  (when (or (= akind ActorKind.HOPPER)
+                            (or (= akind ActorKind.MANCER) (= akind ActorKind.CANISTER)))
                     (do
-                      (ignore (EnemySystem.damage-hopper! state hslot 16.0f fxf fyf fzf 0.0f 0))
-                      (Array.aset! (EnemyBank.hurt-cd (EngineState.enemies state)) hslot 0.0f)
-                      (Array.aset! (EnemyBank.prev-spd (EngineState.enemies state)) hslot 31.0f)))
-                  (when (>= mslot 0)
-                    (do
-                      (ignore (MancerSystem.damage-mancer! state mslot 18.0f fxf fyf fzf 0.0f 0))
-                      (Array.aset! (MancerBank.hurt-cd (EngineState.mancers state)) mslot 0.0f)
-                      (Array.aset! (MancerBank.prev-spd (EngineState.mancers state)) mslot 31.0f)))
-                  (RigBelt.set-grab-idx! rig (Uint64.from-long 0l))
-                  (RigBelt.set-grab-mat! rig 0.0f)
+                      (ignore (ActorSystem.damage-actor! state aslot
+                                (if (= akind ActorKind.MANCER) 18.0f 16.0f) fxf fyf fzf 0.0f 0))
+                      (ActorSystem.arm-wall-splat! state g-idx 0.0f 31.0f)))
+                  (RigBelt.clear-grab! rig)
                   (RigBelt.set-last-kick-frame! rig fc)
                   (set! ui-mode 3.0f)))
 
@@ -410,9 +389,7 @@
                                 (set! ui-mode -1.0f)
                                 (set! probe-code 920.0f))))))))
                   (when (not still-alive)
-                    (do
-                      (RigBelt.set-grab-idx! rig (Uint64.from-long 0l))
-                      (RigBelt.set-grab-mat! rig 0.0f))))))))
+                    (RigBelt.clear-grab! rig)))))))
 
         ;; 2. Empty Hands: Scan Aim Cone (<= 14.5m), Handle RMB Yank/Wrench & LMB Seismic Boot Kick
         (when (and (= (Uint64.to-long @(RigBelt.grab-idx rig)) 0l) (< (Float.abs ui-mode) 0.1f))
@@ -446,29 +423,32 @@
                           (set! best-along along)))))))
 
               (if (> (Uint64.to-long best-idx) 0l)
-                (let [aslot (CritterSystem.amoeba-slot-by-idx state best-idx)
-                      hslot (EnemySystem.hopper-slot-by-idx state best-idx)
-                      mslot (MancerSystem.mancer-slot-by-idx state best-idx)
-                      oslot (MancerSystem.orb-slot-by-idx state best-idx)
-                      nslot (GoldSystem.nugget-slot-by-idx state best-idx)
-                      is-m? (EditingSystem.match-entity? state best-idx best-gen)]
-                  (if (>= aslot 0)
-                    (let [amat (Float.from-int (Float.round (CritterSystem.amoeba-mat-at state aslot)))]
-                      (set! probe-code (+ (if (<= best-along 4.3) 2000.0f 3000.0f) amat)))
-                    (if (>= hslot 0)
-                      (let [hmat (Float.from-int (Float.round (EnemySystem.hopper-mat-at state hslot)))]
-                        (set! probe-code (+ (if (<= best-along 4.3) 4000.0f 5000.0f) hmat)))
-                      (if (>= mslot 0)
-                        (let [mmat (Float.from-int (Float.round (MancerSystem.mancer-mat-at state mslot)))]
-                          (set! probe-code (+ (if (<= best-along 4.3) 6000.0f 7000.0f) mmat)))
-                        (if (>= oslot 0)
-                          (let [omat (Float.from-int (Float.round (MancerSystem.orb-mat-at state oslot)))]
-                            (set! probe-code (+ (if (<= best-along 4.3) 8000.0f 9000.0f) omat)))
-                          (if (>= nslot 0)
-                            (set! probe-code (if (<= best-along 4.3) 914.0f 915.0f))
-                            (set! probe-code (if is-m?
-                                               (if (<= best-along 4.3) 912.0f 913.0f)
-                                               (if (<= best-along 4.3) 910.0f 911.0f)))))))))
+                (let [ab (EngineState.actors state)
+                      aslot (ActorSystem.slot-by-idx state best-idx)
+                      akind (if (>= aslot 0) @(Array.unsafe-nth (ActorBank.kind ab) aslot) 0)
+                      melee? (<= best-along 4.3)
+                      amat (if (>= aslot 0)
+                             (Float.from-int (Float.round
+                               (if (or (= akind ActorKind.HOPPER) (= akind ActorKind.MANCER))
+                                 @(Array.unsafe-nth (ActorBank.hull-mat ab) aslot)
+                                 @(Array.unsafe-nth (ActorBank.cargo-mat ab) aslot))))
+                             0.0f)]
+                  (set! probe-code
+                    (if (= akind ActorKind.SLIME)
+                      (+ (if melee? 2000.0f 3000.0f) amat)
+                      (if (= akind ActorKind.HOPPER)
+                        (+ (if melee? 4000.0f 5000.0f) amat)
+                        (if (= akind ActorKind.MANCER)
+                          (+ (if melee? 6000.0f 7000.0f) amat)
+                          (if (= akind ActorKind.ORB)
+                            (+ (if melee? 8000.0f 9000.0f) amat)
+                            (if (= akind ActorKind.CANISTER)
+                              (+ (if melee? 10000.0f 11000.0f) amat)
+                              (if (= akind ActorKind.NUGGET)
+                                (if melee? 914.0f 915.0f)
+                                (if (= akind ActorKind.MATCH)
+                                  (if melee? 912.0f 913.0f)
+                                  (if melee? 910.0f 911.0f))))))))))
                 (when (and (> hw 0.5f) (and (<= wall-t 8.8) (and (Materials.solid? hit-mat) (/= (Float.round hit-mat) 31))))
                   (do
                     (set! probe-code hit-mat)
@@ -477,29 +457,35 @@
               ;; 2a. RMB Press: Hook & Yank Targeted Entity OR Wrench Boulder / Jumbo Gold Nugget Out of Wall!
               (if (InputManager.action-pressed? input "click-right")
                 (if (> (Uint64.to-long best-idx) 0l)
-                  (let [aslot (CritterSystem.amoeba-slot-by-idx state best-idx)
-                        hslot (EnemySystem.hopper-slot-by-idx state best-idx)
-                        mslot (MancerSystem.mancer-slot-by-idx state best-idx)
-                        oslot (MancerSystem.orb-slot-by-idx state best-idx)
-                        nslot (GoldSystem.nugget-slot-by-idx state best-idx)
-                        is-m? (EditingSystem.match-entity? state best-idx best-gen)]
+                  (let [ab (EngineState.actors state)
+                        aslot (ActorSystem.slot-by-idx state best-idx)
+                        akind (if (>= aslot 0) @(Array.unsafe-nth (ActorBank.kind ab) aslot) 0)
+                        amat (if (>= aslot 0)
+                               (Float.from-int (Float.round
+                                 (if (or (= akind ActorKind.HOPPER) (= akind ActorKind.MANCER))
+                                   @(Array.unsafe-nth (ActorBank.hull-mat ab) aslot)
+                                   @(Array.unsafe-nth (ActorBank.cargo-mat ab) aslot))))
+                               0.0f)]
                     (do
-                      (when (>= oslot 0)
+                      (when (= akind ActorKind.ORB)
                         (MancerSystem.hijack-orb-by-idx! state best-idx))
                       (RigBelt.set-grab-idx! rig best-idx)
                       (RigBelt.set-grab-gen! rig best-gen)
+                      (RigBelt.set-grab-actor! rig aslot)
                       (RigBelt.set-grab-mat! rig
-                        (if (>= aslot 0)
-                          (+ 1000.0f (Float.from-int (Float.round (CritterSystem.amoeba-mat-at state aslot))))
-                          (if (>= hslot 0)
-                            (+ 2000.0f (Float.from-int (Float.round (EnemySystem.hopper-mat-at state hslot))))
-                            (if (>= mslot 0)
-                              (+ 3000.0f (Float.from-int (Float.round (MancerSystem.mancer-mat-at state mslot))))
-                              (if (>= nslot 0)
-                                905.0f
-                                (if (>= oslot 0)
-                                  (+ 4000.0f (Float.from-int (Float.round (MancerSystem.orb-mat-at state oslot))))
-                                  (if is-m? 901.0f 900.0f)))))))
+                        (if (= akind ActorKind.SLIME)
+                          (+ 1000.0f amat)
+                          (if (= akind ActorKind.HOPPER)
+                            (+ 2000.0f amat)
+                            (if (= akind ActorKind.MANCER)
+                              (+ 3000.0f amat)
+                              (if (= akind ActorKind.ORB)
+                                (+ 4000.0f amat)
+                                (if (= akind ActorKind.CANISTER)
+                                  (+ 5000.0f amat)
+                                  (if (= akind ActorKind.NUGGET)
+                                    905.0f
+                                    (if (= akind ActorKind.MATCH) 901.0f 900.0f))))))))
                       (query ecs (e (cb CompBody) (cv CompVolume) (cc CompColor))
                         (when (Uint64.= (ECS.Entity.index &e) best-idx)
                           (let [rb (CompBody.rb cb)
@@ -994,9 +980,7 @@
             ;; If player swapped away from [`]/[5] Hands & Boot while holding something, drop it cleanly!
             (when (and (/= stance 1)
                        (> (Uint64.to-long @(RigBelt.grab-idx rig)) 0l))
-              (do
-                (RigBelt.set-grab-idx! rig (Uint64.from-long 0l))
-                (RigBelt.set-grab-mat! rig 0.0f)))
+              (RigBelt.clear-grab! rig))
 
             ;; 1. Sandbox Modifier Brushes (Hold F = Solid Carve/Build, H = Liquid Brush, G = Gas Brush)
             (if brush-mod

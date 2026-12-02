@@ -1,0 +1,272 @@
+;; =============================================================================
+;; systems/actors/combat.carp — Single Shared Actor Combat, Blast & Reaction Spine
+;;   Replaces the 4x-duplicated Slime / Hopper / Mancer / Orb loops across
+;;   `wands/impacts.carp`, `fsi_and_explosions.carp`, `projectiles.carp`, & `editing.carp`!
+;; =============================================================================
+
+(defmodule ActorSystem
+  ;; Dispatch direct damage + knockback + elemental tag to ANY `ActorBank` slot!
+  (defn damage-actor-ex! [state slot raw-dmg dx dy dz kb elem-tag silent?]
+    (let [ab (EngineState.actors state)]
+      (if (or (< slot 0)
+              (or (>= slot MAX-ACTORS)
+                  (not @(Array.unsafe-nth (ActorBank.alive ab) slot))))
+        false
+        (let [k @(Array.unsafe-nth (ActorBank.kind ab) slot)]
+          (if (= k ActorKind.HOPPER)
+            (EnemySystem.damage-hopper-ex! state slot raw-dmg dx dy dz kb elem-tag silent?)
+            (if (= k ActorKind.MANCER)
+              (MancerSystem.damage-mancer! state slot raw-dmg dx dy dz kb elem-tag)
+              (if (= k ActorKind.CANISTER)
+                (CanisterSystem.damage-canister! state slot raw-dmg dx dy dz kb elem-tag)
+                (if (= k ActorKind.ORB)
+                  (let [omat @(Array.unsafe-nth (ActorBank.cargo-mat ab) slot)]
+                    (if (Materials.explosive? omat)
+                      (do
+                        (MancerSystem.detonate-orb-slot! state slot)
+                        true)
+                      false))
+                  false))))))))
+
+  (defn damage-actor! [state slot raw-dmg dx dy dz kb elem-tag]
+    (ActorSystem.damage-actor-ex! state slot raw-dmg dx dy dz kb elem-tag false))
+
+  ;; Peel any wall-clinging `SLIME` actors within `(dhx, dhy, dhz, rad)` into Dynamic RigidBodies!
+  (defn peel-slimes-in-sphere! [state ecs dhx dhy dhz rad]
+    (let [ab (EngineState.actors state)
+          al (ActorBank.alive ab)
+          kd (ActorBank.kind ab)
+          st (ActorBank.state ab)]
+      (for [slot 0 MAX-ACTORS]
+        (when (and @(Array.unsafe-nth al slot) (= @(Array.unsafe-nth kd slot) ActorKind.SLIME))
+          (let [aent (ECS.Entity.init (Handle.init @(Array.unsafe-nth (ActorBank.idx ab) slot)
+                                                   @(Array.unsafe-nth (ActorBank.gen ab) slot)))
+                acb-opt (the (Maybe CompBody) (get-component ecs &aent))]
+            (match acb-opt
+              (Maybe.Nothing) ()
+              (Maybe.Just acb)
+                (let [arb (CompBody.rb &acb)
+                      apos @(RigidBody.position arb)
+                      adx (- @(Vector3.x &apos) dhx)
+                      ady (- @(Vector3.y &apos) dhy)
+                      adz (- @(Vector3.z &apos) dhz)]
+                  (when (< (Double.sqrt (+ (+ (* adx adx) (* ady ady)) (* adz adz))) rad)
+                    (let [b (RigidBody.body arb)]
+                      (do
+                        (when (< @(Array.unsafe-nth st slot) 3)
+                          (Array.aset! st slot 4))
+                        (Body.set-body-type! b (BodyType.Dynamic))
+                        (Body.set-inv-mass! b 1.0)
+                        (Body.set-inv-inertia! b 4.0)
+                        (Body.set-is-sleeping! b false)
+                        (RigidBody.set-body! arb @b)
+                        (ECS.add-component! ecs &aent (CompBody.init @arb))))))))))))
+
+  ;; Arm wall-splat / kinetic impact tracking (`hurt-cd` + optional `prev-spd`) on launched `HOPPER`, `MANCER`, or `CANISTER`!
+  (defn arm-wall-splat! [state eidx cd spd]
+    (let [slot (ActorSystem.slot-by-idx state eidx)]
+      (when (>= slot 0)
+        (let [ab (EngineState.actors state)
+              k @(Array.unsafe-nth (ActorBank.kind ab) slot)]
+          (when (or (= k ActorKind.HOPPER) (or (= k ActorKind.MANCER) (= k ActorKind.CANISTER)))
+            (do
+              (Array.aset! (ActorBank.hurt-cd ab) slot cd)
+              (when (>= spd 0.0f)
+                (Array.aset! (ActorBank.prev-spd ab) slot spd))))))))
+
+  ;; Unified Explosion Shockwave & Sympathetic Chain-Detonation Pass over all live Actors!
+  (defn apply-explosion-blast! [state px py pz shock-r chain-r clamped-yld skip-eid]
+    (let [ab (EngineState.actors state)
+          ecs (EngineState.ecs-world state)
+          world (EngineState.world state)
+          ps (EngineState.particles state)
+          al (ActorBank.alive ab)
+          kd (ActorBank.kind ab)]
+      (for [slot 0 MAX-ACTORS]
+        (when @(Array.unsafe-nth al slot)
+          (let [eidx @(Array.unsafe-nth (ActorBank.idx ab) slot)
+                eid (Long.to-int (Uint64.to-long eidx))]
+            (when (/= eid skip-eid)
+              (let [ent (ECS.Entity.init (Handle.init eidx @(Array.unsafe-nth (ActorBank.gen ab) slot)))
+                    cb-opt (the (Maybe CompBody) (get-component ecs &ent))]
+                (match cb-opt
+                  (Maybe.Nothing) ()
+                  (Maybe.Just cb)
+                    (let [rb (CompBody.rb &cb)
+                          epos @(RigidBody.position rb)
+                          dx (- @(Vector3.x &epos) px)
+                          dy (- @(Vector3.y &epos) py)
+                          dz (- @(Vector3.z &epos) pz)
+                          d (Double.sqrt (+ (+ (* dx dx) (* dy dy)) (* dz dz)))
+                          k @(Array.unsafe-nth kd slot)]
+                      (if (= k ActorKind.ORB)
+                        (let [omat @(Array.unsafe-nth (ActorBank.cargo-mat ab) slot)]
+                          (when (and (< d chain-r) (Materials.explosive? omat))
+                            (MancerSystem.detonate-orb-slot! state slot)))
+                        (if (= k ActorKind.SLIME)
+                          (when (< d (+ shock-r 0.5))
+                            (let [cmat @(Array.unsafe-nth (ActorBank.cargo-mat ab) slot)]
+                              (if (Materials.explosive? cmat)
+                                (when (< d chain-r)
+                                  (CritterSystem.detonate-amoeba! state world ps ecs &epos slot))
+                                (let [b (RigidBody.body rb)]
+                                  (do
+                                    (when (/= @(Array.unsafe-nth (ActorBank.state ab) slot) 3)
+                                      (Array.aset! (ActorBank.state ab) slot 4))
+                                    (when (and (< d (* shock-r 0.65)) (Materials.flammable? cmat))
+                                      (do
+                                        (Array.aset! (ActorBank.state ab) slot 3)
+                                        (Array.aset! (ActorBank.timer ab) slot 0.0f)
+                                        (ECS.add-component! ecs &ent (CompColor.init (Materials.slime-color cmat 3)))))
+                                    (Body.set-body-type! b (BodyType.Dynamic))
+                                    (Body.set-inv-mass! b 1.0)
+                                    (Body.set-inv-inertia! b 4.0)
+                                    (Body.set-is-sleeping! b false)
+                                    (RigidBody.set-body! rb @b)
+                                    (ECS.add-component! ecs &ent (CompBody.init @rb)))))))
+                          (when (< d shock-r)
+                            (let [inv-d (if (> d 0.12) (/ 1.0 d) 0.0)
+                                  atten (Double.to-float (- 1.0 (/ d (+ shock-r 0.6))))
+                                  ux (Double.to-float (* dx inv-d))
+                                  uy (Double.to-float (* dy inv-d))
+                                  uz (Double.to-float (* dz inv-d))
+                                  dmg (* (+ 45.0f (* 43.0f clamped-yld)) atten)
+                                  kb (* (+ 15.5f (* 11.5f clamped-yld)) atten)]
+                              (ignore (ActorSystem.damage-actor! state slot dmg ux uy uz kb 2))))))))))))))))
+
+  ;; Unified Wand / Projectile Elemental AoE, Feeding, Zero-Damage/Mercy Siphon, & Sneak-Crit Pass!
+  (defn apply-spell-aoe! [state world ps ecs hx hy hz dx dy dz eff-kb blast-r elem-tag wid bmat scaled-dmg zdm-safe? mercy-siphon? silent-hit? sneak-peak slm-ctx siphon-amt]
+    (let [ab (EngineState.actors state)
+          wb-ctx (EngineState.wands state)
+          act-w (Int.clamp 0 2 @(WandBelt.idx wb-ctx))
+          w-mana (WandBelt.mana wb-ctx)
+          mmax-w @(Array.unsafe-nth (WandBelt.ch-mana-max wb-ctx) act-w)
+          px (Double.from-float hx)
+          py (Double.from-float hy)
+          pz (Double.from-float hz)
+          max-r (Double.from-float blast-r)
+          inv-kb? (< eff-kb 0.0f)
+          kb-mag (Float.abs (* eff-kb 0.72f))
+          fire-like? (or (= elem-tag 2) (or (= wid 11) (and (> bmat 0.5f) (Materials.has-tag? bmat Materials.SHOCKING))))
+          exting? (or (and (= wid 1) (<= bmat 0.5f))
+                      (and (> bmat 0.5f) (Materials.has-tag? bmat Materials.EXTINGUISHER)))
+          feed-step (* (* (if (= wid 1) 0.11f 0.24f) (Float.clamp 0.5f 2.0f (/ scaled-dmg 24.0f)))
+                       (if zdm-safe? 1.85f 1.0f))
+          al (ActorBank.alive ab)
+          kd (ActorBank.kind ab)]
+      (for [slot 0 MAX-ACTORS]
+        (when @(Array.unsafe-nth al slot)
+          (let [k @(Array.unsafe-nth kd slot)
+                ent (ECS.Entity.init (Handle.init @(Array.unsafe-nth (ActorBank.idx ab) slot)
+                                                  @(Array.unsafe-nth (ActorBank.gen ab) slot)))
+                cb-opt (the (Maybe CompBody) (get-component ecs &ent))]
+            (match cb-opt
+              (Maybe.Nothing) ()
+              (Maybe.Just cb)
+                (let [rb (CompBody.rb &cb)
+                      epos @(RigidBody.position rb)
+                      y-off (if (= k ActorKind.MANCER) 0.35 0.0)
+                      adx (- @(Vector3.x &epos) px)
+                      ady (- (+ @(Vector3.y &epos) y-off) py)
+                      adz (- @(Vector3.z &epos) pz)
+                      adist (Double.sqrt (+ (+ (* adx adx) (* ady ady)) (* adz adz)))
+                      arad-d (Double.from-float @(Array.unsafe-nth (ActorBank.rad ab) slot))]
+                  (if (= k ActorKind.SLIME)
+                    ;; 1. Ditto-Amoeba elemental feeding, ignition, flash-freeze & vitrification
+                    (when (< adist (+ (+ max-r arad-d) (if inv-kb? 1.55 0.30)))
+                      (let [cmat @(Array.unsafe-nth (ActorBank.cargo-mat ab) slot)
+                            cst @(Array.unsafe-nth (ActorBank.state ab) slot)
+                            afill @(Array.unsafe-nth (ActorBank.fill ab) slot)
+                            afx (Double.to-float @(Vector3.x &epos))
+                            afy (Double.to-float @(Vector3.y &epos))
+                            afz (Double.to-float @(Vector3.z &epos))]
+                        (if (and (not zdm-safe?) (and fire-like? (Materials.explosive? cmat)))
+                          (CritterSystem.detonate-amoeba! state world ps ecs &epos slot)
+                          (if (and (not zdm-safe?) (and fire-like? (or (= (Float.round cmat) 6) (= (Float.round cmat) 24))))
+                            (do
+                              (EngineState.push-voxel-action! state afx afy afz (+ 2.0f (* 0.8f afill)) 18.0f 0.75f 0.0f)
+                              (ParticleSystem.emit! ps afx afy afz 0.0f 3.8f 0.0f 1.5f 20 118.0f 0.45f 0.25f)
+                              (CritterSystem.destroy-amoeba-slot! state slot))
+                            (if (and (not zdm-safe?) (and (= elem-tag 3) (or (= cst 3) (Materials.igniter? cmat))))
+                              (let [obs-col (Materials.boulder-color 9.0f)
+                                    obs-r (+ 0.46 (* 0.42 (Double.from-float afill)))]
+                                (do
+                                  (EngineState.push-voxel-action! state afx afy afz (+ 2.2f (* 0.8f afill)) 26.0f 0.85f 0.0f)
+                                  (ignore (CritterSystem.spawn-reagent-boulder! state epos (Vector3.init 0.0 4.5 0.0) obs-r 9.0f obs-col 60000l))
+                                  (ParticleSystem.emit-smoke! ps afx (+ afy 0.2f) afz 14)
+                                  (CritterSystem.destroy-amoeba-slot! state slot)))
+                              (do
+                                (when (and inv-kb? (< cst 3))
+                                  (Array.aset! (ActorBank.state ab) slot 4))
+                                (when (and (or exting? zdm-safe?) (= cst 3))
+                                  (do
+                                    (Array.aset! (ActorBank.state ab) slot 0)
+                                    (Array.aset! (ActorBank.timer ab) slot 0.0f)
+                                    (EngineState.push-voxel-action! state afx (+ afy 0.25f) afz 1.45f 26.0f 0.55f 0.0f)
+                                    (ECS.add-component! ecs &ent (CompColor.init (Materials.slime-color cmat 0)))))
+                                (when (and (not zdm-safe?) (and fire-like? (and (/= cst 3) (Materials.flammable? cmat))))
+                                  (do
+                                    (Array.aset! (ActorBank.state ab) slot 3)
+                                    (Array.aset! (ActorBank.timer ab) slot 0.0f)
+                                    (ECS.add-component! ecs &ent (CompColor.init (Materials.slime-color cmat 3)))))
+                                (when (and (> bmat 0.5f)
+                                           (and (/= cst 2)
+                                                (and (Materials.imprintable? bmat)
+                                                     (CritterSystem.compatible-diet? cmat bmat))))
+                                  (let [res-mat (if (<= (Float.round cmat) 0) bmat cmat)
+                                        res-fill (Float.clamp 0.20f 1.0f (+ afill feed-step))
+                                        res-rad (CritterSystem.amoeba-radius res-mat res-fill)]
+                                    (do
+                                      (Array.aset! (ActorBank.hull-mat ab) slot res-mat)
+                                      (Array.aset! (ActorBank.cargo-mat ab) slot res-mat)
+                                      (Array.aset! (ActorBank.fill ab) slot res-fill)
+                                      (Array.aset! (ActorBank.rad ab) slot res-rad)
+                                      (ECS.add-component! ecs &ent (CompColor.init (Materials.slime-color res-mat cst))))))))))))
+
+                    (if (= k ActorKind.ORB)
+                      ;; 2. Volatile Halo Orb sympathetic detonation
+                      (when (and (not zdm-safe?)
+                                 (and (or fire-like? (= wid 0))
+                                      (< adist (+ (+ max-r arad-d) 0.45))))
+                        (let [omat @(Array.unsafe-nth (ActorBank.cargo-mat ab) slot)]
+                          (when (Materials.explosive? omat)
+                            (MancerSystem.detonate-orb-slot! state slot))))
+
+                      (if (= k ActorKind.MATCH)
+                        ;; 3. Extinguisher spells snuff lit matches cleanly!
+                        (when (and exting? (< adist (+ max-r 0.65)))
+                          (SpawningSystem.snuff-match-slot! state slot))
+
+                        ;; 4. Hostile Enemies (`HOPPER`, `MANCER`) & Destructible `CANISTER`s!
+                        (when (or (= k ActorKind.HOPPER)
+                                  (or (= k ActorKind.MANCER) (= k ActorKind.CANISTER)))
+                          (let [pad (if (= k ActorKind.MANCER) 0.55 0.35)
+                                reach (+ (+ max-r arad-d) pad)]
+                            (when (< adist reach)
+                              (if zdm-safe?
+                                (when (and mercy-siphon? (/= k ActorKind.CANISTER))
+                                  (let [gain (if (= k ActorKind.MANCER) (* siphon-amt 1.35f) siphon-amt)]
+                                    (do
+                                      (Array.aset! w-mana act-w (Float.clamp 0.0f mmax-w (+ @(Array.unsafe-nth w-mana act-w) gain)))
+                                      (ParticleSystem.emit! ps (Double.to-float @(Vector3.x &epos))
+                                        (+ (Double.to-float @(Vector3.y &epos)) 0.35f)
+                                        (Double.to-float @(Vector3.z &epos))
+                                        0.0f 2.3f 0.0f 0.72f 6 PARTICLE-TYPE-MAGIC 0.26f 0.11f))))
+                                (let [atten (Double.to-float (Physics.clamp 0.50 1.0 (- 1.0 (/ adist (+ reach 0.9)))))
+                                      inv-d (if (> adist 0.12) (/ 1.0 adist) 0.0)
+                                      raw-px (if (> adist 0.18) (Double.to-float (* adx inv-d)) dx)
+                                      raw-py (if (> adist 0.18) (Double.to-float (* ady inv-d)) dy)
+                                      raw-pz (if (> adist 0.18) (Double.to-float (* adz inv-d)) dz)
+                                      pdx (if inv-kb? (- 0.0f (+ (* raw-px 0.55f) (* dx 0.45f))) raw-px)
+                                      pdy (if inv-kb? (- 0.0f (+ (* raw-py 0.55f) (* dy 0.45f))) raw-py)
+                                      pdz (if inv-kb? (- 0.0f (+ (* raw-pz 0.55f) (* dz 0.45f))) raw-pz)
+                                      cur-hp @(Array.unsafe-nth (ActorBank.hp ab) slot)
+                                      max-hp @(Array.unsafe-nth (ActorBank.max-hp ab) slot)
+                                      unalert? (or (>= cur-hp (- max-hp 0.5f))
+                                                   (not (ActorSystem.has-flag? ab slot ActorFlags.ALERTED)))
+                                      smul (if (or (not silent-hit?) (= k ActorKind.CANISTER))
+                                             1.0f
+                                             (if unalert? sneak-peak (if (= slm-ctx 3) 1.40f 1.0f)))]
+                                  (ignore (ActorSystem.damage-actor-ex! state slot (* (* scaled-dmg atten) smul)
+                                            pdx pdy pdz kb-mag elem-tag silent-hit?))))))))))))))))
+)
