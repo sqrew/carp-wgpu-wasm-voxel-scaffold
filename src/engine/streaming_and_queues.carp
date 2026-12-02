@@ -39,6 +39,10 @@
                         (do
                           (Chunk.populate-far! fc l0-chunks noise strata archive fqx fqy fqz stamp)
                           (Renderer.update-far-chunk-texture eng ren fqx fqy fqz (Chunk.voxel-data fc))
+                          (let [vslot (World.stamp-far-to-vista! world fqx fqy fqz (Array.unsafe-raw (Chunk.voxel-data fc)))]
+                            (when (>= vslot 0)
+                              (let [vc (Array.unsafe-nth (World.vista-chunks world) vslot)]
+                                (Renderer.update-vista-chunk-texture eng ren @(Chunk.coord-x vc) @(Chunk.coord-y vc) @(Chunk.coord-z vc) (Chunk.voxel-data vc)))))
                           (set! far-loaded (inc far-loaded)))))))))))
         (let [cur-slot @(World.far-build-slot world)
               target-slot -1
@@ -105,9 +109,109 @@
                       (Chunk.set-coord-y! fc target-fqy)
                       (Chunk.set-coord-z! fc target-fqz)
                       (Renderer.update-far-chunk-texture eng ren target-fqx target-fqy target-fqz (Chunk.voxel-data fc))
+                      (let [vslot (World.stamp-far-to-vista! world target-fqx target-fqy target-fqz (Array.unsafe-raw (Chunk.voxel-data fc)))]
+                        (when (>= vslot 0)
+                          (let [vc (Array.unsafe-nth (World.vista-chunks world) vslot)]
+                            (Renderer.update-vista-chunk-texture eng ren @(Chunk.coord-x vc) @(Chunk.coord-y vc) @(Chunk.coord-z vc) (Chunk.voxel-data vc)))))
                       (World.set-far-build-slot! world -1)
                       (World.set-far-build-oct! world 0))
                     (World.set-far-build-oct! world oct1))))))))))
+
+  ;; Streams 512m (`32^3` x `16m` texel) L2 toroidal vista slabs around `cam-pos` (`2.56 km` total span!)
+  ;; Time-slices runtime generation into 4 octants/frame (~0.2 ms max).
+  (defn stream-vista-chunks-limit! [world eng ren cam-pos max-vista-loads]
+    (let [vcx (Double.to-int (Double.floor (/ @(Vector3.x cam-pos) 512.0)))
+          vcy (Double.to-int (Double.floor (/ @(Vector3.y cam-pos) 512.0)))
+          vcz (Double.to-int (Double.floor (/ @(Vector3.z cam-pos) 512.0)))
+          fchunks (World.far-chunks world)
+          vchunks (World.vista-chunks world)
+          noise (World.noise-state world)
+          strata (World.strata world)]
+      (if (> max-vista-loads 10)
+        (let [vista-loaded 0]
+          (for [ly 0 5]
+            (for [lz 0 5]
+              (for [lx 0 5]
+                (when (< vista-loaded max-vista-loads)
+                  (let [vqx (- (+ vcx lx) 2)
+                        vqy (- (+ vcy ly) 2)
+                        vqz (- (+ vcz lz) 2)
+                        vtx (EngineState.positive-mod vqx 5)
+                        vty (EngineState.positive-mod vqy 5)
+                        vtz (EngineState.positive-mod vqz 5)
+                        slot-idx (+ vtx (+ (* vty 5) (* vtz 25)))
+                        vc (Array.unsafe-nth vchunks slot-idx)]
+                    (when (or (/= @(Chunk.coord-x vc) vqx)
+                              (or (/= @(Chunk.coord-y vc) vqy)
+                                  (/= @(Chunk.coord-z vc) vqz)))
+                      (do
+                        (Chunk.populate-vista! vc fchunks noise strata vqx vqy vqz)
+                        (Renderer.update-vista-chunk-texture eng ren vqx vqy vqz (Chunk.voxel-data vc))
+                        (set! vista-loaded (inc vista-loaded))))))))))
+        (let [cur-slot @(World.vista-build-slot world)
+              target-slot -1
+              target-vqx 0
+              target-vqy 0
+              target-vqz 0]
+          (do
+            (when (and (>= cur-slot 0) (< cur-slot 125))
+              (let [bvqx @(World.vista-build-vqx world)
+                    bvqy @(World.vista-build-vqy world)
+                    bvqz @(World.vista-build-vqz world)]
+                (if (and (>= bvqx (- vcx 2)) (and (<= bvqx (+ vcx 2))
+                    (and (>= bvqy (- vcy 2)) (and (<= bvqy (+ vcy 2))
+                    (and (>= bvqz (- vcz 2)) (<= bvqz (+ vcz 2)))))))
+                  (do
+                    (set! target-slot cur-slot)
+                    (set! target-vqx bvqx)
+                    (set! target-vqy bvqy)
+                    (set! target-vqz bvqz))
+                  (do
+                    (World.set-vista-build-slot! world -1)
+                    (World.set-vista-build-oct! world 0)))))
+
+            (when (< target-slot 0)
+              (for [ly 0 5]
+                (for [lz 0 5]
+                  (for [lx 0 5]
+                    (when (< target-slot 0)
+                      (let [vqx (- (+ vcx lx) 2)
+                            vqy (- (+ vcy ly) 2)
+                            vqz (- (+ vcz lz) 2)
+                            vtx (EngineState.positive-mod vqx 5)
+                            vty (EngineState.positive-mod vqy 5)
+                            vtz (EngineState.positive-mod vqz 5)
+                            slot-idx (+ vtx (+ (* vty 5) (* vtz 25)))
+                            vc (Array.unsafe-nth vchunks slot-idx)]
+                        (when (or (/= @(Chunk.coord-x vc) vqx)
+                                  (or (/= @(Chunk.coord-y vc) vqy)
+                                      (/= @(Chunk.coord-z vc) vqz)))
+                          (do
+                            (set! target-slot slot-idx)
+                            (set! target-vqx vqx)
+                            (set! target-vqy vqy)
+                            (set! target-vqz vqz)
+                            (World.set-vista-build-slot! world slot-idx)
+                            (World.set-vista-build-vqx! world vqx)
+                            (World.set-vista-build-vqy! world vqy)
+                            (World.set-vista-build-vqz! world vqz)
+                            (World.set-vista-build-oct! world 0)))))))))
+
+            (when (>= target-slot 0)
+              (let [vc (Array.unsafe-nth vchunks target-slot)
+                    oct0 @(World.vista-build-oct world)
+                    oct1 (if (> (+ oct0 4) 64) 64 (+ oct0 4))]
+                (do
+                  (Chunk.populate-vista-slice! vc fchunks noise strata target-vqx target-vqy target-vqz oct0 oct1)
+                  (if (>= oct1 64)
+                    (do
+                      (Chunk.set-coord-x! vc target-vqx)
+                      (Chunk.set-coord-y! vc target-vqy)
+                      (Chunk.set-coord-z! vc target-vqz)
+                      (Renderer.update-vista-chunk-texture eng ren target-vqx target-vqy target-vqz (Chunk.voxel-data vc))
+                      (World.set-vista-build-slot! world -1)
+                      (World.set-vista-build-oct! world 0))
+                    (World.set-vista-build-oct! world oct1))))))))))
 
   (defn stream-chunks-limit! [world eng ren cam-pos max-loads]
     (let [snap? (> max-loads 10)
@@ -187,8 +291,16 @@
         (when any-far-dirty
           (for [fs 0 125]
             (when @(Array.unsafe-nth &far-dirty fs)
-              (let [fc (Array.unsafe-nth fchunks fs)]
-                (Renderer.update-far-chunk-texture eng ren @(Chunk.coord-x fc) @(Chunk.coord-y fc) @(Chunk.coord-z fc) (Chunk.voxel-data fc))))))
+              (let [fc (Array.unsafe-nth fchunks fs)
+                    fqx @(Chunk.coord-x fc)
+                    fqy @(Chunk.coord-y fc)
+                    fqz @(Chunk.coord-z fc)]
+                (do
+                  (Renderer.update-far-chunk-texture eng ren fqx fqy fqz (Chunk.voxel-data fc))
+                  (let [vslot (World.stamp-far-to-vista! world fqx fqy fqz (Array.unsafe-raw (Chunk.voxel-data fc)))]
+                    (when (>= vslot 0)
+                      (let [vc (Array.unsafe-nth (World.vista-chunks world) vslot)]
+                        (Renderer.update-vista-chunk-texture eng ren @(Chunk.coord-x vc) @(Chunk.coord-y vc) @(Chunk.coord-z vc) (Chunk.voxel-data vc))))))))))
 
         ;; Pass B: Stream bottom-to-top (`ly = 0 -> 4`), pacing Frame-0 slab evictions cleanly!
         (let [budget (if snap? max-loads (if (> evicted-count 0) 0 max-loads))
@@ -228,7 +340,9 @@
                 (Renderer.pack-buffers-to-textures! eng ren)
                 (Renderer.set-chunk-streamed-dirty! ren true)))
             (when (and (> far-budget 0) (or snap? (and (= evicted-count 0) (= loaded-count 0))))
-              (EngineState.stream-far-chunks-limit! world eng ren cam-pos far-budget)))))))
+              (do
+                (EngineState.stream-far-chunks-limit! world eng ren cam-pos far-budget)
+                (EngineState.stream-vista-chunks-limit! world eng ren cam-pos far-budget))))))))
 
   (defn stream-chunks! [world eng ren cam-pos]
     (EngineState.stream-chunks-limit! world eng ren cam-pos 1))
@@ -258,12 +372,17 @@
                   (for [i 0 num-chunks]
                     (let [chunk (Array.unsafe-nth chunks i)]
                       (Renderer.update-chunk-texture &platform-eng &ren @(Chunk.coord-x chunk) @(Chunk.coord-y chunk) @(Chunk.coord-z chunk) (Chunk.voxel-data chunk)))))
-                ; Upload all 125 L1 (`640m` span, `4m` texel) toroidal vista clipmap chunks!
+                ; Upload all 125 L1 (`640m` span, `4m` texel) & 125 L2 (`2.56 km` span, `16m` texel) toroidal vista clipmap chunks!
                 (let [fchunks (World.far-chunks &world)
                       num-fchunks (Array.length fchunks)]
                   (for [fi 0 num-fchunks]
                     (let [fc (Array.unsafe-nth fchunks fi)]
                       (Renderer.update-far-chunk-texture &platform-eng &ren @(Chunk.coord-x fc) @(Chunk.coord-y fc) @(Chunk.coord-z fc) (Chunk.voxel-data fc)))))
+                (let [vchunks (World.vista-chunks &world)
+                      num-vchunks (Array.length vchunks)]
+                  (for [vi 0 num-vchunks]
+                    (let [vc (Array.unsafe-nth vchunks vi)]
+                      (Renderer.update-vista-chunk-texture &platform-eng &ren @(Chunk.coord-x vc) @(Chunk.coord-y vc) @(Chunk.coord-z vc) (Chunk.voxel-data vc)))))
                 ; Sync hysteretic L0 window anchor & stream any vertical spawn-offset slabs cleanly before Frame 1!
                 (EngineState.stream-chunks-limit! &world &platform-eng &ren (Camera.pos (Player.camera &player)) 125)
                 (Renderer.pack-buffers-to-textures! &platform-eng &ren)
@@ -387,8 +506,16 @@
                           (ChunkArchive.store! (World.archive world) qx qy qz dummy (World.next-archive-stamp! world))
                           (let [fslot (World.stamp-chunk-to-far! world qx qy qz dummy)]
                             (when (>= fslot 0)
-                              (let [fc (Array.unsafe-nth (World.far-chunks world) fslot)]
-                                (Renderer.update-far-chunk-texture eng ren @(Chunk.coord-x fc) @(Chunk.coord-y fc) @(Chunk.coord-z fc) (Chunk.voxel-data fc)))))))))))
+                              (let [fc (Array.unsafe-nth (World.far-chunks world) fslot)
+                                    fqx @(Chunk.coord-x fc)
+                                    fqy @(Chunk.coord-y fc)
+                                    fqz @(Chunk.coord-z fc)]
+                                (do
+                                  (Renderer.update-far-chunk-texture eng ren fqx fqy fqz (Chunk.voxel-data fc))
+                                  (let [vslot (World.stamp-far-to-vista! world fqx fqy fqz (Array.unsafe-raw (Chunk.voxel-data fc)))]
+                                    (when (>= vslot 0)
+                                      (let [vc (Array.unsafe-nth (World.vista-chunks world) vslot)]
+                                        (Renderer.update-vista-chunk-texture eng ren @(Chunk.coord-x vc) @(Chunk.coord-y vc) @(Chunk.coord-z vc) (Chunk.voxel-data vc)))))))))))))))
               (let [dummy (the (Ptr Float) (Arena.calloc-array (EngineState.scratch-arena state) 131072l))]
                 (gpu-readback-consume-chunk dummy))))))))
 

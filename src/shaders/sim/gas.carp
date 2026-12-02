@@ -151,6 +151,21 @@ fn get_world_pos(ip: vec3<i32>, _cam_pos: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(f32(gx), f32(gy), f32(gz));
 }
 
+fn is_in_black_hole_well(world_p: vec3<f32>) -> bool {
+    if (abs(u.bh_pos[0].w) <= 0.02) { return false; }
+    for (var bk: u32 = 0u; bk < 4u; bk = bk + 1u) {
+        let bp = u.bh_pos[bk];
+        let rs_b = abs(bp.w);
+        if (rs_b > 0.02 && u.bh_col[bk].w >= -5.0) {
+            let r_well = rs_b * 30.0 + 15.5;
+            if (distance(world_p, bp.xyz) < r_well) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 fn has_law_tg_gas() -> bool {
     for (var mk: u32 = 0u; mk < 4u; mk = mk + 1u) {
         if (u.mancer_pos[mk].w > 0.05 && u.mancer_mat[mk].x >= 768.5) {
@@ -284,11 +299,13 @@ fn main(
     let my_liq_v = get_liquid(ip, zero_d, win_min);
     let max_ng_vol = max(max(g1.y, g2.y), max(max(g3.y, g4.y), max(g5.y, g6.y)));
 
+    let in_bh_well = is_in_black_hole_well(wp_self);
+
     // Unconditional Empty-Air 1m Halo Exit (immune to valley breeze, thermals, and Black Hole wind!)
     if (self_vol <= 0.001 && max_ng_vol <= 0.001 && my_liq_v.y <= 0.04 && !brush_gas && abs(self_vel.w) < 4.2) {
         let liq_b1_fast = get_liquid(ip, vec3<i32>(0, -1, 0), win_min);
         let liq_b2_fast = get_liquid(ip, vec3<i32>(0, -2, 0), win_min);
-        let dew_eyewall = (-self_vel.w > 0.82 && self_v2 > 16.8 && self_vel.y > 1.35);
+        let dew_eyewall = !in_bh_well && (-self_vel.w > 0.82 && self_v2 > 16.8 && self_vel.y > 1.35);
         if (liq_b1_fast.y <= 0.16 && liq_b2_fast.y <= 0.28 && !dew_eyewall) {
             var wake_halo = false;
             if (u.match_info.x > 0.5) {
@@ -728,8 +745,8 @@ fn main(
                 }
             }
         }
-    } else {
-        // 4.2. Passive Cryo Mist & Kelvin-Helmholtz Cyclone Spray Atomization:
+    } else if (!in_bh_well) {
+        // 4.2. Passive Cryo Mist & Kelvin-Helmholtz Cyclone Spray Atomization (Maelstrom tornadoes only; suppressed in Black Hole vacuum!):
         let liq_b1 = get_liquid(ip, down_d, win_min);
         let liq_b2 = get_liquid(ip, vec3<i32>(0, -2, 0), win_min);
         let liq_below = select(liq_b1, liq_b2, liq_b1.y <= 0.16 && liq_b2.y > 0.28 && !is_solid(ip, down_d, win_min));
@@ -758,6 +775,17 @@ fn main(
         } else if (liq_b1.y > 0.25 && round(abs(liq_b1.x)) == f32(MAT_CRYO) && next_vol < 0.28) {
             spawn_gas_id = f32(MAT_STEAM);
             spawn_gas_vol = 0.035;
+        }
+    }
+
+    if (in_bh_well) {
+        if (round(abs(spawn_gas_id)) == f32(MAT_STEAM)) {
+            spawn_gas_id = 0.0;
+            spawn_gas_vol = 0.0;
+        }
+        if (round(abs(next_id)) == f32(MAT_STEAM) && round(abs(self_gas.x)) != f32(MAT_STEAM)) {
+            next_id = 0.0;
+            next_vol = 0.0;
         }
     }
     
@@ -819,15 +847,15 @@ fn main(
             if (rs_g > 0.02) {
                 let is_star_g = u.bh_col[bk].w < -5.0;
                 let dg = distance(wp_self, bp.xyz);
-                let r_vac = rs_g * 22.0 + 9.5;
-                if (!is_star_g && dg <= rs_g * 3.8 + 1.6) {
+                let r_vac = select(rs_g * 30.0 + 15.5, rs_g * 22.0 + 9.5, is_star_g);
+                if (!is_star_g && dg <= rs_g * 5.2 + 2.4) {
                     next_id = 0.0;
                     next_vol = 0.0;
                     next_age = 0.0;
                     next_sleep = 0.0;
                     break;
                 } else if (dg < r_vac && (!is_star_g || round(abs(next_id)) != f32(MAT_FIRE))) {
-                    next_vol *= mix(select(0.76, 0.82, is_star_g), 0.96, dg / r_vac);
+                    next_vol *= mix(select(0.58, 0.82, is_star_g), select(0.90, 0.96, is_star_g), dg / r_vac);
                     if (next_vol < 0.015) {
                         next_id = 0.0;
                         next_vol = 0.0;

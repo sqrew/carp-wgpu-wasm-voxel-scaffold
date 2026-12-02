@@ -15,6 +15,7 @@
 (deftype World [
   chunks (Array Chunk)
   far-chunks (Array Chunk)
+  vista-chunks (Array Chunk)
   voxel-resolution Int
   noise-state NoiseState
   strata StrataConfig
@@ -37,6 +38,11 @@
   far-build-fqy Int
   far-build-fqz Int
   far-build-oct Int
+  vista-build-slot Int
+  vista-build-vqx Int
+  vista-build-vqy Int
+  vista-build-vqz Int
+  vista-build-oct Int
 ])(deftype ChunkCoord [x Int y Int z Int])
 
 (deftemplate world-l0-decode-scratch-ptr (Fn [] (Ptr Float))
@@ -128,6 +134,51 @@
       (do
         (Chunk.populate-far! &fc l0-chunks noise-state strata archive fqx fqy fqz stamp)
         fc)))
+
+  ;; Time-sliced octant builder `[oct-start .. oct-end)` (`0..64`) for 32^3 (`512m`) L2 vista-clipmap chunks (`16m` texels),
+  ;; downsampling resident L1 `far-chunks` (`128m`) when present and falling back to `Terrain.generate-vista-subblock!`!
+  (defn populate-vista-slice! [vista-chunk-ref far-chunks noise-state strata vqx vqy vqz oct-start oct-end]
+    (let [vista-ptr (Array.unsafe-raw (Chunk.voxel-data vista-chunk-ref))
+          n-l1 (Array.length far-chunks)
+          hi (if (> oct-end 64) 64 oct-end)]
+      (for [oct oct-start hi]
+        (let [sub-x (Int.bit-and oct 3)
+              sub-y (Int.bit-and (Int.bit-shift-right oct 2) 3)
+              sub-z (Int.bit-and (Int.bit-shift-right oct 4) 3)
+              fqx (+ (* vqx 4) sub-x)
+              fqy (+ (* vqy 4) sub-y)
+              fqz (+ (* vqz 4) sub-z)
+              rmod-x (let [r (Int.mod fqx 5)] (if (< r 0) (+ r 5) r))
+              rmod-y (let [r (Int.mod fqy 5)] (if (< r 0) (+ r 5) r))
+              rmod-z (let [r (Int.mod fqz 5)] (if (< r 0) (+ r 5) r))
+              l1-slot (+ rmod-x (+ (* rmod-y 5) (* rmod-z 25)))
+              used-l1? false]
+          (do
+            (when (< l1-slot n-l1)
+              (let [c1 (Array.unsafe-nth far-chunks l1-slot)]
+                (when (and (= @(Chunk.coord-x c1) fqx)
+                           (and (= @(Chunk.coord-y c1) fqy)
+                                (= @(Chunk.coord-z c1) fqz)))
+                  (do
+                    (Terrain.downsample-l1-subblock! (Array.unsafe-raw (Chunk.voxel-data c1)) sub-x sub-y sub-z vista-ptr)
+                    (set! used-l1? true)))))
+            (when (not used-l1?)
+              (Terrain.generate-vista-subblock! noise-state strata fqx fqy fqz sub-x sub-y sub-z vista-ptr)))))))
+
+  (defn populate-vista! [vista-chunk-ref far-chunks noise-state strata vqx vqy vqz]
+    (do
+      (Chunk.set-coord-x! vista-chunk-ref vqx)
+      (Chunk.set-coord-y! vista-chunk-ref vqy)
+      (Chunk.set-coord-z! vista-chunk-ref vqz)
+      (Chunk.populate-vista-slice! vista-chunk-ref far-chunks noise-state strata vqx vqy vqz 0 64)))
+
+  (defn create-vista [far-chunks noise-state strata vqx vqy vqz]
+    (let [size (* 32 (* 32 (* 32 4)))
+          voxel-data (Array.allocate size)
+          vc (Chunk.init vqx vqy vqz voxel-data)]
+      (do
+        (Chunk.populate-vista! &vc far-chunks noise-state strata vqx vqy vqz)
+        vc)))
 )
 
 (defmodule World
@@ -153,7 +204,8 @@
           south-st (Structures.supercell-desc &noise-state &strata 0 -1 1)
           deep-st (Structures.supercell-desc &noise-state &strata 0 -2 0)
           world-chunks []
-          far-chunks []]
+          far-chunks []
+          vista-chunks []]
       (do
         (when @(StructureDesc.active &surf-st)
           (IO.println &(str* "  [CSG] Surface Citadel (20m ahead): "
@@ -181,13 +233,21 @@
                     fqy (if (>= fty 3) (- fty 5) fty)
                     fqz (if (>= ftz 3) (- ftz 5) ftz)]
                 (Array.push-back! &far-chunks (Chunk.create-far &world-chunks &noise-state &strata &archive fqx fqy fqz 0))))))
-        (World.init world-chunks far-chunks 32 noise-state strata archive 0 0 0.0f 0.0f 0.0f
+        (for [vtz 0 5]
+          (for [vty 0 5]
+            (for [vtx 0 5]
+              (let [vqx (if (>= vtx 3) (- vtx 5) vtx)
+                    vqy (if (>= vty 3) (- vty 5) vty)
+                    vqz (if (>= vtz 3) (- vtz 5) vtz)]
+                (Array.push-back! &vista-chunks (Chunk.create-vista &far-chunks &noise-state &strata vqx vqy vqz))))))
+        (World.init world-chunks far-chunks vista-chunks 32 noise-state strata archive 0 0 0.0f 0.0f 0.0f
           0
           (Array.replicate 64 &0.0f)
           (Array.replicate 16 &0)
           1 1 1
           (Array.replicate 125 &false)
           (Array.replicate 125 &false)
+          -1 0 0 0 0
           -1 0 0 0 0))))
 
   ;; +/- 6.0m deadband past 32m chunk borders prevents jump/bob boundary thrashing (snaps on >48m warps)
@@ -314,6 +374,31 @@
                         (= @(Chunk.coord-z fc) fqz)))
             (do
               (Terrain.downsample-l0-subblock! l0-p-data sub-x sub-y sub-z (Array.unsafe-raw (Chunk.voxel-data fc)))
+              slot-idx)
+            -1))
+        -1)))
+
+  ;; Stamps an L1 far-chunk `(fqx, fqy, fqz)` (`far-p-data`) into its parent 512m L2 vista-chunk if resident;
+  ;; returns the `0..124` slot index in `World.vista-chunks` when updated, or `-1` otherwise!
+  (defn stamp-far-to-vista! [world fqx fqy fqz far-p-data]
+    (let [vqx (World.floor-div-4 fqx)
+          vqy (World.floor-div-4 fqy)
+          vqz (World.floor-div-4 fqz)
+          sub-x (- fqx (* vqx 4))
+          sub-y (- fqy (* vqy 4))
+          sub-z (- fqz (* vqz 4))
+          vtx (World.positive-mod vqx 5)
+          vty (World.positive-mod vqy 5)
+          vtz (World.positive-mod vqz 5)
+          slot-idx (+ vtx (+ (* vty 5) (* vtz 25)))
+          vchunks (World.vista-chunks world)]
+      (if (< slot-idx (Array.length vchunks))
+        (let [vc (Array.unsafe-nth vchunks slot-idx)]
+          (if (and (= @(Chunk.coord-x vc) vqx)
+                   (and (= @(Chunk.coord-y vc) vqy)
+                        (= @(Chunk.coord-z vc) vqz)))
+            (do
+              (Terrain.downsample-l1-subblock! far-p-data sub-x sub-y sub-z (Array.unsafe-raw (Chunk.voxel-data vc)))
               slot-idx)
             -1))
         -1)))

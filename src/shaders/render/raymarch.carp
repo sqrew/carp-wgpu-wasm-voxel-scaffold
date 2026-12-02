@@ -903,11 +903,17 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
             let fcz = floor(u.cam_pos.z / 128.0);
             let far_min = vec3<f32>(fcx - 2.0, fcy - 2.0, fcz - 2.0) * 128.0 + vec3<f32>(5.0);
             let far_max = far_min + vec3<f32>(630.0);
+            let vcx = floor(u.cam_pos.x / 512.0);
+            let vcy = floor(u.cam_pos.y / 512.0);
+            let vcz = floor(u.cam_pos.z / 512.0);
+            let vista_min = vec3<f32>(vcx - 2.0, vcy - 2.0, vcz - 2.0) * 512.0 + vec3<f32>(20.0);
+            let vista_max = vista_min + vec3<f32>(2520.0);
             var rem_near: f32 = 0.0;
             var rem_far: f32 = 0.0;
+            var l2_resume: f32 = 0.35;
             if (intersect_box(ray_p, cur_rd, far_min, far_max, &rem_near, &rem_far)) {
                 var sf = max(rem_near, 0.35);
-                let sf_limit = min(rem_far, max(0.0, 306.0 - t));
+                let sf_limit = min(rem_far, max(0.0, 310.0 - t));
                 for (var fstep = 0; fstep < 76; fstep = fstep + 1) {
                     if (sf > sf_limit) { break; }
                     let pf = ray_p + cur_rd * sf;
@@ -915,7 +921,7 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                     let f_eps = select(0.18 + 0.0038 * (t + sf), -0.32, sf < 2.2);
                     if (df < f_eps) {
                         var f_sky: f32 = 1.0;
-                        let far_col = shade_far_clipmap_hit(pf, cur_rd, t + sf, light_dir, sky_amb_col, gnd_amb_col, far_min, far_max, &f_sky);
+                        let far_col = shade_far_clipmap_hit(pf, cur_rd, t + sf, light_dir, sky_amb_col, gnd_amb_col, far_min, far_max, vista_min, vista_max, &f_sky);
                         hit_color = far_col * trans_rgb + in_scatter_rgb;
                         hit_sky_exp = f_sky;
                         ray_p = pf;
@@ -925,12 +931,41 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                     }
                     sf = sf + clamp(df * 0.58, 0.72, 24.0);
                 }
+                l2_resume = max(0.35, sf_limit - 1.5);
+            }
+
+            // Cascade into L2 (`2.56 km`, `16.0m` texels) out to `1,220m` horizon!
+            if (!hit) {
+                var v_near: f32 = 0.0;
+                var v_far: f32 = 0.0;
+                if (intersect_box(ray_p, cur_rd, vista_min, vista_max, &v_near, &v_far)) {
+                    var sv = max(v_near, l2_resume);
+                    let sv_start = sv;
+                    let sv_limit = min(v_far, max(0.0, 1220.0 - t));
+                    for (var vstep = 0; vstep < 64; vstep = vstep + 1) {
+                        if (sv > sv_limit) { break; }
+                        let pv = ray_p + cur_rd * sv;
+                        let dv = sample_vista_sdf(pv);
+                        let v_eps = select(0.55 + 0.0042 * (t + sv), -1.10, (sv - sv_start) < 9.0);
+                        if (dv < v_eps) {
+                            var v_sky: f32 = 1.0;
+                            let vista_col = shade_vista_clipmap_hit(pv, cur_rd, t + sv, light_dir, sky_amb_col, gnd_amb_col, vista_min, vista_max, &v_sky);
+                            hit_color = vista_col * trans_rgb + in_scatter_rgb;
+                            hit_sky_exp = v_sky;
+                            ray_p = pv;
+                            t = t + sv;
+                            hit = true;
+                            break;
+                        }
+                        sv = sv + clamp(dv * 0.60, 2.85, 88.0);
+                    }
+                }
             }
         }
 
         var voxel_hit_t = t;
         if (!hit) {
-            voxel_hit_t = 306.0;
+            voxel_hit_t = 1220.0;
         }
 
         if (u.entity_count > 0.5) {
@@ -1472,15 +1507,17 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
         if (hit) {
             if (bh_captured) {
                 // Keep the Event Horizon stark [0,0,0] abyssal black behind foreground Accretion Disk plasma!
-                let clip_fade = smoothstep(210.0, 304.0, t);
+                let clip_fade = smoothstep(920.0, 1215.0, t);
                 let base_haze = mix(horizon_color, space_color, pow(max(0.0, rd.y), 0.60));
                 color = mix(hit_color, base_haze * clamp((ro.y - 4.0) / 20.0, 0.0, 1.0), clip_fade);
             } else {
-                // Smooth 2-stage exponential aerial-perspective haze out to 306m (Euclidean fog_dist so coiled Black Hole rays never paint a dark ring on nearby cave walls!)
+                // Smooth multi-scale exponential aerial-perspective haze across L0 -> L1 -> L2 out to 1,220m!
                 let fog_dist = select(t, distance(ro, ray_p), bh_mask != 0u);
                 let fog_y = select(ro.y + rd.y * t, ray_p.y, bh_mask != 0u);
                 let haze_d = max(0.0, fog_dist - 14.0);
-                let fog_factor = clamp((1.0 - exp(-0.000042 * haze_d * haze_d)) * 0.72 + smoothstep(215.0, 304.0, fog_dist), 0.0, 1.0);
+                let near_haze = (1.0 - exp(-0.00095 * haze_d)) * 0.46;
+                let far_haze = (1.0 - exp(-0.0000018 * haze_d * haze_d)) * 0.42;
+                let fog_factor = clamp(near_haze + far_haze + smoothstep(920.0, 1215.0, fog_dist), 0.0, 1.0);
                 let depth_fade = clamp((fog_y - 4.0) / 20.0, 0.0, 1.0) * hit_sky_exp;
                 let base_haze = mix(horizon_color, space_color, pow(max(0.0, cur_rd.y), 0.60));
                 let mie_sun = vec3<f32>(0.55, 0.40, 0.22) * pow(max(dot(cur_rd, light_dir), 0.0), 8.0) * clamp(sun_h * 4.0 + 0.4, 0.0, 1.0);
@@ -1509,14 +1546,14 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                     cave_sky_gate = eval_sky_exposure(ray_p, normalize(vec3<f32>(cur_rd.x * 0.25, max(cur_rd.y, 0.35), cur_rd.z * 0.25)), box_max.y);
                 }
             }
-            let far_y = ro.y + cur_rd.y * 304.0;
+            let far_y = ro.y + cur_rd.y * 1220.0;
             let bg_sky_vis = clamp((max(ro.y, far_y) - 6.0) / 18.0, 0.0, 1.0) * cave_sky_gate;
             let miss_bg = mix(vec3<f32>(0.005, 0.007, 0.012), sky_miss_col, cave_sky_gate) * max(bg_sky_vis, (1.0 - cave_sky_gate));
             color = miss_bg * trans_rgb + in_scatter_rgb;
         }
 
         // Lawmancer 3D Personal Forcefield Bubble (r = 2.75m) & Radiating Spherical Wavefront Shell + Wall-Slice Ring!
-        let max_shell_t = select(304.0, t, hit);
+        let max_shell_t = select(1220.0, t, hit);
         let p_surface = ro + rd * max_shell_t;
         for (var mk: u32 = 0u; mk < 4u; mk = mk + 1u) {
             let raw_m = u.mancer_mat[mk].x;
@@ -1630,7 +1667,8 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
                 textureSampleLevel(vel_texture, voxel_sampler, vec3<f32>(0.0), 0.0).r +
                 textureSampleLevel(detail_texture, detail_sampler, vec3<f32>(0.0), 0.0).r +
                 textureSampleLevel(curl_texture, detail_sampler, vec3<f32>(0.0), 0.0).r +
-                textureSampleLevel(far_solid_texture, detail_sampler, vec3<f32>(0.0), 0.0).r;
+                textureSampleLevel(far_solid_texture, detail_sampler, vec3<f32>(0.0), 0.0).r +
+                textureSampleLevel(vista_solid_texture, detail_sampler, vec3<f32>(0.0), 0.0).r;
     }
     var out: FragmentOutput;
     out.color = vec4<f32>(tonemap_pbr_neutral(color) + dummy * 0.000001, 1.0);

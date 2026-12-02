@@ -17,6 +17,10 @@ fn sample_far_sdf(p: vec3<f32>) -> f32 {
     return textureSampleLevel(far_solid_texture, detail_sampler, fract(p * (1.0 / 640.0)), 0.0).g;
 }
 
+fn sample_vista_sdf(p: vec3<f32>) -> f32 {
+    return textureSampleLevel(vista_solid_texture, detail_sampler, fract(p * (1.0 / 2560.0)), 0.0).g;
+}
+
 fn resolve_far_surface_mat(p: vec3<f32>, raw_n: vec3<f32>) -> FarMatSample {
     let gf = (p - raw_n * 2.15) * 0.25 - vec3<f32>(0.5);
     let b0 = floor(gf);
@@ -121,13 +125,24 @@ fn eval_far_sky_exposure(p: vec3<f32>, raw_n: vec3<f32>, far_max_y: f32) -> f32 
     return base_sky * sky_trans;
 }
 
-fn eval_far_shadow(p: vec3<f32>, light_dir: vec3<f32>, far_min: vec3<f32>, far_max: vec3<f32>) -> f32 {
+fn eval_far_shadow(
+    p: vec3<f32>,
+    light_dir: vec3<f32>,
+    far_min: vec3<f32>,
+    far_max: vec3<f32>,
+    vista_min: vec3<f32>,
+    vista_max: vec3<f32>
+) -> f32 {
     var res: f32 = 1.0;
     var ts: f32 = 0.85;
     var ph: f32 = 1e20;
+    var left_l1 = false;
     for (var i = 0; i < 16; i = i + 1) {
         let q = p + light_dir * ts;
-        if (any(q < far_min) || any(q > far_max)) { break; }
+        if (any(q < far_min) || any(q > far_max)) {
+            left_l1 = true;
+            break;
+        }
         let raw_d = sample_far_sdf(q);
         let h = raw_d * 0.62;
         if (raw_d < 0.08) {
@@ -138,7 +153,29 @@ fn eval_far_shadow(p: vec3<f32>, light_dir: vec3<f32>, far_min: vec3<f32>, far_m
         res = min(res, 16.0 * d / max(0.08, ts - y));
         ph = max(h, 0.02);
         ts = ts + clamp(h, 1.35, 16.0);
-        if (ts > 180.0) { break; }
+        if (ts > 185.0) {
+            left_l1 = true;
+            break;
+        }
+    }
+    // Continue sun shadow ray seamlessly into L2 (`vista_solid_texture`) so distant L2 peaks shadow L1 valleys!
+    if (left_l1 && res > 0.06) {
+        ts = max(ts, 6.0);
+        for (var j = 0; j < 8; j = j + 1) {
+            let qv = p + light_dir * ts;
+            if (any(qv < vista_min) || any(qv > vista_max)) { break; }
+            let vd = sample_vista_sdf(qv);
+            let hv = vd * 0.62;
+            if (vd < 0.35) {
+                return 0.05;
+            }
+            let yv = (hv * hv) / (2.0 * ph);
+            let dv = sqrt(max(0.0, hv * hv - yv * yv));
+            res = min(res, 14.0 * dv / max(0.25, ts - yv));
+            ph = max(hv, 0.1);
+            ts = ts + clamp(hv, 6.0, 64.0);
+            if (ts > 540.0) { break; }
+        }
     }
     return clamp(res * res * (3.0 - 2.0 * res), 0.05, 1.0);
 }
@@ -152,6 +189,8 @@ fn shade_far_clipmap_hit(
     gnd_amb_col: vec3<f32>,
     far_min: vec3<f32>,
     far_max: vec3<f32>,
+    vista_min: vec3<f32>,
+    vista_max: vec3<f32>,
     out_sky_exp: ptr<function, f32>
 ) -> vec3<f32> {
     let eps_f: f32 = 2.2;
@@ -180,7 +219,7 @@ fn shade_far_clipmap_hit(
     let diffuse = max(dot(normal, light_dir), 0.0);
     var sha: f32 = 1.0;
     if (sun_intensity > 0.002 && diffuse > 0.001) {
-        sha = eval_far_shadow(p + raw_normal * 1.35, light_dir, far_min, far_max);
+        sha = eval_far_shadow(p + raw_normal * 1.35, light_dir, far_min, far_max, vista_min, vista_max);
     }
 
     let moon_dir = -light_dir;
@@ -228,4 +267,209 @@ fn shade_far_clipmap_hit(
     return albedo * total_light + emissive + spec;
 }
 
+// ===========================================================================
+// L2 Horizon Toroidal Vista Clipmap (`2,560m x 2,560m x 2,560m`, `16.0m` texels)
+// Cascaded SDF sphere-tracing + soft mountain shadows + multi-scale gorge AO!
+// ===========================================================================
+fn resolve_vista_surface_mat(p: vec3<f32>, raw_n: vec3<f32>) -> FarMatSample {
+    let gf = (p - raw_n * 8.6) * 0.0625 - vec3<f32>(0.5);
+    let b0 = floor(gf);
+    let fr = gf - b0;
+
+    var sum_w: f32 = 0.0;
+    var best_w: f32 = -1.0;
+    var dom_id: u32 = 1u;
+    var acc_col = vec3<f32>(0.0);
+    var acc_em = vec3<f32>(0.0);
+
+    for (var dz = 0; dz <= 1; dz = dz + 1) {
+        let wz = select(1.0 - fr.z, fr.z, dz == 1);
+        for (var dy = 0; dy <= 1; dy = dy + 1) {
+            let wy = select(1.0 - fr.y, fr.y, dy == 1);
+            for (var dx = 0; dx <= 1; dx = dx + 1) {
+                let wx = select(1.0 - fr.x, fr.x, dx == 1);
+                let q = b0 + vec3<f32>(f32(dx), f32(dy), f32(dz));
+                let wq = q - floor(q / 160.0) * 160.0;
+                let tc = vec3<i32>(clamp(wq, vec3<f32>(0.0), vec3<f32>(159.0)));
+                let tv = textureLoad(vista_solid_texture, tc, 0);
+                let cid = u32(round(abs(tv.r)));
+                if (cid >= 1u && cid <= 31u) {
+                    let w = wx * wy * wz;
+                    let m = materials[cid];
+                    let mc = vec3<f32>(m.r, m.g, m.b);
+                    acc_col += mc * w;
+                    if ((m.tags & 2097152u) != 0u) {
+                        acc_em += mc * min(m.a * 0.6, 1.5) * w;
+                    }
+                    sum_w += w;
+                    if (w > best_w) {
+                        best_w = w;
+                        dom_id = cid;
+                    }
+                }
+            }
+        }
+    }
+
+    var out: FarMatSample;
+    if (sum_w > 0.0001) {
+        let inv_w = 1.0 / sum_w;
+        out.albedo = acc_col * inv_w;
+        out.emissive = acc_em * inv_w;
+        out.dom_id = dom_id;
+        return out;
+    }
+
+    let c_deep = floor((p - raw_n * 17.6) * 0.0625);
+    var min_d2: f32 = 1e9;
+    var fb_id: u32 = 1u;
+    for (var kz = -1; kz <= 1; kz = kz + 1) {
+        for (var ky = -1; ky <= 1; ky = ky + 1) {
+            for (var kx = -1; kx <= 1; kx = kx + 1) {
+                let q3 = c_deep + vec3<f32>(f32(kx), f32(ky), f32(kz));
+                let w3 = q3 - floor(q3 / 160.0) * 160.0;
+                let tc3 = vec3<i32>(clamp(w3, vec3<f32>(0.0), vec3<f32>(159.0)));
+                let tv3 = textureLoad(vista_solid_texture, tc3, 0);
+                let cid3 = u32(round(abs(tv3.r)));
+                if (cid3 >= 1u && cid3 <= 31u) {
+                    let d2 = f32(kx * kx + ky * ky + kz * kz);
+                    if (d2 < min_d2) {
+                        min_d2 = d2;
+                        fb_id = cid3;
+                    }
+                }
+            }
+        }
+    }
+    let m_fb = materials[fb_id];
+    let c_fb = vec3<f32>(m_fb.r, m_fb.g, m_fb.b);
+    out.albedo = c_fb;
+    out.emissive = select(vec3<f32>(0.0), c_fb * min(m_fb.a * 0.6, 1.5), (m_fb.tags & 2097152u) != 0u);
+    out.dom_id = fb_id;
+    return out;
+}
+
+fn eval_vista_sky_exposure(p: vec3<f32>, raw_n: vec3<f32>, vista_max_y: f32) -> f32 {
+    let base_sky = clamp((p.y + 8.0) / 22.0, 0.0, 1.0);
+    if (base_sky <= 0.002) { return 0.0; }
+
+    let up_dir = normalize(vec3<f32>(raw_n.x * 0.32, max(raw_n.y, 0.65) + 0.55, raw_n.z * 0.32));
+    var sky_trans: f32 = 1.0;
+    var t_sky: f32 = 8.5;
+    for (var s = 0; s < 8; s = s + 1) {
+        let q = p + up_dir * t_sky;
+        if (q.y >= vista_max_y - 24.0) { break; }
+        let d_v = sample_vista_sdf(q);
+        if (d_v < 8.5) {
+            let occ_step = smoothstep(-8.5, 8.5, d_v);
+            sky_trans = sky_trans * (occ_step * occ_step);
+            if (sky_trans < 0.015) {
+                sky_trans = 0.0;
+                break;
+            }
+        }
+        t_sky = t_sky + clamp(d_v * 0.58, 9.5, 64.0);
+        if (t_sky > 380.0) { break; }
+    }
+    return base_sky * sky_trans;
+}
+
+fn eval_vista_shadow(p: vec3<f32>, light_dir: vec3<f32>, vista_min: vec3<f32>, vista_max: vec3<f32>) -> f32 {
+    var res: f32 = 1.0;
+    var ts: f32 = 3.6;
+    var ph: f32 = 1e20;
+    for (var i = 0; i < 14; i = i + 1) {
+        let q = p + light_dir * ts;
+        if (any(q < vista_min) || any(q > vista_max)) { break; }
+        let raw_d = sample_vista_sdf(q);
+        let h = raw_d * 0.62;
+        if (raw_d < 0.35) {
+            return 0.05;
+        }
+        let y = (h * h) / (2.0 * ph);
+        let d = sqrt(max(0.0, h * h - y * y));
+        res = min(res, 14.0 * d / max(0.3, ts - y));
+        ph = max(h, 0.1);
+        ts = ts + clamp(h, 5.2, 64.0);
+        if (ts > 540.0) { break; }
+    }
+    return clamp(res * res * (3.0 - 2.0 * res), 0.05, 1.0);
+}
+
+fn shade_vista_clipmap_hit(
+    p: vec3<f32>,
+    cur_rd: vec3<f32>,
+    t_hit: f32,
+    light_dir: vec3<f32>,
+    sky_amb_col: vec3<f32>,
+    gnd_amb_col: vec3<f32>,
+    vista_min: vec3<f32>,
+    vista_max: vec3<f32>,
+    out_sky_exp: ptr<function, f32>
+) -> vec3<f32> {
+    let eps_v: f32 = 8.8;
+    let nv = vec3<f32>(
+        sample_vista_sdf(p + vec3<f32>(eps_v, 0.0, 0.0)) - sample_vista_sdf(p - vec3<f32>(eps_v, 0.0, 0.0)),
+        sample_vista_sdf(p + vec3<f32>(0.0, eps_v, 0.0)) - sample_vista_sdf(p - vec3<f32>(0.0, eps_v, 0.0)),
+        sample_vista_sdf(p + vec3<f32>(0.0, 0.0, eps_v)) - sample_vista_sdf(p - vec3<f32>(0.0, 0.0, eps_v))
+    );
+    let nv_len = length(nv);
+    let raw_normal = select(vec3<f32>(0.0, 1.0, 0.0), nv / max(nv_len, 0.0001), nv_len > 0.001);
+
+    let vmat = resolve_vista_surface_mat(p, raw_normal);
+    let mat_id_u = vmat.dom_id;
+
+    // Macro triplanar geological strata relief across 16m mountain faces
+    let sp_v1 = sample_spectral_3d(p * 0.11);
+    let sp_v2 = sample_spectral_3d(p * 0.36 + sp_v1.rgb * 0.7);
+    let bump_fade = smoothstep(980.0, 290.0, t_hit) * select(0.20, 0.05, mat_id_u == MAT_FOLIAGE || mat_id_u == MAT_GLASS || mat_id_u == MAT_SEAL || mat_id_u == MAT_STEEL);
+    let tan_b = (sp_v1.rgb * 0.68 + sp_v2.gbr * 0.32);
+    let normal = normalize(raw_normal + (tan_b - raw_normal * dot(tan_b, raw_normal)) * bump_fade);
+
+    let sky_exp = eval_vista_sky_exposure(p, raw_normal, vista_max.y);
+    *out_sky_exp = sky_exp;
+
+    let sun_intensity = clamp(u.sun_dir.y * 4.0, 0.0, 1.0) * sky_exp;
+    let diffuse = max(dot(normal, light_dir), 0.0);
+    var sha: f32 = 1.0;
+    if (sun_intensity > 0.002 && diffuse > 0.001) {
+        sha = eval_vista_shadow(p + raw_normal * 5.2, light_dir, vista_min, vista_max);
+    }
+
+    let moon_dir = -light_dir;
+    let moon_intensity = clamp(-u.sun_dir.y * 4.0, 0.0, 1.0) * 0.15 * sky_exp;
+    let moon_light = vec3<f32>(0.7, 0.8, 1.0) * max(dot(normal, moon_dir), 0.0) * moon_intensity;
+
+    // 3-tap multi-scale valley/gorge/basin Ambient Occlusion (10m / 26m / 60m) matching L0 & L1!
+    let d_ao1 = sample_vista_sdf(p + raw_normal * 10.0);
+    let d_ao2 = sample_vista_sdf(p + raw_normal * 26.0);
+    let d_ao3 = sample_vista_sdf(p + raw_normal * 60.0);
+    let occ1 = clamp((10.0 - d_ao1) / 10.0, 0.0, 1.0);
+    let occ2 = clamp((26.0 - d_ao2) / 26.0, 0.0, 1.0);
+    let occ3 = clamp((60.0 - d_ao3) / 60.0, 0.0, 1.0);
+    let macro_ao = clamp(1.0 - (occ1 * 0.50 + occ2 * 0.36 + occ3 * 0.26), 0.04, 1.0);
+    let micro_cav = clamp(0.46 - sp_v1.a * 0.60 - sp_v2.g * 0.32, 0.0, 1.0);
+    let ao = macro_ao * mix(1.0, 0.62, micro_cav * smoothstep(920.0, 280.0, t_hit));
+
+    let shadow_pocket = mix(0.44, 1.0, clamp(sky_exp * 0.78 + sha * diffuse * 0.45, 0.0, 1.0));
+    let hemi = clamp(normal.y * 0.5 + 0.5, 0.0, 1.0);
+    let cave_amb_col = mix(vec3<f32>(0.022, 0.026, 0.040), vec3<f32>(0.046, 0.055, 0.078), hemi);
+    let ambient = mix(cave_amb_col, mix(gnd_amb_col, sky_amb_col, hemi) * shadow_pocket, sky_exp) * ao;
+    let direct = vec3<f32>(1.0, 0.95, 0.85) * diffuse * sha * sun_intensity;
+
+    let grain = clamp(1.0 + (sp_v1.a * 0.12 + sp_v2.r * 0.07) * smoothstep(950.0, 280.0, t_hit), 0.85, 1.15);
+    let albedo = vmat.albedo * grain;
+    let total_light = max(vec3<f32>(0.0), direct + ambient + moon_light);
+
+    var spec = vec3<f32>(0.0);
+    if (mat_id_u == MAT_GOLD) {
+        let h_v = normalize(-cur_rd + light_dir + vec3<f32>(0.0001));
+        spec = vec3<f32>(1.35, 1.05, 0.26) * pow(max(dot(normal, h_v), 0.0), 9.0) * min(length(total_light), 2.2);
+    } else if (mat_id_u == MAT_STEEL) {
+        let h_v = normalize(-cur_rd + light_dir + vec3<f32>(0.0001));
+        spec = vec3<f32>(0.88, 0.94, 1.04) * pow(max(dot(normal, h_v), 0.0), 12.0) * min(length(total_light), 2.2);
+    }
+
+    return albedo * total_light + vmat.emissive + spec;
+}
 ")
